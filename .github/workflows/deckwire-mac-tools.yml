@@ -56,6 +56,23 @@ jobs:
           if grep -E "(warning|error):" "$OUT/build-swift.log"; then
             echo "::error::the Swift tools build with diagnostics (see above)"; exit 1
           fi
+      - name: Build again with the Command Line Tools only (what the owner installs)
+        run: |
+          clt=/Library/Developer/CommandLineTools
+          if [ ! -x "$clt/usr/bin/swiftc" ]; then
+            echo "::warning::no Command Line Tools on this image; the CLT-only build is unverified"; exit 0
+          fi
+          export DEVELOPER_DIR="$clt"
+          xcrun --find swiftc; swiftc --version 2>&1 | head -1; xcrun --show-sdk-path
+          mkdir -p "$RUNNER_TEMP/clt"
+          {
+            swiftc -O -target arm64-apple-macos14 phase0/test1-display/display_probe.swift -o "$RUNNER_TEMP/clt/display_probe"
+            swiftc -O -target arm64-apple-macos14 phase0/test3-gadget/gc_list.swift -o "$RUNNER_TEMP/clt/gc_list"
+          } 2>&1 | tee "$OUT/build-swift-clt.log"
+          if grep -E "(warning|error):" "$OUT/build-swift-clt.log"; then echo "::error::CLT build has diagnostics"; exit 1; fi
+          "$RUNNER_TEMP/clt/display_probe" list > /dev/null
+          "$RUNNER_TEMP/clt/gc_list" --seconds 1 > /dev/null
+          echo "Swift tools build and run with the Command Line Tools alone"
       - name: Build the CI virtual display helper
         run: |
           xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework CoreGraphics \
@@ -106,16 +123,33 @@ jobs:
       - name: display_probe vsync, virtual display (VM, not representative)
         if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
         run: |
-          # The display runs at 90 Hz (CVDisplayLink and ScreenCaptureKit agree). Diagnostics: with
-          # and without the probe's animated window, and the window at a lower request.
-          set +e
-          phase0/test1-display/display_probe vsync --display "$VDISPLAY_ID" --seconds 5 --no-window --json "$OUT/probe-vsync-virtual-nowin.json" | tee "$OUT/probe-vsync-virtual-nowin.txt"
-          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual-nowin.json" --display "$VDISPLAY_ID" --expect-hz 90; r1=$?
+          # The display runs at 90 Hz (CVDisplayLink and ScreenCaptureKit agree): the link rate and
+          # the timestamp grid must say 90. Callbacks reach the process at the main display's 60 Hz
+          # here (README, test 1, "Reading CADisplayLink"); the probe must flag that.
           phase0/test1-display/display_probe vsync --display "$VDISPLAY_ID" --seconds 5 --json "$OUT/probe-vsync-virtual.json" | tee "$OUT/probe-vsync-virtual.txt"
-          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual.json" --display "$VDISPLAY_ID" --expect-hz 90; r2=$?
-          top -l 1 -n 8 -o cpu | tail -12
-          echo "no window: $r1, window: $r2"
-          exit $((r1 + r2))
+          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual.json" --display "$VDISPLAY_ID" --expect-hz 90
+          if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["vsync"][0]["cadisplaylink"]["callbacks_below_link_rate"] else 1)' "$OUT/probe-vsync-virtual.json"; then
+            grep -q "NOTE: callbacks arrived slower than the link's own rate" "$OUT/probe-vsync-virtual.txt"
+          fi
+          phase0/test1-display/display_probe vsync --display "$VDISPLAY_ID" --seconds 5 --no-window --json "$OUT/probe-vsync-virtual-nowin.json" | tee "$OUT/probe-vsync-virtual-nowin.txt"
+          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual-nowin.json" --display "$VDISPLAY_ID" --expect-hz 90
+      - name: "Diagnostic: CADisplayLink callbacks with the 90 Hz display made the main display"
+        if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
+        continue-on-error: true
+        run: |
+          cat > "$RUNNER_TEMP/make_main.swift" <<'SWIFT'
+          import CoreGraphics
+          let id = CGDirectDisplayID(CommandLine.arguments[1])!
+          var cfg: CGDisplayConfigRef?
+          CGBeginDisplayConfiguration(&cfg)
+          CGConfigureDisplayOrigin(cfg, id, 0, 0)
+          print("configure:", CGCompleteDisplayConfiguration(cfg, .forSession).rawValue, "main is now", CGMainDisplayID())
+          SWIFT
+          swiftc "$RUNNER_TEMP/make_main.swift" -o "$RUNNER_TEMP/make_main"
+          "$RUNNER_TEMP/make_main" "$VDISPLAY_ID"
+          sleep 2
+          phase0/test1-display/display_probe all --seconds 4 --json "$OUT/probe-all-virtual-main.json" | tee "$OUT/probe-all-virtual-main.txt"
+          "$RUNNER_TEMP/make_main" "$MAIN_DISPLAY"
       - name: display_probe capture, virtual display (VM, not representative)
         if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
         run: |
@@ -320,6 +354,18 @@ jobs:
         run: |
           CI_RELAX_GPU_FAMILY=1 phase0/test4-pyrowave/mac/build.sh 2>&1 | tee "$OUT/build-patched-ci.log"
           CI_RELAX_GPU_FAMILY=1 UNPATCHED=1 phase0/test4-pyrowave/mac/build.sh 2>&1 | tee "$OUT/build-unpatched-ci.log"
+      - name: Build and run with the Command Line Tools only (what the owner installs)
+        run: |
+          clt=/Library/Developer/CommandLineTools
+          if [ ! -x "$clt/usr/bin/clang++" ]; then
+            echo "::warning::no Command Line Tools on this image; the CLT-only build is unverified"; exit 0
+          fi
+          export DEVELOPER_DIR="$clt"
+          xcrun --find clang++; python3 --version
+          CI_RELAX_GPU_FAMILY=1 phase0/test4-pyrowave/mac/build.sh 2>&1 | tee "$OUT/build-clt.log"
+          phase0/test4-pyrowave/mac/pw_metal_bench_ci "$RUNNER_TEMP/clip.y4m" --out "$RUNNER_TEMP/bench/clt" --mbps 150 \
+            --max-source-frames 10 --frames 20 --warmup 5 --mode burst --no-pass-report --label ci-clt 2>&1 | tail -5
+          python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/clt" --min-psnr-y 20 --expect-frames 10
       - name: Full sweep, patched encoder (M1 VM, paravirtual GPU, not representative)
         run: |
           phase0/test4-pyrowave/mac/pw_metal_bench_ci "$RUNNER_TEMP/clip.y4m" --out "$RUNNER_TEMP/bench/patched" \

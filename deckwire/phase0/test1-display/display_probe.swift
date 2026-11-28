@@ -296,15 +296,28 @@ final class CADisplayLinkProbe: NSObject {
         s["requested_hz"] = Double(requested)
         if !frameDurations.isEmpty {
             let d = frameDurations.sorted()
-            s["link_frame_duration_median_ms"] = d[d.count / 2] * 1000
+            let fd = d[d.count / 2]
+            s["link_frame_duration_median_ms"] = fd * 1000
+            if fd > 0 {
+                // The rate of the vsync grid the link is locked to: the display's own rate.
+                s["link_hz"] = 1 / fd
+                if let cb = s["mean_hz"] as? Double {
+                    s["callbacks_below_link_rate"] = cb < 0.95 / fd
+                }
+            }
         }
         return s
     }
 }
 
-// Ask for the display's own maximum (or --request-hz if lower). A preferred rate above what the
-// display offers is not clamped by macOS: on a 90 Hz virtual display, asking for 240 gave a
-// 60 Hz link (callbacks every 11 / 22 ms) while the display ran at 90 (hosted macOS 26 VM).
+// Ask for the display's own maximum (or --request-hz if lower), so the request is one the
+// display can honour.
+//
+// Callbacks are not always delivered at the link's rate. On a hosted macOS 26 VM, a link on a
+// 90 Hz secondary display reported 11.1 ms frames and vsync timestamps on an 11.1 ms grid, but
+// the callbacks reached the process at the 60 Hz of the main display (intervals of 11 and 22 ms),
+// with or without the animated window. The probe therefore reports both: callbacks per second
+// (mean_hz) and the link's own rate (link_hz).
 @available(macOS 14.0, *)
 func makeDisplayLink(on s: NSScreen, probe p: CADisplayLinkProbe, requestHz: Int) -> CADisplayLink {
     let link = s.displayLink(target: p, selector: #selector(CADisplayLinkProbe.tick(_:)))
@@ -393,7 +406,11 @@ func runVsync(ids: [CGDirectDisplayID], seconds: Double, opt: Options,
             let cas = r["cadisplaylink"] as! [String: Any]
             print("    CADisplayLink: \(statLine(cas))")
             if let req = cas["requested_hz"] as? Double, let fd = cas["link_frame_duration_median_ms"] as? Double {
-                print("    CADisplayLink asked for \(hz(req)) Hz; the link's own frame duration: \(String(format: "%.3f", fd)) ms")
+                print("    CADisplayLink asked for \(hz(req)) Hz; link rate \(hz(1000 / fd)) Hz (frame duration \(String(format: "%.3f", fd)) ms)")
+            }
+            if (cas["callbacks_below_link_rate"] as? Bool) == true {
+                print("    NOTE: callbacks arrived slower than the link's own rate: this process was not woken for")
+                print("    every vsync. Record both numbers; see phase0/README.md, test 1, \"Reading CADisplayLink\".")
             }
             let cvs = r["cvdisplaylink"] as! [String: Any]
             print("    CVDisplayLink: \(statLine(cvs))")
