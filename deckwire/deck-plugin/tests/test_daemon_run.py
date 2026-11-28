@@ -5,10 +5,8 @@ and released, the gadget is gone, the address and NetworkManager file are remove
 cable is no longer claimed, and in USB mode Bluetooth was never touched.
 """
 import io
-import json
 import os
 import signal
-import subprocess
 import threading
 
 import pytest

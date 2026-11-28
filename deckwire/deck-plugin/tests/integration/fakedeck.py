@@ -3,11 +3,11 @@ dummy_udc.1, so the plugin's controller grab runs against a real USB device on a
 stack: sysfs discovery, usbhid unbind and rebind, the usbfs interface claim, its feature
 commands (SET_REPORT on endpoint 0) and its interrupt reads.
 
-What it is NOT: the Deck's controller firmware. Its three interfaces have the real one's
-layout (0 keyboard, 1 mouse, 2 the vendor gamepad interface the plugin reads) and it streams
-64-byte 0x09 state reports in the real one's format (tests/fakes.py raw_report), every 4 ms
-like the hardware; the report descriptors are minimal, so the host's hid-steam driver sees a
-plain HID device rather than a Steam Deck, and nothing it sends is answered.
+What it is NOT: the Deck's controller firmware. Interface 2 is, as on the real one, the vendor
+HID interface the plugin reads, streaming 64-byte 0x09 state reports in the real format
+(tests/fakes.py raw_report) every 4 ms like the hardware; interfaces 0 and 1 (keyboard and mouse
+on the real one) are stand-ins (see __init__). The report descriptor is minimal, so the host's
+hid-steam driver treats it as a plain HID device, and nothing hid-steam sends is answered.
 """
 import os
 import select
@@ -20,16 +20,10 @@ from fakes import raw_report
 from sdcd import gadget as g
 
 NAME = "deckwire_it_deck"
+# drivers of interfaces 0, 1, 2 while nobody has grabbed it (see __init__ for 0 and 1)
+AT_REST = ["cdc_acm", "cdc_acm", "usbhid"]
 VID, PID = 0x28DE, 0x1205
 
-KEYBOARD = bytes([0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00,
-                  0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
-                  0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65,
-                  0x81, 0x00, 0xC0])
-MOUSE = bytes([0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01,
-               0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01,
-               0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F,
-               0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xC0, 0xC0])
 GAMEPAD = bytes([0x06, 0xFF, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x09, 0x02, 0x15, 0x00, 0x26, 0xFF, 0x00,
                  0x75, 0x08, 0x95, 0x40, 0x81, 0x02, 0xC0])
 
@@ -55,14 +49,20 @@ class FakeDeckController:
         fs.write(p("strings", "0x409", "product"), "Steam Deck controller stand-in")
         fs.write(p("strings", "0x409", "serialnumber"), "FAKEDECK")
         fs.mkdir(p("configs", "c.1"))
-        for name, desc, length in (("hid.kbd", KEYBOARD, 8), ("hid.mouse", MOUSE, 3),
-                                   ("hid.pad", GAMEPAD, 64)):
-            fdir = p("functions", name)
-            fs.mkdir(fdir)
-            for attr, value in (("protocol", 0), ("subclass", 0), ("report_length", length),
-                                ("interval", 4), ("report_desc", desc), ("no_out_endpoint", 1)):
-                fs.write(os.path.join(fdir, attr), value)
-            fs.symlink(fdir, p("configs", "c.1", name))
+        # Interfaces 0 and 1: an ACM serial function (two interfaces) stands in for the real
+        # controller's keyboard and mouse HID interfaces, because f_hid allows only four HID
+        # functions in the whole kernel (HIDG_MINORS) and deckwire's gadget needs two of them.
+        # The plugin only unbinds usbhid where it is bound, and its rebind of 0 and 1 fails
+        # harmlessly here; interface 2 is the one it reads, and that is real HID.
+        acm = p("functions", "acm.stand_in")
+        fs.mkdir(acm)
+        fs.symlink(acm, p("configs", "c.1", "acm.stand_in"))
+        fdir = p("functions", "hid.pad")
+        fs.mkdir(fdir)
+        for attr, value in (("protocol", 0), ("subclass", 0), ("report_length", 64),
+                            ("interval", 4), ("report_desc", GAMEPAD), ("no_out_endpoint", 1)):
+            fs.write(os.path.join(fdir, attr), value)
+        fs.symlink(fdir, p("configs", "c.1", "hid.pad"))
         fs.write(p("UDC"), kit.DECK_UDC)
 
     def start(self):
@@ -71,6 +71,8 @@ class FakeDeckController:
         desc = kit.parse_descriptors(self.dev)
         pad = [i for i in kit.interfaces(desc) if i["number"] == 2][0]
         self.gamepad_ep = next(e["address"] for e in pad["endpoints"] if e["address"] & 0x80)
+        # as on a Deck at rest: usbhid has all three interfaces (Steam's view of the controller)
+        assert kit.wait_for(lambda: self.drivers() == AT_REST, 15), self.drivers()
         path = self._hidg("hid.pad")
         assert kit.wait_for(lambda: os.path.exists(path), 10)
         self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)

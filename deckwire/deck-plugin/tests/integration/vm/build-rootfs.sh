@@ -109,7 +109,7 @@ cleanup
 trap - EXIT
 rm -f "$out/rootfs.img" "$out/rootfs.qcow2"
 mkfs.ext4 -q -L deckwire-it -d "$root" "$out/rootfs.img" "$IMAGE_SIZE"
-qemu-img convert -c -O qcow2 "$out/rootfs.img" "$out/rootfs.qcow2"
+qemu-img convert -c -O qcow2 -o compression_type=zstd "$out/rootfs.img" "$out/rootfs.qcow2"
 chroot "$root" pacman -Q > "$out/packages.txt"
 chmod 0644 "$out/vmlinuz" "$out/initramfs.img" "$out/rootfs.qcow2" "$out/packages.txt"
 rm -rf "$work" "$out/rootfs.img" "$out/$BOOTSTRAP"

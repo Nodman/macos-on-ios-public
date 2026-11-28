@@ -370,18 +370,19 @@ func runVsync(ids: [CGDirectDisplayID], seconds: Double, opt: Options,
               done: @escaping ([[String: Any]]) -> Void) {
     var ca: [CGDirectDisplayID: CADisplayLinkProbe] = [:]
     var cv: [CGDirectDisplayID: CVDisplayLinkProbe] = [:]
-    var first = true
     for id in ids {
         if opt.window, let s = screen(for: id) { animator.open(on: s) }
         if #available(macOS 14.0, *), let s = screen(for: id) {
-            let p = CADisplayLinkProbe(drivesAnimation: first)
-            first = false
+            // Every link steps the animation: its content then changes at least as often as the
+            // fastest link fires (see mainDisplayDriver).
+            let p = CADisplayLinkProbe(drivesAnimation: true)
             _ = makeDisplayLink(on: s, probe: p, requestHz: opt.requestHz)
             ca[id] = p
         }
         let c = CVDisplayLinkProbe()
         if c.start(id) { cv[id] = c }
     }
+    let mainDriver = mainDisplayDriver(measured: ids, opt: opt)
     let caProbes = ca, cvProbes = cv
     print("measuring vsync on \(ids.map { String($0) }.joined(separator: ", ")) for \(Int(seconds)) s ...")
     // Discard the first second (window appearing, links settling).
@@ -391,6 +392,7 @@ func runVsync(ids: [CGDirectDisplayID], seconds: Double, opt: Options,
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 + seconds) {
         var out: [[String: Any]] = []
+        mainDriver?.link?.invalidate()
         for id in ids {
             var r: [String: Any] = ["id": Int(id)]
             if let p = caProbes[id] {
@@ -493,10 +495,24 @@ func makeAnimationDriver(id: CGDirectDisplayID, requestHz: Int) -> CADisplayLink
     return p
 }
 
+// CADisplayLink callbacks for a secondary display can arrive at the MAIN display's rate (hosted
+// macOS 26 VM: 60 per second for a 90 Hz display beside a 60 Hz main one; about 82 once the 90 Hz
+// display was made main). When the main display is not being measured, put an animated window on
+// it too, stepped by its own link: a ProMotion main panel then stays at its top rate instead of
+// idling down and slowing the callbacks for every display, and the animation gets every wakeup.
+// Not recorded; returns nil when the main display is measured anyway or windows are off.
+func mainDisplayDriver(measured: [CGDirectDisplayID], opt: Options) -> CADisplayLinkProbe? {
+    let main = CGMainDisplayID()
+    guard opt.window, !measured.contains(main), let s = screen(for: main) else { return nil }
+    animator.open(on: s)
+    return makeAnimationDriver(id: main, requestHz: opt.requestHz)
+}
+
 func runCapture(id: CGDirectDisplayID, seconds: Double, opt: Options, done: @escaping ([String: Any]) -> Void) {
     if opt.window, let s = screen(for: id), animator.windows.isEmpty { animator.open(on: s) }
-    // Drive the animation from this display's own vsync.
+    // Drive the animation from this display's own vsync, and from the main display's.
     let driver = makeAnimationDriver(id: id, requestHz: opt.requestHz)
+    let mainDriver = mainDisplayDriver(measured: [id], opt: opt)
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, error in
         DispatchQueue.main.async {
             guard let content = content else {
@@ -505,12 +521,12 @@ func runCapture(id: CGDirectDisplayID, seconds: Double, opt: Options, done: @esc
                 Grant Screen Recording to your terminal app in System Settings > Privacy & Security >
                 Screen & System Audio Recording, quit and reopen the terminal, then run this again.
                 """)
-                driver?.link?.invalidate()
+                driver?.link?.invalidate(); mainDriver?.link?.invalidate()
                 done(["id": Int(id), "error": "no shareable content: \(error?.localizedDescription ?? "?")"])
                 return
             }
             guard let display = content.displays.first(where: { $0.displayID == id }) else {
-                driver?.link?.invalidate()
+                driver?.link?.invalidate(); mainDriver?.link?.invalidate()
                 done(["id": Int(id), "error": "display \(id) is not capturable (not in SCShareableContent)"])
                 return
             }
@@ -538,7 +554,7 @@ func runCapture(id: CGDirectDisplayID, seconds: Double, opt: Options, done: @esc
             stream.startCapture { err in
                 if let err = err {
                     DispatchQueue.main.async {
-                        driver?.link?.invalidate()
+                        driver?.link?.invalidate(); mainDriver?.link?.invalidate()
                         done(["id": Int(id), "error": "startCapture: \(err.localizedDescription)"])
                     }
                     return
@@ -548,7 +564,7 @@ func runCapture(id: CGDirectDisplayID, seconds: Double, opt: Options, done: @esc
                     probe.closeWindow()
                     stream.stopCapture { _ in
                         DispatchQueue.main.async {
-                            driver?.link?.invalidate()
+                            driver?.link?.invalidate(); mainDriver?.link?.invalidate()
                             probe.lock.lock()
                             var r = intervalStats(probe.complete)
                             let counts = probe.statusCounts

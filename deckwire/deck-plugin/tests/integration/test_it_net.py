@@ -15,10 +15,8 @@ import time
 import pytest
 
 import kit
-from sdcd import gadget as g
 
 NEUTRAL = (0x1D6B, 0x0104)
-HOST_MAC = None  # filled per test from status (derived from the machine's serial)
 
 DHCPCD_CONF = """\
 # deckwire integration test: a plain DHCPv4 client that asks for a router and DNS too
@@ -59,7 +57,7 @@ def test_interface_names_and_addresses(link):
     assert st["ncm_ifname"] == "usb0" and st["net"]["ifname"] == "usb0"
     # the host end is renamed by udev (e.g. enu1i2); the gadget end is not
     assert link["if"] != "usb0"
-    host_mac = kit.read(f"/sys/class/net/usb0/address")
+    host_mac = kit.read("/sys/class/net/usb0/address")
     assert host_mac == link["status"]["gadget"]["dev_mac"]
     peer = kit.sh("ip", "-n", "mac", "-br", "link", "show", link["if"]).stdout
     assert link["status"]["gadget"]["host_mac"] in peer

@@ -6,7 +6,6 @@ the plugin's writer produces become the expected evdev events; keyboard LEDs com
 through SET_REPORT with no OUT endpoint; f_hid's real back-pressure and disconnect
 behaviour, and what the writer does about them.
 """
-import ctypes
 import errno
 import fcntl
 import os
@@ -17,7 +16,6 @@ import time
 import pytest
 
 import kit
-from sdcd import gadget as g
 from sdcd import mousekbd
 from sdcd.deck import DeckInput
 from sdcd.mousekbd import MouseKeyboard
@@ -157,7 +155,8 @@ def test_input_report_and_rumble_through_hid_playstation(dualsense):
         assert (kit.EV_KEY, kit.BTN_SOUTH, 1) in got, got
         assert any(k == kit.EV_ABS and c == kit.ABS_X and v > 250 for k, c, v in got), got
         # rumble: an FF_RUMBLE effect played on the host's gamepad
-        effect = struct.pack("<HhHHHHH", FF_RUMBLE, -1, 0, 0, 0, 1000, 0) + \
+        # struct ff_effect (48 bytes on 64-bit): 14 bytes of header, padding, then the union
+        effect = struct.pack("<HhHHHHH2x", FF_RUMBLE, -1, 0, 0, 0, 1000, 0) + \
             struct.pack("<HH", 0xC000, 0x4000) + bytes(28)
         buf = bytearray(effect)
         fcntl.ioctl(ev.fd, EVIOCSFF, buf)

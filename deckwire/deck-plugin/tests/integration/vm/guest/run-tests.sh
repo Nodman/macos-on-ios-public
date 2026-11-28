@@ -37,7 +37,9 @@ if [ -f "$out/script.sh" ]; then
 	# development aid: run a script dropped into the results directory instead of the suite
 	bash "$out/script.sh"
 else
-	python3 -m pytest tests/integration -v -rs --junitxml="$out/junit.xml" "${args[@]}"
+	# with arguments, they name what to run (paths, -k ...); without, the whole suite
+	if [ ${#args[@]} -eq 0 ]; then args=(tests/integration); fi
+	python3 -m pytest -v -rs --junitxml="$out/junit.xml" "${args[@]}"
 fi
 rc=$?
 dmesg > "$out/dmesg.txt"

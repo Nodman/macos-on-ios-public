@@ -278,7 +278,8 @@ EVENT = struct.Struct("llHHi")
 def input_devices(dev: str) -> list[dict]:
     """Input devices created for the USB device: name, event node, capabilities (sysfs)."""
     out = []
-    for inp in sorted(glob.glob(f"{dev}:1.*/**/input/input*", recursive=True)):
+    # {dev}:1.N/0003:VVVV:PPPP.NNNN/input/inputK (no recursive glob: sysfs links loop)
+    for inp in sorted(glob.glob(f"{dev}:1.*/0003:*/input/input*")):
         caps = {}
         for k in ("ev", "key", "rel", "abs", "led"):
             words = (read(os.path.join(inp, "capabilities", k), "0") or "0").split()

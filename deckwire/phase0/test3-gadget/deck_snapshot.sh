@@ -41,10 +41,11 @@ dir="$out_root/$(date +%Y%m%d-%H%M%S)-$label-deck"
 mkdir -p "$dir" || exit 1
 
 gadget="${DECKWIRE_GADGET:-$here/../../deck-plugin/bin/deckwire-gadget}"
-if [ -x "$gadget" ]; then
-	{ echo "\$ $gadget status"; "$gadget" status 2>&1; echo "(exit $?)"; } > "$dir/gadget_status.txt"
+if [ -f "$gadget" ]; then
+	# through python3: a copy that came out of Decky's zip install has lost its executable bit
+	{ echo "\$ python3 $gadget status"; python3 "$gadget" status 2>&1; echo "(exit $?)"; } > "$dir/gadget_status.txt"
 	# --json includes the "owner" field (which process holds the cable: the plugin or an `up`)
-	"$gadget" status --json > "$dir/gadget_status.json" 2>&1
+	python3 "$gadget" status --json > "$dir/gadget_status.json" 2>&1
 else
 	echo "deckwire-gadget not found at $gadget (set DECKWIRE_GADGET)" > "$dir/gadget_status.txt"
 fi

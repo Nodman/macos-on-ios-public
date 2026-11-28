@@ -12,8 +12,14 @@ an Apple Silicon Mac: the Deck's port becomes one composite USB device with
 - the **DualSense** controller that Deck as Controller already presents;
 - a **mouse and keyboard** on one HID interface, with the **trackpads usable as a mouse**.
 
-**Nothing here has run on a Steam Deck or a Mac yet.** It was written and unit-tested in a Linux
-container without either device. See [Device test checklist](#device-test-checklist).
+**Nothing here has run on a Steam Deck or a Mac yet.** The gadget, its HID functions, the network
+link with real DHCP clients, NetworkManager and the controller grab have run against a **real Linux
+kernel** (7.2, USB loopback through `dummy_hcd`, see
+[Verified against a real kernel](#verified-against-a-real-kernel-dummy_hcd)), which is not a Deck and
+not a Mac. See [Device test checklist](#device-test-checklist) for what only the hardware can answer.
+
+Quick links: [Install](#installing-on-a-deck) · [Which mode for which step](#which-mode-for-which-step)
+· [Starting and leaving a stream](#starting-and-leaving-a-stream) · [CLI](#cli-bindeckwire-gadget)
 
 ## What differs from upstream
 
@@ -26,12 +32,14 @@ container without either device. See [Device test checklist](#device-test-checkl
 | Keyboard | none | Keyboard reports (modifiers + 6 keys, LED output report read back); "Type on the computer" box in the panel |
 | CLI | none | `bin/deckwire-gadget up/down/status` for Desktop Mode, without Decky |
 | Default connection | Bluetooth | USB cable (Bluetooth mode still works as upstream) |
+| Deck screen while connected | Blanked by default (`screen_off` on: the Deck is only a controller) | Left on by default (`screen_off` off: the Deck is the display). The option and the short-⋯ toggle remain |
+| Taking the controller | As soon as a host connects | Option `controller_grab`: "When the computer connects" (default, as upstream) or "Manually" (the cable carries network, mouse and keyboard until **Use as controller** is switched on in the panel). Over the cable, holding ⋯ 2 s gives the controller back to Steam **and keeps the cable up**; the panel switch takes it again |
 | Panel | | New "Cable" and "Trackpads" sections; "About" shows the version only (upstream's update check asks jmedina21's releases, so it is left out) |
 | Removed from the copy | | `.github/` (upstream's release workflow and issue templates), `docs/` (demo video), build output |
 
 Unchanged on purpose: the USB-mode (DRD) switch and all its checks and UEFI-variable backup
 (`usb.py` above the gadget part is byte-for-byte upstream), the controller grab and its release on
-unplug, exit and crash (`--restore` at plugin load), the **hold ⋯ for 2 s** escape, the DualSense
+unplug, exit and crash (`--restore` at plugin load), the **hold ⋯ for 2 s** escape (over the cable it now keeps the cable up, see the table), the DualSense
 encoding, rumble, haptics and every Bluetooth path. No new UEFI offsets were added.
 
 ## Layout
@@ -60,7 +68,7 @@ in userspace. Function set, speed and identity are saved when changed and apply 
 
 | Function | configfs | What |
 |---|---|---|
-| `dualsense` | `functions/hid.dualsense` | Upstream's DualSense USB HID: report 0x01 in (64 bytes), 0x02 out, feature reports preloaded via `GADGET_HID_WRITE_GET_REPORT`; `report_length` 64, 1 ms interval. Interface 0, as upstream. |
+| `dualsense` | `functions/hid.dualsense` | Upstream's DualSense USB HID: report 0x01 in (64 bytes), 0x02 out, feature reports 0x05 (calibration), 0x09 (pairing info) and 0x20 (firmware info) preloaded via `GADGET_HID_WRITE_GET_REPORT` (Linux 6.12+) **right after binding**, by `deckwire-gadget up` as well as the plugin: a host asks for them while enumerating, and f_hid answers an ID nobody loaded with zeros after 2.5 s, which Linux's hid-playstation rejects (seen with dummy_hcd before this was fixed). `report_length` 64, 1 ms interval. Interface 0, as upstream. |
 | `mousekbd` | `functions/hid.mousekbd` | Report 0x10 mouse (10 bytes: 5 buttons, 16-bit X/Y, 16-bit wheel, 16-bit AC Pan), report 0x11 keyboard (9 bytes: modifiers, reserved, 6 keys), output report 0x11 LEDs (2 bytes). The IDs avoid every DualSense report ID (0x01 in, 0x02 out, ...): under the Sony identity this interface has the DualSense's VID/PID too, so a driver that opens all of its interfaces can't mistake mouse reports for controller input, and its rumble reports are never read as LEDs. `report_length` 10, 1 ms. `no_out_endpoint` 1 where the kernel has it, so LEDs arrive as SET_REPORT on endpoint 0 (one endpoint saved); without it the interface simply gets an OUT endpoint. Both paths reach `read()`. |
 | `ncm` | `functions/ncm.usb0` | CDC-NCM. `host_addr` (the Mac's end) and `dev_addr` (the Deck's) derived from the Deck's DMI serial number: SHA-256 of `deckwire:ncm:<role>:<serial>`, first 6 bytes, locally administered unicast. Stable across boots, so the Mac keeps one network service. |
 
@@ -68,11 +76,18 @@ in userspace. Function set, speed and identity are saved when changed and apply 
   (as upstream); `neutral` uses `1d6b:0104` (Linux Foundation, Multifunction Composite Gadget). Neutral
   exists to test whether macOS rejects "DualSense + network + extra HID"; with it, games and Steam
   will probably not treat the controller as a DualSense.
+  **Found on a Linux host:** under the Sony identity, Linux's `hid-playstation` claims *every* HID
+  interface of a 054c:0ce6/0df2 device, fails on the mouse/keyboard one (it is no DualSense), and
+  `hid-generic` then leaves it alone: **on a Linux host the trackpad mouse and the keyboard do nothing
+  with the Sony identity**; with `neutral` they work. What macOS does with that interface is unknown
+  and is now the first mouse item on the [device checklist](#device-test-checklist).
 - **Function set** (`usb_functions`): any subset of `ncm,dualsense,mousekbd`; `dualsense` alone builds
-  what upstream builds (plus `bcdUSB`/`max_speed` from the speed option; choose `high-speed` for an
-  exact match).
-- **Speed** (`usb_speed`): `super-speed-plus` (default, `bcdUSB` 0x0320), `super-speed` (0x0300),
-  `high-speed` (0x0200). The kernel rewrites `bcdUSB` to match the speed it really connects at.
+  what upstream builds (plus `max_speed` from the speed option; choose `high-speed` for an exact
+  match).
+- **Speed** (`usb_speed`): `super-speed-plus` (default), `super-speed`, `high-speed`, written to
+  `max_speed`. The plugin also writes a matching `bcdUSB`, but the kernel (composite.c) replaces it
+  with what the link really is: on a SuperSpeed-capable controller (dwc3, dummy_hcd) the host sees
+  0x0320 at SuperSpeed and 0x0210 at high speed (checked with dummy_hcd).
   **Whether the Deck's dwc3 trains at SuperSpeed in device mode at all is unverified**, and it is one
   of the project's key open questions. The status shows `current_speed` (what was negotiated) and
   `maximum_speed` (what the controller claims) from `/sys/class/udc/<udc>/`.
@@ -83,6 +98,9 @@ in userspace. Function set, speed and identity are saved when changed and apply 
 - Teardown walks the gadget: unbind, unlink every link in every configuration, remove configuration
   strings and configurations, every function, gadget strings, `os_desc` links, then the gadget.
 - If another gadget holds the UDC (for example upstream's), binding fails with a clear message.
+- f_hid allows only **four HID functions in the whole kernel** (`HIDG_MINORS`; creating a fifth fails
+  with ENODEV, seen with dummy_hcd). deckwire uses two, so even a leftover Deck as Controller gadget
+  (one) leaves room.
 
 ## Trackpads as a mouse
 
@@ -106,7 +124,7 @@ longer sees those four. Without it there is no middle button.
 
 **Switching:** hold **⋯** and press **R1** (option `toggle_chord`: R1, L1, R3, L3, View, Menu or off),
 or use the panel. The chord button is hidden from the Mac until released, the ⋯ press that made the
-chord does not toggle the screen, and **holding ⋯ for 2 s still stops** controller mode. Feedback: two
+chord does not toggle the screen, and **holding ⋯ for 2 s still gives the controller back to Steam**. Feedback: two
 haptic ticks for mouse, one for touchpad. Wired only; Bluetooth keeps upstream's ⋯ behaviour exactly.
 
 Motion (all in `pointer.py`, defaults in `PadSettings`):
@@ -167,14 +185,17 @@ The daemon's state event carries `wired`:
          "prefix": 30, "carrier": true, "operstate": "up", "leased": true, "client_mac": "…"}}
 ```
 
-plus `mouse_available` and `keyboard_leds`. The same status (with the owner's pid) is written to
+plus `mouse_available`, `keyboard_leds` and `controller_wanted` (whether the controller is taken
+when a computer is attached; the panel's **Use as controller**). The same status (with the owner's pid) is written to
 `/run/deckwire/link.json` by the process that owns the cable (`/run/deckwire/owner.json`), so another component can find the
 Mac's address (`net.mac_ip` once `net.leased`) to launch the stream client against.
 
 ## CLI: `bin/deckwire-gadget`
 
-Runs as root in Desktop Mode without Decky (system Python). The hardware test kit calls exactly these
-names.
+Runs as root in **Desktop Mode** (Konsole) without Decky, with the system Python. It needs your
+`deck` user's sudo password (SteamOS has none until you set one with `passwd`). The hardware test
+kit calls exactly these names. If the file lost its executable bit on the way (Decky's zip install
+does not keep it), run it as `sudo python3 bin/deckwire-gadget …`.
 
 ```sh
 sudo bin/deckwire-gadget up [--functions ncm,dualsense,mousekbd] \
@@ -184,78 +205,206 @@ sudo bin/deckwire-gadget status [--json]
 sudo bin/deckwire-gadget down
 ```
 
-- `up` builds and binds the gadget; with `--net` (default) it configures the interface and serves
-  DHCP. It prints the status as JSON, stays in the foreground until Ctrl-C, SIGTERM, SIGHUP
-  (Konsole closed, ssh dropped) or `down`, and removes everything when it ends, including after a
-  failed start. It refuses to start while the plugin (or another `up`) owns the cable.
-  Exit codes: 0 ok, 1 failed, 2 bad arguments.
+- `up` builds and binds the gadget, preloads the DualSense's feature reports, and with `--net`
+  (default) configures the interface and serves DHCP. It prints the status as JSON (again on every
+  change), stays in the foreground until Ctrl-C, SIGTERM, SIGHUP (Konsole closed, ssh dropped) or
+  `down`, and removes everything when it ends, including after a failed start. It refuses to start
+  while the plugin (or another `up`) owns the cable. Exit codes: 0 ok, 1 failed, 2 bad arguments.
 - Without `--grab` the Deck's controller is never touched, so `up --functions ncm --no-net` is a pure
   enumeration / link-speed test. With `--grab` it runs the full daemon (needs the system Python's
-  `dbus` and `gi`, as the plugin does); hold ⋯ for 2 s to stop.
-- `down` stops the cable's owner (a running `up`, or the plugin's daemon, via `owner.json`), waits
-  for it to clean up, then gives the controller back to usbhid and removes anything a crashed owner
-  left behind. If the owner doesn't stop within 10 s it leaves its gadget alone and exits 1.
-- `status` reads sysfs live, the owner from `owner.json` and the lease from `link.json`.
+  `dbus` and `gi`, as the plugin does); hold ⋯ for 2 s to stop it.
+- **Known gap:** `up --grab` killed with SIGKILL (or by the out-of-memory killer) can't clean up: the
+  Deck's controls stay away from Steam and the gadget stays bound (checked with dummy_hcd). Recover
+  with `sudo bin/deckwire-gadget down` (or a plugin reload, or a reboot).
+- `down` stops the cable's owner (a running `up`, or the plugin's daemon), waits until it has
+  **exited**, then gives the controller back to usbhid and removes anything a crashed owner left
+  behind. If the owner doesn't stop within 10 s it leaves its gadget alone and exits 1.
+- `status` reads sysfs live, the owner and the lease from the files below.
 
-## Installing on a Deck (UNTESTED)
+Ownership: one process owns the cable at a time. It holds an exclusive `flock` on
+`/run/deckwire/owner.json.lock` for its lifetime (the kernel drops it when the process dies, however
+it dies); `owner.json` next to it only says who that is. Clean-up after a crash (`down`, the
+plugin's `--restore`) takes the same lock, so it never removes a new owner's files.
 
-These steps follow upstream's and have not been tried with this fork.
+## Which mode for which step
 
-1. Build the zip on any machine with Node and pnpm: `pnpm install && scripts/package.sh`
-   (needs `rsync` and `zip`) → `out/deckwire.zip`.
-2. On the Deck, in Game Mode: **⋯ → Decky → ⚙ → General → Developer mode** on, then
-   **Developer → Install Plugin from ZIP File** and pick `deckwire.zip`. Turn off Deck as Controller
-   if it is installed.
+| Step | Where |
+|---|---|
+| Phase 0 test 3, the CLI (`deckwire-gadget up/status/down`), `deck_snapshot.sh`, `nettest.py` | **Desktop Mode**, Konsole, with sudo |
+| Simplest first stream over the cable | **Desktop Mode**: `sudo bin/deckwire-gadget up --functions ncm`, then the desktop Punktfunk app on the Deck, connecting to the Mac at its cable address (`status` shows it once leased: 10.77.90.2) |
+| Installing and using the plugin | **Gaming Mode**, from the Quick Access Menu (⋯ → Decky → deckwire) |
+
+## Starting and leaving a stream
+
+With the plugin in Gaming Mode:
+
+1. **Start:** in deckwire turn on **Cable to the computer**, plug in the Mac, then start the stream in
+   the Punktfunk client. With "Take the controller: When the computer connects" (default) the Deck's
+   controls go to the Mac as soon as it enumerates the device; with "Manually" they stay with Steam
+   (so you can navigate the client with buttons) until you switch on **Use as controller** in the panel.
+2. **While streaming** the plugin owns the controls: ⋯ and STEAM don't reach SteamOS, so neither a
+   Decky panel nor the Punktfunk client's menu can be opened with buttons, and the client's own leave
+   chord (L1+R1+Start+Select) can't work because the client sees no controller.
+3. **Leave:** hold **⋯ for 2 s**. The controls go back to Steam and the cable (network, mouse,
+   keyboard) stays up, so the stream keeps running; now use the client's Stop. **Use as controller**
+   in the panel takes the controls again without unplugging.
+4. The **touchscreen keeps working throughout**. In Gaming Mode a swipe in from the right edge opens
+   the Quick Access Menu and from the left edge the Steam menu (long-standing SteamOS behaviour as far
+   as we know; **to confirm on the Deck**).
+
+Double input: while the plugin has the controller the Punktfunk client gets no buttons (no doubled
+pad input), but **touches on the Deck's screen still reach the Mac through the Punktfunk client**. To
+have all input go over the gadget only, set this Deck to view-only on the host (Punktfunk's host
+control has an access preset for that; see `deckwire/mac-host/README.md`).
+
+Phase 3 idea, not built: listen passively for a chord while Steam owns the controller, so a stream
+can be entered and left without the touchscreen.
+
+## Installing on a Deck
+
+Prerequisites: [Decky Loader](https://decky.xyz) installed; if Deck as Controller is installed, its
+own **Use as controller** turned off (or the plugin disabled) so the two don't fight over the port
+(deckwire refuses to bind while another gadget holds it); for the CLI only, a sudo password.
+
+**Download (no build needed):** every push that touches the plugin runs the `deckwire gadget` workflow
+(`.github/workflows/deckwire-gadget.yml`). Open the repository's **Actions** tab → **deckwire gadget**
+→ the latest successful run on branch `claude/festive-brown-b3qf7x` → **Artifacts** →
+**deckwire-plugin** (kept 90 days; downloading needs a GitHub login). The download is a zip that
+contains `deckwire.zip`: unzip it once and copy `deckwire.zip` to the Deck (USB stick, KDE Connect,
+`scp`, or download it on the Deck in Desktop Mode).
+
+Then on the Deck, in Gaming Mode (menu names from Decky Loader 3.x; **not verified on a Deck here**):
+
+1. **⋯ → Decky (plug icon) → ⚙ Settings → General → Developer mode** on.
+2. **⚙ Settings → Developer → Install Plugin from ZIP File → Browse**, pick `deckwire.zip`, confirm.
 3. Turn on USB mode from the plugin (same switch as upstream: Deck OLED BIOS F7G0114 only; other BIOS
    versions show the manual BIOS steps). The Deck restarts.
-4. Open deckwire, check the "Cable" options, turn on **Use as controller**, plug in the Mac.
+4. Open deckwire, check the "Cable" options, turn on **Cable to the computer**, plug in the Mac.
 
-Or, for testing in Desktop Mode: copy this folder to the Deck and run `sudo bin/deckwire-gadget …`.
+**Build it yourself instead:** on any machine with Node 22 and pnpm 11.0.8 (`package.json`'s
+`packageManager`; `corepack enable` provides it), plus `rsync` and `zip`:
+`pnpm install --frozen-lockfile && scripts/package.sh` → `out/deckwire.zip`. Or, for testing in
+Desktop Mode only, copy this folder to the Deck and run `sudo python3 bin/deckwire-gadget …`.
+
 To debug, `sudo touch /run/deckwire-debug` before starting; logs are in Decky's plugin log.
+
+## Verified against a real kernel (dummy_hcd)
+
+`tests/integration/` runs the plugin's own code against a real Linux kernel: `dummy_hcd`, the
+kernel's loopback USB controller, provides a device controller (where the gadget binds, as on the
+Deck's dwc3) and a host controller whose bus is enumerated by the same kernel's host drivers
+(usbhid, hid-playstation, hid-generic, cdc_ncm). It runs in a throwaway Arch Linux VM (stock kernel
+7.2.11, systemd 262, NetworkManager 1.58, dhcpcd 10.5, Python 3.14; all pinned to the Arch Linux
+Archive of 1 Nov 2026), under KVM in CI. A second dummy controller carries a stand-in for the
+Deck's controller (28de:1205) so `--grab` runs too. What it showed:
+
+- **Gadget:** configfs accepts every attribute in the plugin's order; it binds; for each function
+  set (`dualsense`, `ncm,dualsense`, `ncm,dualsense,mousekbd`, `ncm`), identity and speed the host
+  enumerates the expected VID/PID, strings, device class (0xEF/02/01 only with NCM), one IAD
+  covering exactly the two NCM interfaces, interface order (DualSense 0), endpoint types, sizes and
+  1 ms intervals, `no_out_endpoint` (mouse/keyboard: one IN endpoint), at high speed and SuperSpeed;
+  `status`/`status --json` report the negotiated speed, functions, addresses and owner;
+  `down`, SIGTERM, SIGHUP and SIGINT leave nothing behind; a second instance is refused; a build
+  failing half way (UDC taken; a value configfs refuses) is undone.
+- **DualSense:** Linux's hid-playstation accepts the emulation (gamepad, motion sensors, touchpad),
+  reads the preloaded calibration, pairing and firmware reports byte for byte without f_hid's 2.5 s
+  wait, sees buttons and sticks from the plugin's encoder, and its rumble reaches the plugin's
+  rumble parser through the OUT endpoint.
+- **Mouse/keyboard** (neutral identity): the descriptor parses into a 5-button mouse with wheel and
+  horizontal wheel and a keyboard with LEDs; the writer's reports arrive as the right evdev events;
+  Caps/Num/Scroll Lock come back through SET_REPORT with the report ID first; GET_REPORT on it is
+  answered at once. Under the Sony identity Linux leaves this interface unbound (see above).
+- **f_hid semantics:** one report in flight, then EAGAIN and `select()` not writable while the host
+  doesn't poll; the slot frees when it polls again (and the held report is then delivered, late);
+  ESHUTDOWN (not EAGAIN) before configuration and after an unplug; while unplugged, `read()` fails
+  and `poll()` says readable, so the LED reader now waits instead of ending; stale motion is dropped;
+  an owed key-up is retried and ends the host's key repeat; a button stays pressed on the host after
+  `close()` unless released first; removing the gadget with `/dev/hidgN` open is fine.
+- **Network:** `usb0` keeps its name (the host end is renamed by udev, e.g. `enu1i2`); with the host
+  end in its own network namespace, dhcpcd and systemd-networkd both get 10.77.90.2/30 with no router
+  and no DNS server (lease 24 h, renewal 12 h), renew it, get it again after an unplug and re-plug,
+  and ping and `phase0/test3-gadget/nettest.py` work across the link (dummy_hcd's throughput means
+  nothing). NetworkManager leaves `usb0` unmanaged with deckwire's file (its `+=` adds to other
+  `unmanaged-devices` settings), forgets it after `down`, and does manage `usb0` without the file
+  (the control case).
+- **Controller grab:** `up --grab` unbinds usbhid from the controller's three interfaces, holds the
+  gamepad interface through usbfs (usbhid can't bind it meanwhile), sends its settings commands,
+  turns its reports into DualSense and (in mouse mode) pointer events on the host, and on SIGTERM,
+  SIGHUP or a 2 s ⋯ hold gives all three interfaces back to usbhid. After SIGKILL nothing rebinds
+  them until `down` (the gap above).
+- **Phase 0 Deck scripts:** `deck_snapshot.sh` records the live gadget correctly;
+  `deck_power_log.sh` runs and summarises (with a fake power-supply tree: the VM has no battery).
+
+What dummy_hcd **cannot** tell us, still for the Deck and the Mac: the Deck's dwc3 controller in
+device mode (its endpoint and FIFO budget for this composite, SuperSpeed link training, cable and
+port behaviour, DRD switching); real throughput; macOS's USB, HID, game-controller and NCM/DHCP
+stacks (does it accept the composite, the DualSense with extra interfaces, the mouse/keyboard under
+the Sony identity, the "Allow accessory" prompt); the real Deck controller's firmware (lizard mode,
+haptics, report timing); SteamOS's own NetworkManager configuration and its older kernel (6.16 /
+6.18 in SteamOS 3.8; the tests ran on 7.2).
 
 ## Development
 
 ```sh
-pytest                      # in this folder; Python 3.11+, no device needed
-pnpm install && pnpm typecheck && pnpm build
+pytest                      # in this folder; Python 3.11+, no device, no root
+pnpm install --frozen-lockfile && pnpm typecheck && pnpm build
 ```
 
-The tests run the gadget builder against a fake configfs that enforces configfs rules (attributes
-only where the kernel makes them, no rmdir while linked or bound), parse both HID report descriptors
-and decode the reports the code writes, cover the trackpad logic, the DHCP exchange, the network
-commands, the CLI interface, and the daemon's report loop (with D-Bus and GLib stubbed out).
+The unit tests run the gadget builder against a fake configfs that enforces configfs rules
+(attributes only where the kernel makes them, no rmdir while linked or bound, `/dev/hidgN` appearing
+after binding), parse both HID report descriptors and decode the reports the code writes, model
+f_hid's one-report back-pressure, and cover the trackpad logic, the DHCP exchange, the network
+commands, cable ownership between processes, the CLI and the daemon (with D-Bus and GLib stubbed).
+The fakes follow what the real-kernel tests showed.
+
+Real-kernel integration tests (Linux host with KVM preferred; root for the image build):
+
+```sh
+sudo apt-get install qemu-system-x86 qemu-utils zstd e2fsprogs     # or your distro's
+sudo tests/integration/vm/build-rootfs.sh /tmp/deckwire-it-image     # ~1 min, ~600 MB download
+tests/integration/vm/run-vm.sh /tmp/deckwire-it-image /tmp/deckwire-it-results [pytest args]
+```
+
+`run-vm.sh` boots the VM (no network card; the repository is shared read-only), runs
+`pytest tests/integration` inside it and leaves `guest.log`, `junit.xml`, `dmesg.txt`, the journal
+and per-test evidence (lsusb output, status JSON, DHCP leases) in the results directory. Without KVM
+it falls back to emulation, which works but is several times slower. The tests skip themselves
+outside that VM: they reconfigure USB and networking, so they run only as root with `DECKWIRE_IT=1`,
+inside the VM (or with `DECKWIRE_IT_ALLOW_HOST=1`), with dummy_hcd's two controllers as the only
+UDCs, and, unless allowed, with no real USB device attached.
 
 ## Device test checklist
 
-For the owner, on the real Deck and Mac. Nothing below has been observed yet.
+For the owner, on the real Deck and Mac. Nothing below has been observed on them yet; the items
+dummy_hcd already answered on Linux are left out (see above). **Enumeration, link speed and
+throughput are Phase 0 test 3:** run them from the run book, `deckwire/phase0/README.md` ("Test 3"),
+which uses this CLI, `deck_snapshot.sh` and `nettest.py`; they are not repeated here.
 
-**Gadget and enumeration** (`sudo bin/deckwire-gadget up --no-net …`, then `status`)
+**macOS and the gadget** (after Phase 0 test 3)
 
-- [ ] `--functions dualsense --speed high-speed`: behaves exactly like Deck as Controller (Mac sees a
-      DualSense Edge in System Information; games and Steam work; rumble works).
-- [ ] Default (all three, `super-speed-plus`, sony): System Information shows the DualSense **and** the
-      Mac still treats it as a game controller (GameController-based game, Steam).
+- [ ] `--functions dualsense --speed high-speed`: behaves exactly like Deck as Controller (games and
+      Steam see a DualSense Edge; rumble works).
+- [ ] Default (all three, sony): the Mac still treats the DualSense as a game controller
+      (GameController-based game, Steam).
+- [ ] **Sony identity, mouse and keyboard:** do the trackpad mouse and "Type on the computer" work
+      on the Mac? (Linux leaves that interface unbound under the DualSense's VID/PID.) If not, note
+      it and retry with `--identity neutral`.
 - [ ] Same with `--identity neutral`: is the controller still usable? Note which.
 - [ ] macOS "Allow accessory to connect?" prompt appears and accepting it is remembered.
 - [ ] Keyboard Setup Assistant: macOS will most likely open it on first connect, since the
-      gadget has a keyboard it doesn't know (either identity). Close it or finish it once; note
-      whether it comes back on every connect.
+      gadget has a keyboard it doesn't know. Close it or finish it once; note whether it comes back.
 - [ ] With the Sony identity: Steam / SDL / games don't treat the mouse/keyboard interface as a
       second controller, and rumble still works.
-- [ ] `status`: `speed` (negotiated) and `udc_max_speed` with a USB 3 C-to-C cable, and with a USB 2
-      cable. **SuperSpeed in device mode is the key open question.** Also System Information's speed.
-- [ ] `ls /dev/hidg*` matches what `status` and the log say for each function.
 - [ ] `down` removes everything (`ls /sys/kernel/config/usb_gadget` empty) and the Deck's controls
       work again in Steam.
 
-**Network** (`sudo bin/deckwire-gadget up`)
+**Network on the Mac** (`sudo bin/deckwire-gadget up`)
 
 - [ ] A new network service appears on the Mac and gets 10.77.90.2 by DHCP with no configuration.
 - [ ] The Mac's default route and DNS stay on Wi-Fi/Ethernet (`route get default`, `scutil --dns`).
-- [ ] `ping 10.77.90.1` from the Mac; `ping 10.77.90.2` from the Deck.
-- [ ] NetworkManager leaves `usb0` alone (`nmcli device` shows it unmanaged; no "Wired connection").
+- [ ] NetworkManager on SteamOS leaves `usb0` alone (`nmcli device` shows it unmanaged; no "Wired
+      connection").
 - [ ] Unplug and replug: the Mac gets the same address again; `status` shows link down then up.
-- [ ] `iperf3` both directions; record numbers with the negotiated speed.
 - [ ] The MAC addresses (and the Mac's network service) stay the same after a Deck reboot.
 
 **Trackpads and keyboard** (plugin, or `up --grab --pad-mode mouse`)
@@ -271,7 +420,11 @@ For the owner, on the real Deck and Mac. Nothing below has been observed yet.
       refuses with a message and the first keeps working.
 - [ ] ⋯ + R1 switches modes (double/single tick); the DualSense touchpad stops reporting touches in
       mouse mode; R1 doesn't reach the game.
-- [ ] Hold ⋯ 2 s still stops and returns the controls to Steam, in both modes.
+- [ ] Plugin: hold ⋯ 2 s gives the controls back to Steam while the stream keeps running; **Use as
+      controller** takes them again. CLI `up --grab`: hold ⋯ 2 s stops it.
+- [ ] "Take the controller: Manually": Steam keeps the controls after plugging in until the switch.
+- [ ] Touchscreen edge swipes open the Quick Access Menu (right) and the Steam menu (left) while the
+      plugin holds the controls.
 - [ ] Caps Lock on the Mac: `keyboard_leds` in the plugin log/state follows it.
 - [ ] "Type on the computer" types text (US layout) into a Mac text field.
 - [ ] Haptic tick on pad clicks in mouse mode.
