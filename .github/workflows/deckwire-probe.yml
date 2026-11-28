@@ -1,0 +1,58 @@
+# One-off probe: is Actions enabled on this fork, and what do the hosted runners offer?
+# deckwire only; unrelated to the macos-on-ios code in this repository.
+name: deckwire probe
+on:
+  push:
+    branches: [claude/festive-brown-b3qf7x]
+    paths: ['.github/workflows/deckwire-probe.yml']
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: System
+        run: |
+          sw_vers; uname -m; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          xcodebuild -version || true; swiftc --version; clang++ --version | head -2
+          cmake --version | head -1 || true; cargo --version || true; rustup show active-toolchain || true
+          bash --version | head -1; python3 --version; which bun pnpm node || true
+      - name: Metal
+        run: |
+          cat > m.swift <<'SWIFT'
+          import Metal
+          let all = MTLCopyAllDevices()
+          print("devices:", all.map { $0.name })
+          if let d = MTLCreateSystemDefaultDevice() {
+            print("default:", d.name, "apple7:", d.supportsFamily(.apple7), "mac2:", d.supportsFamily(.mac2),
+                  "maxBuffer:", d.maxBufferLength)
+            let src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k(uint3 t [[thread_position_in_grid]]) {}"
+            do {
+              let lib = try d.makeLibrary(source: src, options: nil)
+              let p = try d.makeComputePipelineState(function: lib.makeFunction(name: "k")!)
+              print("threadExecutionWidth:", p.threadExecutionWidth, "maxThreads:", p.maxTotalThreadsPerThreadgroup)
+            } catch { print("compute pipeline failed:", error) }
+          } else { print("default: none") }
+          SWIFT
+          swiftc -O m.swift -o m && ./m
+      - name: Displays
+        run: system_profiler SPDisplaysDataType | head -30 || true
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Kernel and gadget modules
+        run: |
+          uname -r; nproc; free -g | sed -n 2p; ls -l /dev/kvm || true
+          for m in libcomposite dummy_hcd usb_f_hid usb_f_ncm; do
+            printf '%s: ' "$m"; modinfo -n "$m" 2>&1 | head -1
+          done
+          sudo modprobe libcomposite && echo "libcomposite loaded" || true
+          sudo modprobe dummy_hcd && echo "dummy_hcd loaded" || true
+          ls /sys/class/udc 2>/dev/null || echo "no udc"
+          apt-cache policy "linux-modules-extra-$(uname -r)" | head -3 || true
