@@ -16,7 +16,8 @@ repo="$(cd "$(dirname "$0")/../../../../.." && pwd)"
 mkdir -p "$results"
 results="$(cd "$results" && pwd)"
 rm -rf "${results:?}/"*
-printf '%s ' "$@" > "$results/pytest-args"
+: > "$results/pytest-args"
+if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$results/pytest-args"; fi
 # development aid: VM_SCRIPT=file runs that script in the VM instead of the suite
 if [ -n "${VM_SCRIPT:-}" ]; then cp "$VM_SCRIPT" "$results/script.sh"; fi
 qemu-img create -q -f qcow2 -F qcow2 -b "$images/rootfs.qcow2" "$results/overlay.qcow2"

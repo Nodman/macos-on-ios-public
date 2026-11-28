@@ -19,6 +19,12 @@ CLI = os.path.join(os.path.dirname(__file__), "..", "bin", "deckwire-gadget")
 DRIVER = os.path.join(os.path.dirname(__file__), "cli_driver.py")
 
 
+@pytest.fixture(autouse=True)
+def _as_root(monkeypatch):
+    """`up` and `down` refuse without root; these tests run against fakes, as any user (CI)."""
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+
 @pytest.fixture(scope="module")
 def cli():
     loader = importlib.machinery.SourceFileLoader("deckwire_gadget", CLI)

@@ -18,10 +18,12 @@ SETS = ["dualsense", "ncm,dualsense", "ncm,dualsense,mousekbd", "ncm"]
 EDGE_VID, EDGE_PID = 0x054C, 0x0DF2
 NEUTRAL_VID, NEUTRAL_PID = 0x1D6B, 0x0104
 # speed option -> (sysfs `speed` on the host side, UDC current_speed, bcdUSB the host sees)
-SPEEDS = {"high-speed": ("480", "high-speed", 0x0200),
-          "super-speed": ("5000", "super-speed", 0x0300),
-          # dummy_hcd stops at SuperSpeed (5 Gb/s); the kernel rewrites bcdUSB to 3.20 for a
-          # gadget that asked for SuperSpeed Plus all the same
+# The bcdUSB the plugin writes is not what the host sees: composite.c sets it from the speed
+# actually connected at, on a SuperSpeed-capable controller (dummy_hcd here, dwc3 on the Deck)
+# 0x0320 at SuperSpeed and 0x0210 at high speed (0x0200/0x0201 only on USB 2 controllers).
+# dummy_hcd stops at SuperSpeed (5 Gb/s), so super-speed-plus connects at super-speed.
+SPEEDS = {"high-speed": ("480", "high-speed", 0x0210),
+          "super-speed": ("5000", "super-speed", 0x0320),
           "super-speed-plus": ("5000", "super-speed", 0x0320)}
 HID, CDC, CDC_DATA = 3, 2, 10
 
@@ -174,10 +176,12 @@ def test_build_failing_half_way_leaves_nothing():
         r = kit.cli("up", timeout=60)
         assert r.returncode == 1
         assert "in use by the gadget 'deckwire_it_blocker'" in r.stdout
-        kit.assert_clean()
+        assert os.listdir(kit.CONFIGFS) == ["deckwire_it_blocker"]  # theirs is untouched
+        assert kit.read(blocker + "/UDC") == kit.UDC
     finally:
         from sdcd import gadget as g
         g.Gadget(name="deckwire_it_blocker").teardown()
+    kit.assert_clean()
 
 
 def test_kernel_refusing_a_value_cleans_up(tmp_path):
