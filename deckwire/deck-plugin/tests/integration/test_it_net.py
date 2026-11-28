@@ -159,14 +159,17 @@ def test_systemd_networkd_gets_the_lease(link, tmp_path):
     kit.write(network, f"[Match]\nMACAddress={mac}\n[Network]\nDHCP=ipv4\nLinkLocalAddressing=no\n"
                        "IPv6AcceptRA=no\n[DHCPv4]\nUseDNS=yes\nUseRoutes=yes\n")
     log = open(tmp_path / "networkd.log", "w+")
-    proc = subprocess.Popen(["ip", "netns", "exec", "mac", "/usr/lib/systemd/systemd-networkd"],
+    # /sys read-only in that namespace's private mounts: networkd then doesn't wait for udev,
+    # which never sees interfaces outside the root namespace
+    proc = subprocess.Popen(["ip", "netns", "exec", "mac", "sh", "-c",
+                             "mount -o remount,ro /sys && exec /usr/lib/systemd/systemd-networkd"],
                             stdout=log, stderr=subprocess.STDOUT,
                             env={**os.environ, "SYSTEMD_LOG_LEVEL": "debug"})
 
-    def output():
+    def output(tail=6000):
         log.flush()
         log.seek(0)
-        return log.read()[-6000:]
+        return log.read()[-tail:]
     try:
         assert kit.wait_for(lambda: "10.77.90.2/30" in kit.ns_addrs("mac", link["if"]), 30), output()
         ifindex = kit.sh("ip", "-n", "mac", "-o", "link", "show", link["if"]).stdout.split(":")[0]
@@ -186,7 +189,7 @@ def test_systemd_networkd_gets_the_lease(link, tmp_path):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-        kit.save("networkd.log", output())
+        kit.save("networkd.log", output(10 ** 7))
         log.close()
         os.remove(network)
         kit.sh("systemctl", "unmask", "--runtime", *units, check=False)

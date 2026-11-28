@@ -334,9 +334,12 @@ def stall(dev: str, fd: int):
     """The host stops polling the interface (usbhid unbound), and f_hid's one slot is full."""
     unbind_usbhid(dev, 1)
     time.sleep(0.2)  # a transfer the host had already started may still complete
-    while writable(fd):
+    for _ in range(100):
+        if not writable(fd):
+            break
         os.write(fd, mousekbd.mouse_report(0, 0, 0))
         time.sleep(0.05)
+    assert not writable(fd), "the host kept polling after usbhid was unbound"
 
 
 def test_one_report_in_flight_then_eagain(mk_host):
@@ -369,9 +372,18 @@ def test_stale_motion_dropped_and_owed_key_up_retried(mk_host):
     # a keystroke the host stops reading in the middle of: key-down taken, key-up owed
     _, kbd = mk_inputs(dev)
     unbind_usbhid(dev, 1)
-    time.sleep(0.2)  # whatever the host had started on is done; the slot is free
-    assert writable(mk.fd) and not mk.keys_down
-    mk.type_text("a")  # the key-down goes into the free slot; the key-up times out (0.5 s)
+    time.sleep(0.2)
+    key_a = mousekbd.keyboard_report(0, (0x04,))
+    assert mk._send_now(lambda: key_a, mk._keys_pressed, 1)  # the key-down is taken
+    # the host may still take a report or two right after the unbind: keep the slot holding
+    # the key-down until it really stops
+    for _ in range(100):
+        if not writable(mk.fd):
+            break
+        os.write(mk.fd, key_a)
+        time.sleep(0.05)
+    assert not writable(mk.fd), "the host kept polling after usbhid was unbound"
+    mk.flush()  # the key-up can't go: it is owed
     assert mk.keys_down
     bind_usbhid(dev, 1)
     _, kbd = mk_inputs(dev)

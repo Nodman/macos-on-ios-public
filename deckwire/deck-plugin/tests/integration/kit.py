@@ -254,7 +254,10 @@ def host_netdev(dev: str, timeout: float = 15.0) -> str | None:
         for path in glob.glob(f"{dev}:1.*/net/*"):
             return os.path.basename(path)
         return None
-    return wait_for(find, timeout)
+    if not wait_for(find, timeout):
+        return None
+    sh("udevadm", "settle", "-t", "10", check=False)  # udev renames it (usb1 -> enu1i1)
+    return find()
 
 
 def unplug(dev: str):
