@@ -1,9 +1,26 @@
 import importlib
+import signal
 import sys
 
 import pytest
 
 import rig as rig_mod
+
+
+TEST_TIME_LIMIT = 30  # seconds; the whole suite takes a few
+
+
+@pytest.fixture(autouse=True)
+def _time_limit():
+    """Every test is bounded: a hang (a thread waiting forever, a busy loop) fails the test
+    with a traceback instead of blocking the suite."""
+    def expired(signum, frame):
+        raise TimeoutError(f"test ran over {TEST_TIME_LIMIT} s")
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(TEST_TIME_LIMIT)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, previous)
 
 
 @pytest.fixture(autouse=True)

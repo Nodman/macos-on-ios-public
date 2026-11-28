@@ -19,7 +19,7 @@ container without either device. See [Device test checklist](#device-test-checkl
 
 | Area | Upstream 0.6.8 | deckwire |
 |---|---|---|
-| Identity | Plugin "Deck as Controller", gadget `deck_as_controller`, `/run/sd-controller*`, `/run/sdcd-debug` | Plugin "deckwire", gadget `deckwire`, `/run/deckwire-bt*`, `/run/deckwire-debug`, own sleep-timer backup key and Decky component name. Both plugins can be installed side by side; don't run both at once (deckwire refuses to bind while upstream's gadget holds the port). |
+| Identity | Plugin "Deck as Controller", gadget `deck_as_controller`, `/run/sd-controller*`, `/run/sdcd-debug` | Plugin "deckwire", gadget `deckwire`, `/run/deckwire-bt*`, `/run/deckwire-debug`, own sleep-timer backup key and Decky component name. Both plugins can be installed side by side; don't run both at once (deckwire refuses to bind while upstream's gadget holds the port). One deckwire process owns the cable at a time (`/run/deckwire/owner.json`): the plugin and `deckwire-gadget` refuse to start, and clean-up leaves the gadget alone, while the other is running. |
 | USB gadget | One HID function `hid.usb0`, `/dev/hidg0` assumed, `max_speed` high-speed | Composite: `ncm.usb0`, `hid.dualsense`, `hid.mousekbd`, any subset; speed and identity selectable; `/dev/hidgN` resolved per function; generic teardown (`py_modules/sdcd/gadget.py`) |
 | Network | none | NCM interface kept away from NetworkManager, fixed address, single-lease DHCP server in pure Python (`net.py`, `dhcp.py`, `wired.py`) |
 | Trackpads | DualSense touchpad only | Also a mouse: right pad pointer, left pad scroll, clicks as buttons; switch at runtime with ⋯ + R1 or in the panel (`pointer.py`, `mousekbd.py`) |
@@ -61,7 +61,7 @@ in userspace. Function set, speed and identity are saved when changed and apply 
 | Function | configfs | What |
 |---|---|---|
 | `dualsense` | `functions/hid.dualsense` | Upstream's DualSense USB HID: report 0x01 in (64 bytes), 0x02 out, feature reports preloaded via `GADGET_HID_WRITE_GET_REPORT`; `report_length` 64, 1 ms interval. Interface 0, as upstream. |
-| `mousekbd` | `functions/hid.mousekbd` | Report 1 mouse (10 bytes: 5 buttons, 16-bit X/Y, 16-bit wheel, 16-bit AC Pan), report 2 keyboard (9 bytes: modifiers, reserved, 6 keys), output report 2 LEDs (2 bytes). `report_length` 10, 1 ms. `no_out_endpoint` 1 where the kernel has it, so LEDs arrive as SET_REPORT on endpoint 0 (one endpoint saved); without it the interface simply gets an OUT endpoint. Both paths reach `read()`. |
+| `mousekbd` | `functions/hid.mousekbd` | Report 0x10 mouse (10 bytes: 5 buttons, 16-bit X/Y, 16-bit wheel, 16-bit AC Pan), report 0x11 keyboard (9 bytes: modifiers, reserved, 6 keys), output report 0x11 LEDs (2 bytes). The IDs avoid every DualSense report ID (0x01 in, 0x02 out, ...): under the Sony identity this interface has the DualSense's VID/PID too, so a driver that opens all of its interfaces can't mistake mouse reports for controller input, and its rumble reports are never read as LEDs. `report_length` 10, 1 ms. `no_out_endpoint` 1 where the kernel has it, so LEDs arrive as SET_REPORT on endpoint 0 (one endpoint saved); without it the interface simply gets an OUT endpoint. Both paths reach `read()`. |
 | `ncm` | `functions/ncm.usb0` | CDC-NCM. `host_addr` (the Mac's end) and `dev_addr` (the Deck's) derived from the Deck's DMI serial number: SHA-256 of `deckwire:ncm:<role>:<serial>`, first 6 bytes, locally administered unicast. Stable across boots, so the Mac keeps one network service. |
 
 - **Identity** (`usb_identity`): `sony` uses the profile's DualSense / DualSense Edge VID:PID and strings
@@ -98,12 +98,11 @@ Two modes, switchable while connected without touching the gadget:
 | Right pad click | Left button (hold and move = drag) |
 | Left pad | Scrolls (up/down and left/right) |
 | Left pad click | Right button (hold it and move on the right pad = right-drag, e.g. a game camera); scrolling pauses while it's held |
-| L4 / R4 | Back / forward (buttons 4 / 5) |
-| L5 / R5 | Middle button |
-| Everything else | Still the DualSense |
+| Everything else, including L4 / R4 / L5 / R5 | Still the DualSense |
 
-The back-button mapping is the option `mouse_back_buttons` (on by default); turned off, L4/R4/L5/R5
-stay on the DualSense and there is no middle button.
+With the option `mouse_back_buttons` (off by default, so the paddles stay controller buttons):
+L4 / R4 are back / forward (buttons 4 / 5) and L5 / R5 the middle button, and the DualSense no
+longer sees those four. Without it there is no middle button.
 
 **Switching:** hold **⋯** and press **R1** (option `toggle_chord`: R1, L1, R3, L3, View, Menu or off),
 or use the panel. The chord button is hidden from the Mac until released, the ⋯ press that made the
@@ -149,8 +148,9 @@ scrolling, keys mapped to controller buttons.
   the lease; another is ignored or NAKed while it is held; a new cable connection (carrier up) starts
   over. Requests for other addresses are NAKed so a Mac remembering an old address starts over
   immediately; requests naming another server are left alone.
-- Clean-up: on stop the DHCP server ends, the address is flushed, the NetworkManager file is removed
-  and NM reloaded, then the gadget (and with it the interface) is removed. Unplugging the cable keeps
+- Clean-up: on stop the DHCP server ends, then the gadget (and with it the interface and its
+  address) is removed, and only then is the NetworkManager file removed and NM reloaded, so NM never
+  sees a usb0 it may manage. Each process undoes only what it set up itself. Unplugging the cable keeps
   everything in place; the interface just loses carrier, and the next connect starts a new lease.
 
 ## Status
@@ -168,7 +168,7 @@ The daemon's state event carries `wired`:
 ```
 
 plus `mouse_available` and `keyboard_leds`. The same status (with the owner's pid) is written to
-`/run/deckwire/link.json` by whichever process owns the gadget, so another component can find the
+`/run/deckwire/link.json` by the process that owns the cable (`/run/deckwire/owner.json`), so another component can find the
 Mac's address (`net.mac_ip` once `net.leased`) to launch the stream client against.
 
 ## CLI: `bin/deckwire-gadget`
@@ -185,14 +185,17 @@ sudo bin/deckwire-gadget down
 ```
 
 - `up` builds and binds the gadget; with `--net` (default) it configures the interface and serves
-  DHCP. It prints the status as JSON, stays in the foreground until Ctrl-C, SIGTERM or `down`, and
-  removes everything when it ends. Exit codes: 0 ok, 1 failed, 2 bad arguments.
+  DHCP. It prints the status as JSON, stays in the foreground until Ctrl-C, SIGTERM, SIGHUP
+  (Konsole closed, ssh dropped) or `down`, and removes everything when it ends, including after a
+  failed start. It refuses to start while the plugin (or another `up`) owns the cable.
+  Exit codes: 0 ok, 1 failed, 2 bad arguments.
 - Without `--grab` the Deck's controller is never touched, so `up --functions ncm --no-net` is a pure
   enumeration / link-speed test. With `--grab` it runs the full daemon (needs the system Python's
   `dbus` and `gi`, as the plugin does); hold ⋯ for 2 s to stop.
-- `down` stops a running `up` (or the plugin's daemon, via the pid in `link.json`), gives the
-  controller back to usbhid and removes the gadget and network configuration.
-- `status` reads sysfs live and the lease from `link.json`.
+- `down` stops the cable's owner (a running `up`, or the plugin's daemon, via `owner.json`), waits
+  for it to clean up, then gives the controller back to usbhid and removes anything a crashed owner
+  left behind. If the owner doesn't stop within 10 s it leaves its gadget alone and exits 1.
+- `status` reads sysfs live, the owner from `owner.json` and the lease from `link.json`.
 
 ## Installing on a Deck (UNTESTED)
 
@@ -234,7 +237,11 @@ For the owner, on the real Deck and Mac. Nothing below has been observed yet.
       Mac still treats it as a game controller (GameController-based game, Steam).
 - [ ] Same with `--identity neutral`: is the controller still usable? Note which.
 - [ ] macOS "Allow accessory to connect?" prompt appears and accepting it is remembered.
-- [ ] Keyboard Setup Assistant pops up for the new keyboard? (likely with neutral identity)
+- [ ] Keyboard Setup Assistant: macOS will most likely open it on first connect, since the
+      gadget has a keyboard it doesn't know (either identity). Close it or finish it once; note
+      whether it comes back on every connect.
+- [ ] With the Sony identity: Steam / SDL / games don't treat the mouse/keyboard interface as a
+      second controller, and rumble still works.
 - [ ] `status`: `speed` (negotiated) and `udc_max_speed` with a USB 3 C-to-C cable, and with a USB 2
       cable. **SuperSpeed in device mode is the key open question.** Also System Information's speed.
 - [ ] `ls /dev/hidg*` matches what `status` and the log say for each function.
@@ -257,7 +264,11 @@ For the owner, on the real Deck and Mac. Nothing below has been observed yet.
 - [ ] Right click on the left pad, drag with the right pad click held, right-drag (WoW camera).
 - [ ] Scrolling direction and speed feel right with macOS natural scrolling on and off; horizontal
       scrolling works.
-- [ ] Back/forward/middle on L4/R4/L5/R5.
+- [ ] With "Back buttons as mouse buttons" on: back/forward/middle on L4/R4/L5/R5; off (default): the paddles stay DualSense Edge paddles in mouse mode.
+- [ ] Close Konsole (or drop ssh) during `up --grab`: the Deck's controls come back to Steam and
+      `status` shows no gadget.
+- [ ] Start the plugin while `deckwire-gadget up` runs (and the other way round): the second one
+      refuses with a message and the first keeps working.
 - [ ] ⋯ + R1 switches modes (double/single tick); the DualSense touchpad stops reporting touches in
       mouse mode; R1 doesn't reach the game.
 - [ ] Hold ⋯ 2 s still stops and returns the controls to Steam, in both modes.

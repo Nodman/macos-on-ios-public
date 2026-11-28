@@ -548,7 +548,7 @@ function TrackpadRows({ s, setState }: { s: State; setState: (s: State) => void 
                     <PanelSectionRow>
                         <ToggleField
                             label="Back buttons as mouse buttons"
-                            description="L4 = back, R4 = forward, L5 / R5 = middle click."
+                            description="L4 = back, R4 = forward, L5 / R5 = middle click. Off: the paddles stay controller buttons."
                             checked={s.options.mouse_back_buttons}
                             onChange={set("mouse_back_buttons")}
                         />

@@ -291,14 +291,15 @@ class MouseKeyboard:
 
     def _send_now(self, report, on_sent, timeout: float) -> bool:
         """Send one report, waiting up to `timeout` for the host to take the previous one.
-        The lock is taken per attempt, so the Deck reader is never held up by the wait."""
-        deadline = self._clock() + timeout
+        The lock is taken per attempt, so the Deck reader is never held up by the wait.
+        The timeout is real elapsed time (time.monotonic), whatever clock ages motion."""
+        deadline = time.monotonic() + timeout
         while True:
             with self.lock:
                 if self._try_write(report()):
                     on_sent()
                     return True
-            left = deadline - self._clock()
+            left = deadline - time.monotonic()
             if left <= 0:
                 return False
             self._wait(min(left, 0.05))

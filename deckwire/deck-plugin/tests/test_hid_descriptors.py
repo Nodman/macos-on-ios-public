@@ -131,3 +131,17 @@ def test_parser_catches_a_broken_descriptor():
     i = shorter.index(bytes([0x09, 0x38, 0x95, 0x01]))  # wheel: count 1 -> 0
     shorter[i + 3] = 0x00
     assert hidparse.parse(bytes(shorter)).report_bytes("input")[mousekbd.MOUSE_ID] == 8
+
+
+def test_report_ids_dont_collide_with_the_dualsense():
+    """Under the Sony identity both HID interfaces carry the DualSense VID/PID; a driver that
+    opens every one must not see mouse reports as DualSense input 0x01, nor have its rumble
+    output 0x02 read as keyboard LEDs."""
+    ds = hidparse.parse(get_profile("dualsense_edge").usb_descriptor)
+    ds_ids = set()
+    for kind in ("input", "output", "feature"):
+        ds_ids |= set(ds.reports(kind))
+    mk = hidparse.parse(mousekbd.DESCRIPTOR)
+    ours = set(mk.reports("input")) | set(mk.reports("output"))
+    assert ours == {mousekbd.MOUSE_ID, mousekbd.KEYBOARD_ID}
+    assert not ours & ds_ids

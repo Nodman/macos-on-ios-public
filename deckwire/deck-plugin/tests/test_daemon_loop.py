@@ -175,3 +175,40 @@ def test_bluetooth_keeps_upstream_qam_behaviour(daemon_mod, tmp_path, monkeypatc
     assert d.options["pad_mode"] == "touchpad"  # no chord over Bluetooth
     assert latest.take().r1  # R1 went to the host as before
     assert d.screen_off is True  # and the ⋯ tap toggled the screen, as upstream
+
+
+def test_chord_survives_a_failing_release(daemon_mod, tmp_path, monkeypatch):
+    """The mode switch lets go of mouse buttons; if that write fails, the reader goes on."""
+    d, link, clock, hidg = setup(daemon_mod, tmp_path, monkeypatch, mode="mouse")
+
+    def broken():
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(d.mousekbd, "release", broken)
+    _, latest = run(d, link, clock, [raw_report(qam=True), raw_report(qam=True, r1=True),
+                                     raw_report(), raw_report(rpad_touch=True)])
+    assert d.router.mode == "touchpad"
+    assert latest.take().rpad_touch  # the report after the switch still reached the DualSense
+
+
+def test_any_reader_error_ends_the_session(daemon_mod, tmp_path, monkeypatch):
+    d, link, clock, _ = setup(daemon_mod, tmp_path, monkeypatch, mode="mouse")
+
+    def bug(*a):
+        raise RuntimeError("a bug")
+    monkeypatch.setattr(d.router, "route", bug)
+    run(d, link, clock, [raw_report()] * 3)  # returns instead of raising
+    assert not link.alive.is_set()  # the link closed: the session ends and releases the Deck
+
+
+def test_emit_never_raises(daemon_mod, tmp_path, monkeypatch):
+    d = daemon_mod.Daemon(str(tmp_path), {"connection": "usb"})
+
+    class Broken:
+        def write(self, s):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def flush(self):
+            raise BrokenPipeError(32, "Broken pipe")
+    monkeypatch.setattr(daemon_mod.sys, "stdout", Broken())
+    d.emit(type="state")
+    d.emit_state()

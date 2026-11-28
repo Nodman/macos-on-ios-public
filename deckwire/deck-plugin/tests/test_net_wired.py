@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 
 import pytest
 
@@ -230,3 +231,116 @@ def test_stack_interface_never_appears(stack_env, monkeypatch):
     with pytest.raises(RuntimeError, match="network interface"):
         stack.start()
     assert os.listdir(fs.gadgets) == []
+
+
+# ---- ownership: one process owns the cable; nobody tears down a live owner's gadget -------
+
+@pytest.fixture
+def other_process():
+    proc = subprocess.Popen(["sleep", "30"])
+    yield proc
+    proc.kill()
+    proc.wait()
+
+
+def write_owner(path, pid, start, who="deckwire-gadget", controller=False):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump({"pid": pid, "start": start, "who": who, "controller": controller}, f)
+
+
+def test_claim_refuses_a_live_owner(tmp_path, other_process):
+    owner = str(tmp_path / "owner.json")
+    write_owner(owner, other_process.pid, wired._start_time(other_process.pid))
+    with pytest.raises(wired.CableBusy, match=f"deckwire-gadget \\(pid {other_process.pid}\\)"):
+        wired.claim(owner, "the deckwire plugin", True)
+    assert wired.live_owner(owner)["pid"] == other_process.pid
+
+
+def test_claim_replaces_a_dead_or_reused_owner(tmp_path, other_process):
+    owner = str(tmp_path / "owner.json")
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    write_owner(owner, dead.pid, "12345")
+    wired.claim(owner, "me", False)
+    assert wired.read_owner(owner)["pid"] == os.getpid()
+    # a live pid whose start time doesn't match is a reused pid, not the owner
+    write_owner(owner, other_process.pid, "1")
+    assert wired.live_owner(owner) is None
+    wired.claim(owner, "me", False)
+    wired.unclaim(owner)
+    assert not os.path.exists(owner)
+
+
+def test_second_stack_doesnt_touch_the_first(stack_env, other_process):
+    fs, _, run, nm_dir, make, tmp_path = stack_env
+    first, _ = make()
+    first.start()
+    log_len, calls = len(fs.log), list(run.calls)
+    # the live owner is another process (as with the plugin and the CLI at the same time)
+    with open(first.owner_file) as f:
+        info = json.load(f)
+    info.update(pid=other_process.pid, start=wired._start_time(other_process.pid))
+    with open(first.owner_file, "w") as f:
+        json.dump(info, f)
+    second, _ = make()
+    with pytest.raises(wired.CableBusy):
+        second.start()
+    second.stop()  # and stopping the refused one undoes nothing of the first's
+    assert len(fs.log) == log_len and run.calls == calls
+    assert os.listdir(fs.gadgets) == ["deckwire"]
+    assert os.path.exists(os.path.join(nm_dir, net.NM_CONF_NAME))
+    assert os.path.exists(tmp_path / "run/link.json")
+
+
+def test_restore_leaves_a_live_owner_alone(stack_env, other_process):
+    fs, sysfs, run, nm_dir, make, tmp_path = stack_env
+    stack, _ = make()
+    stack.start()
+    write_owner(stack.owner_file, other_process.pid, wired._start_time(other_process.pid))
+    gadget = stack.gadget
+    usbnet = net.UsbNet("", run=run, sysfs=sysfs, nm_conf_dir=nm_dir)
+    assert wired.restore(str(tmp_path / "run/link.json"), stack.owner_file, gadget, usbnet) is False
+    assert os.listdir(fs.gadgets) == ["deckwire"]
+    assert os.path.exists(os.path.join(nm_dir, net.NM_CONF_NAME))
+    # once that owner is gone, restore cleans up what it left
+    other_process.kill()
+    other_process.wait()
+    assert wired.restore(str(tmp_path / "run/link.json"), stack.owner_file, gadget, usbnet) is True
+    assert os.listdir(fs.gadgets) == []
+    assert not os.path.exists(os.path.join(nm_dir, net.NM_CONF_NAME))
+    assert not os.path.exists(stack.owner_file)
+
+
+def test_stop_removes_the_gadget_before_releasing_networkmanager(stack_env):
+    """Removing the NM file and reloading NM while usb0 still exists lets NM grab it."""
+    fs, _, run, nm_dir, make, _ = stack_env
+    stack, _ = make()
+    stack.start()
+    seen = []
+    real_run = run.__call__
+
+    def watching(*args):
+        if args[:2] == ("nmcli", "general"):
+            seen.append(os.path.exists(stack.gadget.root))
+        return real_run(*args)
+    stack.usbnet.run = watching
+    stack.stop()
+    assert seen == [False]
+
+
+def test_failed_build_is_removed(stack_env):
+    fs, _, _, nm_dir, make, tmp_path = stack_env
+    real_write = fs.write
+
+    def write(path, value):
+        if path.endswith("ncm.usb0/host_addr"):
+            raise OSError(22, "Invalid argument")
+        real_write(path, value)
+    fs.write = write
+    stack, _ = make()
+    with pytest.raises(OSError):
+        stack.start()
+    assert os.listdir(fs.gadgets) == []
+    assert not os.path.exists(os.path.join(nm_dir, net.NM_CONF_NAME))
+    assert not os.path.exists(stack.owner_file)
