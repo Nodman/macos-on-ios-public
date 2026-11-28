@@ -1,0 +1,32 @@
+import importlib
+import sys
+
+import pytest
+
+import rig as rig_mod
+
+
+@pytest.fixture(autouse=True)
+def _no_real_run_dir(tmp_path, monkeypatch):
+    """No test may claim or write the real /run/deckwire files."""
+    from sdcd import wired
+    monkeypatch.setattr(wired, "OWNER_FILE", str(tmp_path / "default-run/owner.json"))
+    monkeypatch.setattr(wired, "STATE_FILE", str(tmp_path / "default-run/link.json"))
+
+
+@pytest.fixture
+def daemon_mod(monkeypatch):
+    """sdcd.daemon imported with dbus and gi stubbed (they exist only on the Deck)."""
+    for name, mod in rig_mod.stub_modules().items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    for name in ("sdcd.daemon", "sdcd.bluez"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    mod = importlib.import_module("sdcd.daemon")
+    yield mod
+    for name in ("sdcd.daemon", "sdcd.bluez"):
+        sys.modules.pop(name, None)
+
+
+@pytest.fixture
+def rig(tmp_path):
+    return rig_mod.Rig(str(tmp_path / "deck"))

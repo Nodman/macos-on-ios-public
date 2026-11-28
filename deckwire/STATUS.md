@@ -13,7 +13,8 @@ Nothing below is device-verified unless it says so.
 | Deck plugin: trackpad mouse | unit-tested | Pure logic and the daemon loop tested with stubs; feel not tried on a device. |
 | Deck plugin: USB network bring-up | unit-tested | DHCP exchange tested, socket path tested on loopback; NetworkManager and macOS DHCP not run. |
 | Deck plugin: panel | type-checked | `tsc --skipLibCheck` and the rollup build pass. |
-| Mac host: PyroWave Metal encoder backend | — | |
+| Mac host: PyroWave Metal encoder backend | type-checked (partial), unit-tested | 7-patch series in `mac-host/`. Pure logic tested on Linux; Rust type-checks for Apple Silicon macOS with C dependencies stubbed. The Objective-C++ has never been compiled and nothing has run on a Mac. |
+| Bitstream compatibility, Mac encoder to Deck decoder | source-analysed | Same PyroWave commit on both sides, identical structs and packet framing. One encoder bug (a frame overshooting its byte budget) fixed by a local patch. Not measured. |
 
 ## Phase 0 results (fill in from the real hardware)
 

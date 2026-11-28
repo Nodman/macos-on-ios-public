@@ -3,53 +3,14 @@
 daemon.py imports dbus and gi (BlueZ, GLib main loop), which only exist on the Deck, so
 they're replaced by stubs here. Nothing below touches Bluetooth or the main loop.
 """
-import importlib
 import struct
-import sys
 import threading
-import types
-
-import pytest
 
 from fakes import raw_report
 from sdcd import mousekbd
 from sdcd.deck import SharedInput
 from sdcd.mousekbd import BUTTON_LEFT, MouseKeyboard
 from sdcd.pointer import PadRouter, PadSettings
-
-
-def _stub_modules():
-    dbus = types.ModuleType("dbus")
-    for name in ("Interface", "DBusException", "UInt32", "Boolean", "SystemBus"):
-        setattr(dbus, name, type(name, (Exception,) if name == "DBusException" else (), {}))
-    service = types.ModuleType("dbus.service")
-    service.Object = object
-    service.method = lambda *a, **k: (lambda f: f)
-    mainloop = types.ModuleType("dbus.mainloop")
-    glib_ml = types.ModuleType("dbus.mainloop.glib")
-    mainloop.glib = glib_ml
-    dbus.service, dbus.mainloop = service, mainloop
-    gi = types.ModuleType("gi")
-    repo = types.ModuleType("gi.repository")
-    glib = types.SimpleNamespace(MainLoop=lambda: types.SimpleNamespace(quit=lambda: None),
-                                 idle_add=lambda fn, *a: None,
-                                 timeout_add_seconds=lambda *a: None)
-    repo.GLib = glib
-    gi.repository = repo
-    return {"dbus": dbus, "dbus.service": service, "dbus.mainloop": mainloop,
-            "dbus.mainloop.glib": glib_ml, "gi": gi, "gi.repository": repo}
-
-
-@pytest.fixture
-def daemon_mod(monkeypatch):
-    for name, mod in _stub_modules().items():
-        monkeypatch.setitem(sys.modules, name, mod)
-    for name in ("sdcd.daemon", "sdcd.bluez"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    mod = importlib.import_module("sdcd.daemon")
-    yield mod
-    for name in ("sdcd.daemon", "sdcd.bluez"):
-        sys.modules.pop(name, None)
 
 
 class Clock:

@@ -12,7 +12,7 @@ import signal
 import decky
 from sdcd.gadget import GadgetError, parse_functions
 from sdcd.options import (DAEMON_OWNED_OPTIONS, DEFAULT_OPTIONS, NEXT_START_OPTIONS,
-                          RESTART_OPTIONS)
+                          RESTART_OPTIONS, validate)
 from sdcd.profiles import profile_list
 
 SYSTEM_PYTHON = "/usr/bin/python3"
@@ -149,6 +149,9 @@ class Plugin:
             except GadgetError as e:
                 await decky.emit("error", str(e))
                 return self.state
+        elif validate({key: value}).get(key) != value:
+            await decky.emit("error", f"Invalid value for {key}: {value!r}")
+            return self.state
         self.options[key] = value
         if self.options["connection"] == "usb" and self.options["profile"] not in USB_PROFILES:
             self.options["profile"] = DEFAULT_OPTIONS["profile"]  # only the PS5 types work over USB
@@ -206,7 +209,8 @@ class Plugin:
             kind = event.pop("type", None)
             if kind == "state":
                 await self._publish({**self.state, **event, "options": self.options, "running": True})
-            elif kind == "option" and event.get("key") in DAEMON_OWNED_OPTIONS:
+            elif (kind == "option" and event.get("key") in DAEMON_OWNED_OPTIONS
+                  and validate({event["key"]: event.get("value")}).get(event["key"]) == event.get("value")):
                 # the daemon changed an option itself (the trackpad chord): keep it
                 self.options[event["key"]] = event.get("value")
                 self._save_options()
@@ -276,7 +280,8 @@ class Plugin:
         try:
             with open(os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "options.json")) as f:
                 saved = json.load(f)
-            return {**DEFAULT_OPTIONS, **{k: v for k, v in saved.items() if k in DEFAULT_OPTIONS}}
+            # a malformed value (hand-edited file, older version) falls back to its default
+            return {**DEFAULT_OPTIONS, **validate(saved if isinstance(saved, dict) else {})}
         except (OSError, ValueError):
             return dict(DEFAULT_OPTIONS)
 

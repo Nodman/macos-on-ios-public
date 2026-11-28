@@ -413,7 +413,9 @@ class Daemon:
         mac = bt_address_bytes()
         spec = wired.spec_from_options(self.options, self.profile, mac)
         self.wired = wired.WiredStack(spec, net=bool(self.options.get("usb_net", True)),
-                                      on_change=self.emit_state)
+                                      on_change=self.emit_state, controller=self.grab,
+                                      who="the deckwire plugin" if self.commands
+                                      else "deckwire-gadget")
         self.wired.start()  # raises if USB mode is off or the port is taken
         # /dev/hidgN appear once udev has seen the gadget
         if "dualsense" in spec.functions:

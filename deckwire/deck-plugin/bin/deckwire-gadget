@@ -36,7 +36,9 @@ from sdcd.options import DEFAULT_OPTIONS  # noqa: E402
 from sdcd.pointer import MODES  # noqa: E402
 from sdcd.profiles import get_profile, profile_list  # noqa: E402
 
-PID_FILE = os.path.join(wired.STATE_DIR, "gadget.pid")
+# Closing Konsole or losing ssh sends SIGHUP: it must clean up like SIGTERM, or the Deck's
+# controls stay unbound (with --grab) and the gadget, address and NM file stay behind.
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 SETTINGS_DIR = os.path.join(wired.STATE_DIR, "settings")
 log = logging.getLogger("deckwire-gadget")
 
@@ -75,33 +77,11 @@ def parse_args(argv):
     return p.parse_args(argv)
 
 
-def _alive(pid) -> bool:
+def _out(obj):
+    """Print a JSON line; a closed terminal or pipe is not a reason to stop serving."""
     try:
-        os.kill(int(pid), 0)
-        return True
-    except (OSError, ValueError, TypeError):
-        return False
-
-
-def _running_pid() -> int | None:
-    try:
-        with open(PID_FILE) as f:
-            pid = int(f.read().strip())
+        print(json.dumps(obj), flush=True)
     except (OSError, ValueError):
-        return None
-    return pid if _alive(pid) else None
-
-
-def _write_pid():
-    os.makedirs(os.path.dirname(PID_FILE), exist_ok=True)
-    with open(PID_FILE, "w") as f:
-        f.write(str(os.getpid()))
-
-
-def _remove_pid():
-    try:
-        os.remove(PID_FILE)
-    except OSError:
         pass
 
 
@@ -117,40 +97,37 @@ def cmd_up(args) -> int:
     if os.geteuid() != 0:
         print("deckwire-gadget: run as root (sudo)", file=sys.stderr)
         return 1
-    pid = _running_pid()
-    if pid:
-        print(f"deckwire-gadget: already up (pid {pid}); run `deckwire-gadget down` first",
-              file=sys.stderr)
+    owner = wired.live_owner()
+    if owner:
+        print(f"deckwire-gadget: the cable is in use by {owner.get('who')} (pid {owner['pid']}); "
+              "run `deckwire-gadget down` first", file=sys.stderr)
         return 1
     options = {**DEFAULT_OPTIONS, "connection": "usb", "profile": args.profile,
                "usb_functions": args.functions, "usb_speed": args.speed,
                "usb_identity": args.identity, "usb_net": args.net, "pad_mode": args.pad_mode}
-    _write_pid()
-    try:
-        if args.grab:
-            return _up_with_controller(options)
-        return _up_gadget_only(options)
-    finally:
-        _remove_pid()
+    if args.grab:
+        return _up_with_controller(options)
+    return _up_gadget_only(options)
 
 
 def _up_gadget_only(options: dict) -> int:
     stop = threading.Event()
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    for sig in STOP_SIGNALS:  # before anything is built, so a signal during start() is kept
         signal.signal(sig, lambda *_: stop.set())
     try:
         spec = wired.spec_from_options(options, get_profile(options["profile"]), _bt_mac())
     except gadget_mod.GadgetError as e:
         print(f"deckwire-gadget: {e}", file=sys.stderr)
         return 2
-    stack = wired.WiredStack(spec, net=options["usb_net"])
+    stack = wired.WiredStack(spec, net=options["usb_net"], who="deckwire-gadget",
+                             controller=False)
     try:
-        stack.start()
-    except (RuntimeError, OSError) as e:
-        print(f"deckwire-gadget: {e}", file=sys.stderr)
-        return 1
-    try:
-        print(json.dumps(stack.status()), flush=True)
+        try:
+            stack.start()  # undoes its own partial work if it fails
+        except (RuntimeError, OSError) as e:
+            print(f"deckwire-gadget: {e}", file=sys.stderr)
+            return 1
+        _out(stack.status())
         log.info("up; Ctrl-C or `deckwire-gadget down` to stop")
         last = None
         while not stop.wait(0.5):
@@ -162,10 +139,10 @@ def _up_gadget_only(options: dict) -> int:
             if status != last:
                 stack.write_state()
                 if last is not None:
-                    print(json.dumps(status), flush=True)
+                    _out(status)
                 last = status
     finally:
-        stack.stop()
+        stack.stop()  # every exit path: signal, error, gadget removed
     return 0
 
 
@@ -176,7 +153,7 @@ def _up_with_controller(options: dict) -> int:
         print(f"deckwire-gadget: --grab needs the system Python's {e.name!r} module", file=sys.stderr)
         return 1
     daemon = Daemon(SETTINGS_DIR, options, commands=False, grab=True)
-    daemon.run()  # prints state events as JSON lines; returns when stopped
+    daemon.run()  # handles STOP_SIGNALS itself; prints state events as JSON lines
     return 1 if daemon.stop_reason.startswith("error") else 0
 
 
@@ -184,25 +161,20 @@ def cmd_down(_args) -> int:
     if os.geteuid() != 0:
         print("deckwire-gadget: run as root (sudo)", file=sys.stderr)
         return 1
-    pid = _running_pid()
-    if pid is None:
-        state = wired.read_state() or {}
-        if _alive(state.get("pid")):
-            pid = int(state["pid"])  # the Decky plugin's daemon
-    if pid:
-        os.kill(pid, signal.SIGTERM)
+    owner = wired.live_owner()  # `up`, or the plugin's daemon
+    if owner:
+        os.kill(owner["pid"], signal.SIGTERM)  # it cleans up after itself
         for _ in range(100):
-            try:
-                os.kill(pid, 0)
-            except OSError:
+            if not wired.live_owner():
                 break
             time.sleep(0.1)
         else:
-            print(f"deckwire-gadget: pid {pid} didn't stop", file=sys.stderr)
+            print(f"deckwire-gadget: {owner.get('who')} (pid {owner['pid']}) didn't stop; "
+                  "leaving its gadget alone", file=sys.stderr)
+            return 1
     from sdcd import deck
     deck.rebind_all()
-    wired.restore()
-    _remove_pid()
+    wired.restore()  # whatever a crashed owner left behind
     return 0
 
 
@@ -211,8 +183,8 @@ def link_status() -> dict:
     g = gadget_mod.Gadget()
     udc = g.bound_udc() if g.exists() else ""
     state = wired.read_state() or {}
-    owner = state.get("pid")
-    alive = _alive(owner)
+    owner = wired.live_owner()
+    alive = bool(owner) and state.get("pid") == owner["pid"]
     net = state.get("net") if alive else None
     if net and net.get("ifname"):
         try:
@@ -226,7 +198,8 @@ def link_status() -> dict:
             "max_speed": _read(os.path.join(g.root, "max_speed")) if g.exists() else None,
             "udc_max_speed": gadget_mod.udc_attr(gadget_mod.udc_name(), "maximum_speed"),
             "ncm_ifname": g.ncm_ifname() if g.exists() else None,
-            "net": net, "owner_pid": owner if alive else None,
+            "net": net, "owner_pid": owner["pid"] if owner else None,
+            "owner": owner.get("who") if owner else None,
             "usb_mode": gadget_mod.udc_name() is not None}
 
 

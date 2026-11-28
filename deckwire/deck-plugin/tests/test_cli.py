@@ -4,15 +4,18 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import signal
+import subprocess
+import sys
 import threading
 
 import pytest
 
-from fakes import FakeConfigfs, make_sysfs
-from sdcd import gadget as g
+from rig import Rig, wait_for
 from sdcd import wired
 
 CLI = os.path.join(os.path.dirname(__file__), "..", "bin", "deckwire-gadget")
+DRIVER = os.path.join(os.path.dirname(__file__), "cli_driver.py")
 
 
 @pytest.fixture(scope="module")
@@ -56,43 +59,133 @@ def test_down_and_status_parse(cli):
 
 
 def test_up_gadget_only_against_fake_tree(cli, tmp_path, monkeypatch, capsys):
-    fs = FakeConfigfs(str(tmp_path / "config"))
-    sysfs = make_sysfs(str(tmp_path / "sys"))
-    built = {}
+    rig = Rig(str(tmp_path / "deck"))
+    monkeypatch.setattr(cli.wired, "WiredStack", rig.stack_class())
+    handlers = {}
+    monkeypatch.setattr(cli.signal, "signal", lambda sig, h: handlers.__setitem__(sig, h))
+    built = threading.Event()
+    rig.fs.on_write = lambda rel, value: rel.endswith("UDC") and value != "\n" and built.set()
 
-    class Stack(wired.WiredStack):
-        def __init__(self, spec, net=True):
-            gadget = g.Gadget(configfs=fs.configfs, sysfs=sysfs, fs=fs, run=lambda *a: None)
-            usbnet = wired.UsbNet(spec.dev_mac, run=lambda *a: (0, ""), sysfs=sysfs,
-                                  nm_conf_dir=str(tmp_path / "nm"))
-            super().__init__(spec, net=net, gadget=gadget, usbnet=usbnet,
-                             state_file=str(tmp_path / "link.json"), sysfs=sysfs)
-            built["stack"] = self
-
-    monkeypatch.setattr(cli.wired, "WiredStack", Stack)
-    monkeypatch.setattr(cli, "PID_FILE", str(tmp_path / "gadget.pid"))
-    monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
-    # remove the gadget from "another shell" shortly after it's up, like `down` would
-    threading.Timer(0.7, lambda: built["stack"].gadget.teardown()).start()
+    def hang_up():
+        built.wait(5)
+        if signal.SIGHUP in handlers:
+            handlers[signal.SIGHUP](signal.SIGHUP, None)
+        else:  # no SIGHUP handler: end `up` another way (it stops when its gadget
+            threading.Timer(1, _remove_gadget, args=(rig,)).start()  # vanishes), so the test fails, not hangs
+    threading.Thread(target=hang_up).start()
     code = cli.main(["up", "--functions", "ncm,dualsense", "--speed", "super-speed",
                      "--identity", "neutral", "--no-net"])
     assert code == 0
+    assert set(handlers) == {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
     first = json.loads(capsys.readouterr().out.splitlines()[0])
     assert first["gadget"]["functions"] == ["ncm", "dualsense"]
     assert first["gadget"]["vendor_id"] == "1d6b" and first["gadget"]["speed"] == "super-speed"
     assert first["udc"] == "dwc3.1.auto" and first["net"] is None
-    writes = {p: v for op, p, v in fs.log if op == "write"}
+    writes = {p: v for op, p, v in rig.fs.log if op == "write"}
     assert writes["deckwire/max_speed"] == "super-speed" and writes["deckwire/bcdUSB"] == "0x0300"
-    assert os.listdir(fs.gadgets) == []
-    assert not os.path.exists(tmp_path / "gadget.pid")
+    assert os.listdir(rig.fs.gadgets) == []
+    assert not os.path.exists(rig.owner_file)
+
+
+def _remove_gadget(rig):
+    from sdcd import gadget as g
+    g.Gadget(configfs=rig.fs.configfs, fs=rig.fs).teardown()
 
 
 def test_up_refuses_without_usb_mode(cli, tmp_path, monkeypatch, capsys):
-    sysfs = make_sysfs(str(tmp_path / "sys"), udc=None)
-    real = wired.WiredStack
-    monkeypatch.setattr(cli.wired, "WiredStack",
-                        lambda spec, net=True: real(spec, net=net, sysfs=sysfs, state_file=None))
-    monkeypatch.setattr(cli, "PID_FILE", str(tmp_path / "gadget.pid"))
+    rig = Rig(str(tmp_path / "deck"), udc=False)
+    monkeypatch.setattr(cli.wired, "WiredStack", rig.stack_class())
     monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
     assert cli.main(["up", "--no-net"]) == 1
     assert "USB mode is off" in capsys.readouterr().err
+    assert rig.fs.log == [] and not os.path.exists(rig.owner_file)
+
+
+def test_up_failed_build_leaves_nothing(cli, tmp_path, monkeypatch, capsys):
+    """A failure half way through building (here: the kernel refuses a HID descriptor)."""
+    rig = Rig(str(tmp_path / "deck"))
+    real_write = rig.fs.write
+
+    def write(path, value):
+        if path.endswith("hid.mousekbd/report_desc"):
+            raise OSError(22, "Invalid argument")
+        real_write(path, value)
+    rig.fs.write = write
+    monkeypatch.setattr(cli.wired, "WiredStack", rig.stack_class())
+    monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
+    assert cli.main(["up"]) == 1
+    assert "Invalid argument" in capsys.readouterr().err
+    assert os.listdir(rig.fs.gadgets) == []
+    assert not os.path.exists(os.path.join(rig.nm_dir, "90-deckwire-usb.conf"))
+    assert not os.path.exists(rig.owner_file)
+
+
+def test_up_refuses_while_another_owner_is_alive(cli, tmp_path, monkeypatch, capsys):
+    other = subprocess.Popen(["sleep", "30"])
+    try:
+        os.makedirs(os.path.dirname(wired.OWNER_FILE))
+        with open(wired.OWNER_FILE, "w") as f:
+            json.dump({"pid": other.pid, "start": wired._start_time(other.pid),
+                       "who": "the deckwire plugin", "controller": True}, f)
+        assert cli.main(["up", "--no-net"]) == 1
+        assert "in use by the deckwire plugin" in capsys.readouterr().err
+    finally:
+        other.kill()
+        other.wait()
+
+
+# ---- real signals, in a separate process -----------------------------------------------------
+
+@pytest.fixture
+def spawn(tmp_path):
+    procs = []
+
+    def run(*args):
+        root = str(tmp_path / "deck")
+        proc = subprocess.Popen([sys.executable, DRIVER, root, *args],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        procs.append(proc)
+        return root, proc
+    yield run
+    for proc in procs:  # a failing test must not leave it running
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGHUP, signal.SIGTERM, signal.SIGINT])
+def test_up_gadget_only_real_signal(spawn, sig):
+    root, proc = spawn("up")
+    assert wait_for(lambda: ("dhcp", "start", "usb0") in Rig.read_events(root), 10), proc.stderr
+    proc.send_signal(sig)
+    try:
+        code = proc.wait(10)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"{sig.name} didn't stop it")
+    assert code == 0
+    events = Rig.read_events(root)
+    assert ("dhcp", "stop") in events and ("run", "ip", "addr", "flush", "dev", "usb0") in events
+    assert os.listdir(os.path.join(root, "config/usb_gadget")) == []
+    assert not os.path.exists(os.path.join(root, "nm/90-deckwire-usb.conf"))
+    assert not os.path.exists(os.path.join(root, "run/owner.json"))
+
+
+@pytest.mark.parametrize("sig", [signal.SIGHUP, signal.SIGTERM])
+def test_up_grab_real_signal_gives_controller_back(spawn, sig):
+    """Closing Konsole / losing ssh during `up --grab`: the controller goes back to usbhid and
+    Bluetooth is never touched."""
+    root, proc = spawn("up", "--grab")
+    assert wait_for(lambda: ("grab",) in Rig.read_events(root), 10), proc.stderr
+    proc.send_signal(sig)
+    try:
+        code = proc.wait(10)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"{sig.name} didn't stop it")
+    assert code == 0
+    events = Rig.read_events(root)
+    kinds = [e[0] for e in events]
+    assert "release" in kinds[kinds.index("grab"):] and "rebind" in kinds
+    assert not [e for e in events if e[0] == "bluez"], events
+    assert os.listdir(os.path.join(root, "config/usb_gadget")) == []
+    assert not os.path.exists(os.path.join(root, "nm/90-deckwire-usb.conf"))
+    assert not os.path.exists(os.path.join(root, "run/owner.json"))
