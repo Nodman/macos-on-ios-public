@@ -85,6 +85,7 @@ type State = {
         switch_deck_layout: boolean;
         profile: string;
         connection: "bluetooth" | "usb";
+        controller_grab: "connect" | "manual";
         usb_functions: string;
         usb_speed: string;
         usb_identity: "sony" | "neutral";
@@ -101,6 +102,8 @@ type State = {
     usb: UsbStatus | null;
     wired: WiredStatus | null;
     mouse_available: boolean;
+    // wired: whether the daemon takes the Deck's controller when a computer is attached
+    controller_wanted?: boolean;
     error: string | null;
 };
 
@@ -117,6 +120,7 @@ const setOption = callable<
 const setUsbMode = callable<[enabled: boolean], State>("set_usb_mode");
 const getVersion = callable<[], string>("get_version");
 const typeText = callable<[text: string], void>("type_text");
+const setController = callable<[on: boolean], void>("set_controller");
 
 // deckwire has no releases of its own, so upstream's "Check for updates" (which asks
 // jmedina21's GitHub releases) is left out.
@@ -175,6 +179,14 @@ function status(s: State): { title: string; hint?: string } {
                       hint: "Pair one below as this controller type.",
                   };
         case "waiting":
+            if (s.wired?.udc_state === "configured") {
+                return {
+                    title: "Cable connected",
+                    hint: s.controller_wanted
+                        ? undefined
+                        : "Steam has the Deck's controls. Turn on “Use as controller” to hand them to the computer.",
+                };
+            }
             return {
                 title: "Waiting for the cable",
                 hint: "Connect the Deck to your computer with a USB-C cable.",
@@ -395,7 +407,7 @@ function CableOptionRows({
 }) {
     // Rebuilding the USB device would drop the cable's network, so these wait for the next start.
     const later = s.running
-        ? "Takes effect the next time you turn on “Use as controller”."
+        ? "Takes effect the next time you turn on “Cable to the computer”."
         : undefined;
     const sets = FUNCTION_SETS.some((f) => f.data === s.options.usb_functions)
         ? FUNCTION_SETS
@@ -413,6 +425,23 @@ function CableOptionRows({
                     rgOptions={sets}
                     selectedOption={s.options.usb_functions}
                     onChange={set("usb_functions")}
+                />
+            </PanelSectionRow>
+            <PanelSectionRow>
+                <DropdownItem
+                    label="Take the controller"
+                    layout="below"
+                    description={
+                        later ??
+                        "Manual: the cable carries the network (and mouse and keyboard) until you turn on “Use as controller”; Steam keeps the Deck's controls meanwhile."
+                    }
+                    disabled={busy}
+                    rgOptions={[
+                        { data: "connect", label: "When the computer connects" },
+                        { data: "manual", label: "Manually" },
+                    ]}
+                    selectedOption={s.options.controller_grab}
+                    onChange={set("controller_grab")}
                 />
             </PanelSectionRow>
             <PanelSectionRow>
@@ -664,7 +693,7 @@ function Content() {
             <PanelSection>
                 <PanelSectionRow>
                     <ToggleField
-                        label="Use as controller"
+                        label={wired ? "Cable to the computer" : "Use as controller"}
                         description={
                             needsUsbMode
                                 ? "Turn on USB mode below first."
@@ -680,6 +709,17 @@ function Content() {
                 {s.running && (
                     <PanelSectionRow>
                         <Field label={st.title} description={st.hint} />
+                    </PanelSectionRow>
+                )}
+                {s.running && wired && (
+                    <PanelSectionRow>
+                        <ToggleField
+                            label="Use as controller"
+                            description="Off: Steam keeps the Deck's controls and the cable stays up. While on, holding ⋯ for 2 seconds gives them back to Steam."
+                            checked={!!s.controller_wanted}
+                            disabled={busy}
+                            onChange={(on) => setController(on)}
+                        />
                     </PanelSectionRow>
                 )}
                 {s.error && (
@@ -886,6 +926,12 @@ export default definePlugin(() => {
     const errorListener = addEventListener<[string]>("error", (message) => {
         toaster.toast({ title: "deckwire", body: message });
     });
+    const releasedListener = addEventListener<[]>("released_from_deck", () => {
+        toaster.toast({
+            title: "deckwire",
+            body: "Controls given back to Steam. The cable stays connected.",
+        });
+    });
 
     return {
         name: "deckwire",
@@ -898,6 +944,7 @@ export default definePlugin(() => {
             disposeBlanker();
             removeEventListener("state", stateListener);
             removeEventListener("error", errorListener);
+            removeEventListener("released_from_deck", releasedListener);
         },
     };
 });

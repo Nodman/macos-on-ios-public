@@ -25,10 +25,16 @@ class FakeConfigfs(Fs):
       has user-made subdirectories or links, while a function is still linked from a
       configuration, or for a default group itself
     - binding (writing a name to UDC) names the NCM interface, as the kernel does
+    - with `devfs`: binding creates /dev/hidgN for each HID function a moment later (udev),
+      unbinding removes them, as f_hid creates its char device at bind and removes it at
+      unbind (checked against Linux 7.2 with dummy_hcd, tests/integration). They are FIFOs,
+      so they don't model f_hid's one-report-in-flight back-pressure (test_mousekbd.FHid does).
     Every change is recorded in `log` as (op, path relative to usb_gadget, value).
+    GET_REPORT answers preloaded through preload() are recorded in `preloaded` by node.
     """
 
-    def __init__(self, configfs: str, ifname: str = "usb0", hid_attrs=HID_ATTRS):
+    def __init__(self, configfs: str, ifname: str = "usb0", hid_attrs=HID_ATTRS,
+                 devfs: str | None = None, udev_delay: float = 0.05):
         self.configfs = configfs
         self.gadgets = os.path.join(configfs, "usb_gadget")
         os.makedirs(self.gadgets)
@@ -38,6 +44,28 @@ class FakeConfigfs(Fs):
         self.ifname = ifname
         self.hid_attrs = hid_attrs
         self.on_write = None  # hook(rel, value) for tests that check timing
+        self.devfs, self.udev_delay = devfs, udev_delay
+        self.preloaded: dict[str, dict] = {}
+        if devfs:
+            os.makedirs(devfs, exist_ok=True)
+
+    def preload(self, fd: int, reports: dict):
+        """Stands in for the GADGET_HID_WRITE_GET_REPORT ioctl."""
+        node = os.path.basename(os.readlink(f"/proc/self/fd/{fd}"))
+        self.preloaded.setdefault(node, {}).update(reports)
+
+    def _hidg_nodes(self, gadget: str) -> list[str]:
+        nodes = []
+        for fn in os.listdir(os.path.join(gadget, "functions")):
+            if fn.startswith("hid."):
+                with open(os.path.join(gadget, "functions", fn, "dev")) as f:
+                    nodes.append(os.path.join(self.devfs, f"hidg{f.read().split(':')[1].strip()}"))
+        return nodes
+
+    def _udev_add(self, nodes: list[str]):
+        for node in nodes:
+            if not os.path.exists(node):
+                os.mkfifo(node)
 
     def rel(self, path: str) -> str:
         return os.path.relpath(path, self.gadgets)
@@ -93,6 +121,17 @@ class FakeConfigfs(Fs):
         self.log.append(("write", rel, value))
         if self.on_write:
             self.on_write(rel, value)
+        if rel.endswith(os.sep + "UDC") and self.devfs:
+            import threading
+            nodes = self._hidg_nodes(os.path.dirname(path))
+            if data.strip():
+                timer = threading.Timer(self.udev_delay, self._udev_add, (nodes,))
+                timer.daemon = True
+                timer.start()
+            else:
+                for node in nodes:
+                    if os.path.exists(node):
+                        os.remove(node)
         if rel.endswith(os.sep + "UDC"):
             gadget = os.path.dirname(path)
             for fn in os.listdir(os.path.join(gadget, "functions")):
@@ -146,6 +185,42 @@ class FakeConfigfs(Fs):
                 self.defaults.discard(os.path.join(root, d))
         os.rmdir(path)
         self.log.append(("rmdir", self.rel(path), None))
+
+
+class OtherOwner:
+    """Another live process that owns the cable: it really holds the claim (the flock), as the
+    plugin's daemon or a running `deckwire-gadget up` would. Use as a context manager; kill()
+    ends it as abruptly as SIGKILL or the OOM killer would."""
+
+    CODE = ("import signal, sys, time; sys.path.insert(0, sys.argv[1]); from sdcd import wired; "
+            "sys.argv[5] == '1' and signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "wired.claim(sys.argv[2], sys.argv[3], sys.argv[4] == '1'); print('ready', flush=True); "
+            "time.sleep(60)")
+
+    def __init__(self, owner_file: str, who: str = "deckwire-gadget", controller: bool = False,
+                 ignore_term: bool = False):
+        import subprocess
+        import sys
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", self.CODE, os.path.join(here, "..", "py_modules"), owner_file,
+             who, "1" if controller else "0", "1" if ignore_term else "0"],
+            stdout=subprocess.PIPE, text=True)
+        if self.proc.stdout.readline().strip() != "ready":
+            self.kill()
+            raise RuntimeError("the other owner didn't start")
+        self.pid = self.proc.pid
+
+    def kill(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.kill()
 
 
 def make_sysfs(root: str, udc: str | None = "dwc3.1.auto", state: str = "not attached",

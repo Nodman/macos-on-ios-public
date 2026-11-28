@@ -445,6 +445,18 @@ def y4m_frame_count(path):
     return n
 
 
+def decoded_frame_count(path):
+    """Frames in a decoder's output, 0 if it is missing or not a y4m (a decoder that crashed
+    can leave an empty or partial file). A crash is a result to record, not a reason to stop."""
+    if not os.path.exists(path):
+        return 0
+    try:
+        return y4m_frame_count(path)
+    except (SystemExit, ValueError, OSError) as e:
+        print("note: %s is unreadable (%s); counted as 0 frames" % (path, e))
+        return 0
+
+
 def cmd_compare(args):
     manifest_path = os.path.join(args.metal, "manifest.json")
     with open(manifest_path) as f:
@@ -473,7 +485,7 @@ def cmd_compare(args):
         metal_dec = os.path.join(out_dir, "metal_%s_decoded.y4m" % tag)
         rc, _ = run([dec, metal_file, metal_dec], os.path.join(out_dir, "metal_%s_decode.log" % tag))
         r["metal_decode_rc"] = rc
-        r["metal_decoded_frames"] = y4m_frame_count(metal_dec) if os.path.exists(metal_dec) else 0
+        r["metal_decoded_frames"] = decoded_frame_count(metal_dec)
         if rc == 0 and r["metal_decoded_frames"]:
             r["metal_psnr"] = compute_psnr(args.source, metal_dec)
             r["metal_psnr"].pop("per_frame")
@@ -496,7 +508,7 @@ def cmd_compare(args):
         vk_dec = os.path.join(out_dir, "vulkan_%s_decoded.y4m" % tag)
         rc, _ = run([dec, vk_file, vk_dec], os.path.join(out_dir, "vulkan_%s_decode.log" % tag))
         r["vulkan_decode_rc"] = rc
-        if rc == 0 and os.path.exists(vk_dec):
+        if rc == 0 and decoded_frame_count(vk_dec):
             r["vulkan_psnr"] = compute_psnr(src, vk_dec)
             r["vulkan_psnr"].pop("per_frame")
 

@@ -40,6 +40,7 @@ from sdcd.profiles import get_profile, profile_list  # noqa: E402
 # controls stay unbound (with --grab) and the gadget, address and NM file stay behind.
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 SETTINGS_DIR = os.path.join(wired.STATE_DIR, "settings")
+DOWN_WAIT = 10.0  # seconds `down` waits for the owner to stop
 log = logging.getLogger("deckwire-gadget")
 
 
@@ -162,19 +163,29 @@ def cmd_down(_args) -> int:
         print("deckwire-gadget: run as root (sudo)", file=sys.stderr)
         return 1
     owner = wired.live_owner()  # `up`, or the plugin's daemon
+    deadline = time.monotonic() + DOWN_WAIT
+    while owner and owner.get("pid") is None and time.monotonic() < deadline:
+        time.sleep(0.1)  # it is between taking the cable and saying who it is
+        owner = wired.live_owner()
     if owner:
-        os.kill(owner["pid"], signal.SIGTERM)  # it cleans up after itself
-        for _ in range(100):
-            if not wired.live_owner():
-                break
+        pid, start = owner.get("pid"), owner.get("start")
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)  # it cleans up after itself
+            except ProcessLookupError:
+                pass
+        # Wait until it has let go of the cable AND exited, so a following `up` or the
+        # plugin's clean-up never runs while it is still winding down.
+        while wired.live_owner() or (pid and wired.process_running(pid, start)):
+            if time.monotonic() >= deadline:
+                print(f"deckwire-gadget: {owner.get('who')} (pid {pid}) didn't stop; "
+                      "leaving its gadget alone", file=sys.stderr)
+                return 1
             time.sleep(0.1)
-        else:
-            print(f"deckwire-gadget: {owner.get('who')} (pid {owner['pid']}) didn't stop; "
-                  "leaving its gadget alone", file=sys.stderr)
-            return 1
     from sdcd import deck
-    deck.rebind_all()
-    wired.restore()  # whatever a crashed owner left behind
+    # whatever a crashed owner left behind, and the controller back to usbhid (unless a new
+    # owner that holds it has started meanwhile)
+    wired.restore(rebind=deck.rebind_all)
     return 0
 
 

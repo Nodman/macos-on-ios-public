@@ -349,7 +349,12 @@ class MouseKeyboard:
         self.rx_thread.start()
 
     def rx_loop(self, stop: threading.Event, on_change=None):
-        """Read output reports (keyboard LEDs) until `stop` is set or the device is closed."""
+        """Read output reports (keyboard LEDs) until `stop` is set or the device is closed.
+
+        While the host is away (cable out, host asleep) f_hid reports the device readable and
+        read() fails (ENOMEM without an OUT endpoint, ESHUTDOWN with one), on Linux 7.2 with
+        dummy_hcd. That is not the end: the reader waits and goes on, so LEDs still arrive
+        after a re-plug. Only closing the fd ends it."""
         while not stop.is_set():
             fd = self.fd
             if fd is None:
@@ -361,8 +366,11 @@ class MouseKeyboard:
                 msg = os.read(fd, REPORT_LENGTH)
             except BlockingIOError:
                 continue
-            except (OSError, ValueError):  # closed under us
-                break
+            except (OSError, ValueError):
+                if self.fd != fd:  # closed under us
+                    break
+                stop.wait(0.2)  # the host is away; poll() stays readable meanwhile
+                continue
             if self.handle_output(msg) and on_change:
                 on_change()
 

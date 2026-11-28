@@ -276,15 +276,58 @@ let animator = Animator()
 
 final class CADisplayLinkProbe: NSObject {
     var stamps: [Double] = []
+    var frameDurations: [Double] = []   // targetTimestamp - timestamp: the rate the link runs at
     var link: CADisplayLink?
+    var requested: Float = 0
     let drivesAnimation: Bool
 
     init(drivesAnimation: Bool) { self.drivesAnimation = drivesAnimation }
 
     @objc func tick(_ link: CADisplayLink) {
         stamps.append(link.timestamp)
+        frameDurations.append(link.targetTimestamp - link.timestamp)
         if drivesAnimation { animator.step() }
     }
+
+    func reset() { stamps.removeAll(); frameDurations.removeAll() }
+
+    func stats() -> [String: Any] {
+        var s = intervalStats(stamps)
+        s["requested_hz"] = Double(requested)
+        if !frameDurations.isEmpty {
+            let d = frameDurations.sorted()
+            let fd = d[d.count / 2]
+            s["link_frame_duration_median_ms"] = fd * 1000
+            if fd > 0 {
+                // The rate of the vsync grid the link is locked to: the display's own rate.
+                s["link_hz"] = 1 / fd
+                if let cb = s["mean_hz"] as? Double {
+                    s["callbacks_below_link_rate"] = cb < 0.95 / fd
+                }
+            }
+        }
+        return s
+    }
+}
+
+// Ask for the display's own maximum (or --request-hz if lower), so the request is one the
+// display can honour.
+//
+// Callbacks are not always delivered at the link's rate. On a hosted macOS 26 VM, a link on a
+// 90 Hz secondary display reported 11.1 ms frames and vsync timestamps on an 11.1 ms grid, but
+// the callbacks reached the process at the 60 Hz of the main display (intervals of 11 and 22 ms),
+// with or without the animated window. The probe therefore reports both: callbacks per second
+// (mean_hz) and the link's own rate (link_hz).
+@available(macOS 14.0, *)
+func makeDisplayLink(on s: NSScreen, probe p: CADisplayLinkProbe, requestHz: Int) -> CADisplayLink {
+    let link = s.displayLink(target: p, selector: #selector(CADisplayLinkProbe.tick(_:)))
+    let screenMax = Float(max(1, s.maximumFramesPerSecond))
+    let r = min(Float(requestHz), screenMax)
+    link.preferredFrameRateRange = CAFrameRateRange(minimum: min(30, r), maximum: r, preferred: r)
+    link.add(to: .main, forMode: .common)
+    p.link = link
+    p.requested = r
+    return link
 }
 
 final class CVDisplayLinkProbe {
@@ -333,11 +376,7 @@ func runVsync(ids: [CGDirectDisplayID], seconds: Double, opt: Options,
         if #available(macOS 14.0, *), let s = screen(for: id) {
             let p = CADisplayLinkProbe(drivesAnimation: first)
             first = false
-            let link = s.displayLink(target: p, selector: #selector(CADisplayLinkProbe.tick(_:)))
-            let r = Float(opt.requestHz)
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(30, r), maximum: r, preferred: r)
-            link.add(to: .main, forMode: .common)
-            p.link = link
+            _ = makeDisplayLink(on: s, probe: p, requestHz: opt.requestHz)
             ca[id] = p
         }
         let c = CVDisplayLinkProbe()
@@ -347,7 +386,7 @@ func runVsync(ids: [CGDirectDisplayID], seconds: Double, opt: Options,
     print("measuring vsync on \(ids.map { String($0) }.joined(separator: ", ")) for \(Int(seconds)) s ...")
     // Discard the first second (window appearing, links settling).
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-        for p in caProbes.values { p.stamps.removeAll() }
+        for p in caProbes.values { p.reset() }
         for c in cvProbes.values { c.lock.lock(); c.stamps.removeAll(); c.lock.unlock() }
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 + seconds) {
@@ -356,7 +395,7 @@ func runVsync(ids: [CGDirectDisplayID], seconds: Double, opt: Options,
             var r: [String: Any] = ["id": Int(id)]
             if let p = caProbes[id] {
                 p.link?.invalidate()
-                r["cadisplaylink"] = intervalStats(p.stamps)
+                r["cadisplaylink"] = p.stats()
             } else {
                 r["cadisplaylink"] = ["error": "no NSScreen for this display, or macOS < 14"]
             }
@@ -364,7 +403,15 @@ func runVsync(ids: [CGDirectDisplayID], seconds: Double, opt: Options,
             out.append(r)
             let name = (screen(for: id)?.localizedName) ?? "display"
             print("[\(id)] \(name)")
-            print("    CADisplayLink: \(statLine(r["cadisplaylink"] as! [String: Any]))")
+            let cas = r["cadisplaylink"] as! [String: Any]
+            print("    CADisplayLink: \(statLine(cas))")
+            if let req = cas["requested_hz"] as? Double, let fd = cas["link_frame_duration_median_ms"] as? Double {
+                print("    CADisplayLink asked for \(hz(req)) Hz; link rate \(hz(1000 / fd)) Hz (frame duration \(String(format: "%.3f", fd)) ms)")
+            }
+            if (cas["callbacks_below_link_rate"] as? Bool) == true {
+                print("    NOTE: callbacks arrived slower than the link's own rate: this process was not woken for")
+                print("    every vsync. Record both numbers; see phase0/README.md, test 1, \"Reading CADisplayLink\".")
+            }
             let cvs = r["cvdisplaylink"] as! [String: Any]
             print("    CVDisplayLink: \(statLine(cvs))")
             if let n = cvs["cv_nominal_hz"] as? Double, let a = cvs["cv_actual_hz"] as? Double {
@@ -384,6 +431,25 @@ final class CaptureProbe: NSObject, SCStreamOutput, SCStreamDelegate {
     var scStream: SCStream?   // keeps the stream alive while capturing
     let queue = DispatchQueue(label: "capture-probe")
     var stopError: String?
+    // Frames count only while the window is open: from 1 s after the start until the stop is
+    // requested. Frames still delivered while the stream winds down are not counted, and the
+    // rate divides by the window's real length (not the nominal seconds).
+    var counting = false
+    var windowStart: Double = 0
+    var windowEnd: Double = 0
+
+    func openWindow() {
+        lock.lock()
+        complete.removeAll(); statusCounts.removeAll()
+        counting = true; windowStart = machSeconds(mach_absolute_time())
+        lock.unlock()
+    }
+
+    func closeWindow() {
+        lock.lock()
+        counting = false; windowEnd = machSeconds(mach_absolute_time())
+        lock.unlock()
+    }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
@@ -406,8 +472,10 @@ final class CaptureProbe: NSObject, SCStreamOutput, SCStreamDelegate {
             if let dt = info[.displayTime] as? UInt64 { displayTime = dt }
         }
         lock.lock()
-        statusCounts[statusName, default: 0] += 1
-        if statusName == "complete" { complete.append(machSeconds(displayTime != 0 ? displayTime : now)) }
+        if counting {
+            statusCounts[statusName, default: 0] += 1
+            if statusName == "complete" { complete.append(machSeconds(displayTime != 0 ? displayTime : now)) }
+        }
         lock.unlock()
     }
 
@@ -421,11 +489,7 @@ final class CaptureProbe: NSObject, SCStreamOutput, SCStreamDelegate {
 func makeAnimationDriver(id: CGDirectDisplayID, requestHz: Int) -> CADisplayLinkProbe? {
     guard #available(macOS 14.0, *), let s = screen(for: id) else { return nil }
     let p = CADisplayLinkProbe(drivesAnimation: true)
-    let link = s.displayLink(target: p, selector: #selector(CADisplayLinkProbe.tick(_:)))
-    let r = Float(requestHz)
-    link.preferredFrameRateRange = CAFrameRateRange(minimum: min(30, r), maximum: r, preferred: r)
-    link.add(to: .main, forMode: .common)
-    p.link = link
+    _ = makeDisplayLink(on: s, probe: p, requestHz: requestHz)
     return p
 }
 
@@ -479,20 +543,22 @@ func runCapture(id: CGDirectDisplayID, seconds: Double, opt: Options, done: @esc
                     }
                     return
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                    probe.lock.lock(); probe.complete.removeAll(); probe.statusCounts.removeAll(); probe.lock.unlock()
-                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { probe.openWindow() }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 + seconds) {
+                    probe.closeWindow()
                     stream.stopCapture { _ in
                         DispatchQueue.main.async {
                             driver?.link?.invalidate()
                             probe.lock.lock()
                             var r = intervalStats(probe.complete)
                             let counts = probe.statusCounts
+                            let nComplete = probe.complete.count
+                            let window = probe.windowEnd - probe.windowStart
                             probe.lock.unlock()
                             r["id"] = Int(id)
                             r["status_counts"] = counts
-                            r["complete_fps"] = Double(probe.complete.count) / seconds
+                            r["window_seconds"] = window
+                            r["complete_fps"] = window > 0 ? Double(nComplete) / window : 0
                             r["capture_size"] = "\(pw)x\(ph)"
                             probe.lock.lock()
                             let stopErr = probe.stopError
@@ -553,6 +619,7 @@ func finish() {
             print("wrote \(path)")
         } catch {
             print("could not write \(path): \(error.localizedDescription)")
+            exit(1)
         }
     }
     // A capture that produced no measurement is a failed run, not a result: say so and exit 1,

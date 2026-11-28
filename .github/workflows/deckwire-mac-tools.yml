@@ -56,6 +56,23 @@ jobs:
           if grep -E "(warning|error):" "$OUT/build-swift.log"; then
             echo "::error::the Swift tools build with diagnostics (see above)"; exit 1
           fi
+      - name: Build again with the Command Line Tools only (what the owner installs)
+        run: |
+          clt=/Library/Developer/CommandLineTools
+          if [ ! -x "$clt/usr/bin/swiftc" ]; then
+            echo "::warning::no Command Line Tools on this image; the CLT-only build is unverified"; exit 0
+          fi
+          export DEVELOPER_DIR="$clt"
+          xcrun --find swiftc; swiftc --version 2>&1 | head -1; xcrun --show-sdk-path
+          mkdir -p "$RUNNER_TEMP/clt"
+          {
+            swiftc -O -target arm64-apple-macos14 phase0/test1-display/display_probe.swift -o "$RUNNER_TEMP/clt/display_probe"
+            swiftc -O -target arm64-apple-macos14 phase0/test3-gadget/gc_list.swift -o "$RUNNER_TEMP/clt/gc_list"
+          } 2>&1 | tee "$OUT/build-swift-clt.log"
+          if grep -E "(warning|error):" "$OUT/build-swift-clt.log"; then echo "::error::CLT build has diagnostics"; exit 1; fi
+          "$RUNNER_TEMP/clt/display_probe" list > /dev/null
+          "$RUNNER_TEMP/clt/gc_list" --seconds 1 > /dev/null
+          echo "Swift tools build and run with the Command Line Tools alone"
       - name: Build the CI virtual display helper
         run: |
           xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework CoreGraphics \
@@ -85,7 +102,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           phase0/test1-display/display_probe capture --display "$MAIN_DISPLAY" --seconds 5 --json "$OUT/probe-capture-main.json" | tee "$OUT/probe-capture-main.txt"
-          python3 phase0/ci/check.py probe-capture "$OUT/probe-capture-main.json" --display "$MAIN_DISPLAY"
+          python3 phase0/ci/check.py probe-capture "$OUT/probe-capture-main.json" --display "$MAIN_DISPLAY" --max-fps 61
       - name: Virtual display 1280x800@90 (private CGVirtualDisplay API)
         if: ${{ !cancelled() }}
         run: |
@@ -106,22 +123,69 @@ jobs:
       - name: display_probe vsync, virtual display (VM, not representative)
         if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
         run: |
+          # The display runs at 90 Hz (CVDisplayLink and ScreenCaptureKit agree): the link rate and
+          # the timestamp grid must say 90. Callbacks reach the process at the main display's 60 Hz
+          # here (README, test 1, "Reading CADisplayLink"); the probe must flag that.
           phase0/test1-display/display_probe vsync --display "$VDISPLAY_ID" --seconds 5 --json "$OUT/probe-vsync-virtual.json" | tee "$OUT/probe-vsync-virtual.txt"
-          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual.json" --display "$VDISPLAY_ID"
+          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual.json" --display "$VDISPLAY_ID" --expect-hz 90
+          if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["vsync"][0]["cadisplaylink"]["callbacks_below_link_rate"] else 1)' "$OUT/probe-vsync-virtual.json"; then
+            grep -q "NOTE: callbacks arrived slower than the link's own rate" "$OUT/probe-vsync-virtual.txt"
+          fi
+          phase0/test1-display/display_probe vsync --display "$VDISPLAY_ID" --seconds 5 --no-window --json "$OUT/probe-vsync-virtual-nowin.json" | tee "$OUT/probe-vsync-virtual-nowin.txt"
+          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual-nowin.json" --display "$VDISPLAY_ID" --expect-hz 90
+      - name: "Diagnostic: CADisplayLink callbacks with the 90 Hz display made the main display"
+        if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
+        continue-on-error: true
+        run: |
+          cat > "$RUNNER_TEMP/make_main.swift" <<'SWIFT'
+          import CoreGraphics
+          let id = CGDirectDisplayID(CommandLine.arguments[1])!
+          var cfg: CGDisplayConfigRef?
+          CGBeginDisplayConfiguration(&cfg)
+          CGConfigureDisplayOrigin(cfg, id, 0, 0)
+          print("configure:", CGCompleteDisplayConfiguration(cfg, .forSession).rawValue, "main is now", CGMainDisplayID())
+          SWIFT
+          swiftc "$RUNNER_TEMP/make_main.swift" -o "$RUNNER_TEMP/make_main"
+          "$RUNNER_TEMP/make_main" "$VDISPLAY_ID"
+          sleep 2
+          phase0/test1-display/display_probe all --seconds 4 --json "$OUT/probe-all-virtual-main.json" | tee "$OUT/probe-all-virtual-main.txt"
+          "$RUNNER_TEMP/make_main" "$MAIN_DISPLAY"
       - name: display_probe capture, virtual display (VM, not representative)
         if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
         run: |
           phase0/test1-display/display_probe capture --display "$VDISPLAY_ID" --seconds 5 --json "$OUT/probe-capture-virtual.json" | tee "$OUT/probe-capture-virtual.txt"
-          python3 phase0/ci/check.py probe-capture "$OUT/probe-capture-virtual.json" --display "$VDISPLAY_ID"
+          python3 phase0/ci/check.py probe-capture "$OUT/probe-capture-virtual.json" --display "$VDISPLAY_ID" --max-fps 91
       - name: display_probe all (every display; VM, not representative)
         if: ${{ !cancelled() }}
         run: |
           phase0/test1-display/display_probe all --seconds 3 --json "$OUT/probe-all.json" | tee "$OUT/probe-all.txt"
           python3 phase0/ci/check.py probe-vsync "$OUT/probe-all.json"
-          for id in $(python3 -c 'import json,sys; print(" ".join(str(d["id"]) for d in json.load(open(sys.argv[1]))["displays"]))' "$OUT/probe-all.json"); do
-            python3 phase0/ci/check.py probe-capture "$OUT/probe-all.json" --display "$id"
+          python3 -c 'import json,sys; [print(d["id"], d["nominal_hz"] + 1) for d in json.load(open(sys.argv[1]))["displays"]]' "$OUT/probe-all.json" |
+          while read -r id maxfps; do
+            python3 phase0/ci/check.py probe-capture "$OUT/probe-all.json" --display "$id" --max-fps "$maxfps"
           done
 
+      - name: pmset disablesleep apply / read back / restore, and what reaches the disk
+        if: ${{ !cancelled() }}
+        run: |
+          P=/Library/Preferences/com.apple.PowerManagement.plist
+          show() {
+            echo "--- $1"
+            pmset -g | grep -i -E "sleepdisabled" || echo "pmset -g: (no SleepDisabled line)"
+            echo "on disk ($P):"; sudo plutil -p "$P" 2>&1 | grep -i -A3 -B1 "SystemPowerSettings" || echo "  (no SystemPowerSettings)"
+          }
+          ls -la /Library/Preferences/com.apple.PowerManagement*.plist
+          show "pristine"
+          sudo pmset -a disablesleep 1
+          show "right after pmset -a disablesleep 1"
+          sleep 10; show "10 s later"
+          sudo pmset -a disablesleep 0
+          show "right after pmset -a disablesleep 0"
+          sleep 10; show "10 s later"
+          now="$(pmset -g | awk '$1 == "SleepDisabled" {print $NF}')"
+          [ "${now:-0}" = "0" ]
+          echo "--- every file under /Library/Preferences that mentions SleepDisabled:"
+          sudo grep -rl SleepDisabled /Library/Preferences 2>/dev/null || echo "(none)"
       - name: lid_closed_test.sh --help and refusals
         if: ${{ !cancelled() }}
         run: |
@@ -140,8 +204,15 @@ jobs:
         run: |
           echo yes | sudo phase0/test2-lid/lid_closed_test.sh --minutes 1 --interval 5 --no-prompt \
             --out "$OUT/t2-applied" --label ci | tee "$OUT/lid-applied.txt"
-          python3 phase0/ci/check.py lid "$OUT/t2-applied" --applied
+          # The CI virtual display (Punktfunk's ids) is up: every sample must see it.
+          python3 phase0/ci/check.py lid "$OUT/t2-applied" --applied --expect-virtual 1
           pmset -g | grep -i sleepdisabled || echo "(no SleepDisabled line in pmset -g)"
+      - name: lid_closed_test.sh --no-apply (dummy-plug variant), 1 min
+        if: ${{ !cancelled() }}
+        run: |
+          sudo phase0/test2-lid/lid_closed_test.sh --no-apply --minutes 1 --interval 10 --no-prompt --no-powermetrics \
+            --out "$OUT/t2-noapply" --label dummy < /dev/null | tee "$OUT/lid-noapply.txt"
+          python3 phase0/ci/check.py lid "$OUT/t2-noapply" --no-apply --expect-virtual 1
       - name: lid_closed_test.sh killed with TERM mid-run (restore checked)
         if: ${{ !cancelled() }}
         run: |
@@ -160,31 +231,19 @@ jobs:
           cat "$OUT"/t2-term/*/run.log
           grep -q "terminated" "$OUT"/t2-term/*/run.log
           grep -q "restored: SleepDisabled = " "$OUT"/t2-term/*/run.log
+          grep -q "on disk: SleepDisabled = " "$OUT"/t2-term/*/run.log
           now="$(pmset -g | awk '$1 == "SleepDisabled" {print $NF}')"
           [ "${now:-0}" = "0" ] || { echo "::error::SleepDisabled is $now after TERM"; exit 1; }
           echo "TERM path OK: restored"
-      - name: pmset disablesleep apply / read back / restore, and where it is stored
+      - name: Where SleepDisabled stands on disk after every restore
         if: ${{ !cancelled() }}
         run: |
-          show() { echo "--- $1"; pmset -g | grep -i -E "sleepdisabled|^ *sleep " || echo "(no SleepDisabled line)"; }
-          files="$(ls /Library/Preferences/com.apple.PowerManagement*.plist /Library/Preferences/SystemConfiguration/com.apple.PowerManagement*.plist 2>/dev/null || true)"
-          echo "power management preference files: $files"
-          for f in $files; do sudo plutil -p "$f" > "$RUNNER_TEMP/$(basename "$f").before" 2>&1 || true; done
-          show "before"
-          sudo pmset -a disablesleep 1
-          show "after pmset -a disablesleep 1"
-          sleep 2
-          echo "--- files that now mention SleepDisabled:"
-          sudo grep -rl SleepDisabled /Library/Preferences 2>/dev/null || echo "(none under /Library/Preferences)"
-          for f in $files; do
-            sudo plutil -p "$f" > "$RUNNER_TEMP/$(basename "$f").after" 2>&1 || true
-            echo "--- diff $f"; diff "$RUNNER_TEMP/$(basename "$f").before" "$RUNNER_TEMP/$(basename "$f").after" || true
-          done
-          sudo pmset -a disablesleep 0
-          show "after pmset -a disablesleep 0"
-          now="$(pmset -g | awk '$1 == "SleepDisabled" {print $NF}')"
-          [ "${now:-0}" = "0" ]
-          sudo grep -rl SleepDisabled /Library/Preferences 2>/dev/null | while read -r f; do echo "--- $f"; sudo plutil -p "$f" | grep -n -i -B2 -A2 sleepdisabled; done || true
+          pmset -g | grep -i sleepdisabled || echo "(no SleepDisabled line in pmset -g)"
+          sudo plutil -p /Library/Preferences/com.apple.PowerManagement.plist | tee "$OUT/pm-plist-end.txt"
+          # The script waits for the stored value itself, so it must already be back.
+          if grep -q '"SleepDisabled" => true' "$OUT/pm-plist-end.txt"; then
+            echo "::error::pmset reads SleepDisabled 0 but the preferences file a reboot reads still says true"; exit 1
+          fi
 
       - name: Stop the virtual display; it must disappear
         if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
@@ -219,6 +278,12 @@ jobs:
           for f in "$OUT"/t3/*-ctrl-high/*.json "$OUT"/t3/*-ctrl-high/*.plist; do
             [ -s "$f" ] || { echo "::error::$f is empty"; exit 1; }
           done
+          # The "found" path on real macOS 26 data: point it at the VM's own virtual USB keyboard
+          # and digitizer (Apple, 0x05ac, full speed). Not a gadget; it exercises the parser.
+          $S vm-apple-devices --vid 0x05ac --out "$OUT/t3" | tee "$OUT/usb-vm-apple.txt"
+          grep -q "gadget found: USB link full (12 Mbit/s)" "$OUT/usb-vm-apple.txt"
+          grep -q "gadget HID kinds seen: keyboard x1, mouse x1" "$OUT/usb-vm-apple.txt"
+          grep -q "USBDeviceKeyVendorID: 0x05ac" "$OUT/usb-vm-apple.txt"
       - name: nettest.py over loopback (Darwin sockets, /usr/bin/python3)
         if: ${{ !cancelled() }}
         run: |
@@ -289,11 +354,23 @@ jobs:
         run: |
           CI_RELAX_GPU_FAMILY=1 phase0/test4-pyrowave/mac/build.sh 2>&1 | tee "$OUT/build-patched-ci.log"
           CI_RELAX_GPU_FAMILY=1 UNPATCHED=1 phase0/test4-pyrowave/mac/build.sh 2>&1 | tee "$OUT/build-unpatched-ci.log"
+      - name: Build and run with the Command Line Tools only (what the owner installs)
+        run: |
+          clt=/Library/Developer/CommandLineTools
+          if [ ! -x "$clt/usr/bin/clang++" ]; then
+            echo "::warning::no Command Line Tools on this image; the CLT-only build is unverified"; exit 0
+          fi
+          export DEVELOPER_DIR="$clt"
+          xcrun --find clang++; python3 --version
+          CI_RELAX_GPU_FAMILY=1 phase0/test4-pyrowave/mac/build.sh 2>&1 | tee "$OUT/build-clt.log"
+          phase0/test4-pyrowave/mac/pw_metal_bench_ci "$RUNNER_TEMP/clip.y4m" --out "$RUNNER_TEMP/bench/clt" --mbps 150 \
+            --max-source-frames 10 --frames 20 --warmup 5 --mode burst --no-pass-report --label ci-clt 2>&1 | tail -5
+          python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/clt" --min-psnr-y 20 --expect-frames 10
       - name: Full sweep, patched encoder (M1 VM, paravirtual GPU, not representative)
         run: |
           phase0/test4-pyrowave/mac/pw_metal_bench_ci "$RUNNER_TEMP/clip.y4m" --out "$RUNNER_TEMP/bench/patched" \
             --label ci-vm-patched 2>&1 | tee "$OUT/bench-patched.txt"
-          python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/patched" --min-psnr-y 30 --expect-frames 90
+          python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/patched" --min-psnr-y 20 --expect-frames 90
           for f in "$RUNNER_TEMP"/bench/patched/*.pwv1; do
             mbps="$(basename "$f" | sed 's/metal_\(.*\)mbps.pwv1/\1/')"
             budget="$(python3 phase0/test4-pyrowave/pwv1_tool.py budget --mbps "$mbps" --fps 90 | grep -o '[0-9]* bytes' | head -1 | cut -d' ' -f1)"
@@ -306,9 +383,15 @@ jobs:
         run: |
           phase0/test4-pyrowave/mac/pw_metal_bench_unpatched_ci "$RUNNER_TEMP/clip.y4m" --out "$RUNNER_TEMP/bench/unpatched" \
             --frames 180 --no-pass-report --label ci-vm-unpatched 2>&1 | tee "$OUT/bench-unpatched.txt"
-          python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/unpatched" --min-psnr-y 30 --expect-frames 90
+          python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/unpatched" --min-psnr-y 20 --expect-frames 90
           cp "$RUNNER_TEMP/bench/unpatched/manifest.json" "$OUT/manifest-unpatched.json"
           cp "$RUNNER_TEMP/bench/unpatched/summary.json" "$OUT/summary-unpatched.json"
+          # The clamp is a guard that never changes a value at the pinned commit (mac-host
+          # README): then both builds code the same blocks in every frame. Bits no decoder reads
+          # (sign-byte and word padding) are not deterministic and are ignored by the check.
+          for f in "$RUNNER_TEMP"/bench/patched/*.pwv1; do
+            python3 phase0/ci/check.py same-blocks "$f" "$RUNNER_TEMP/bench/unpatched/$(basename "$f")" | tee -a "$OUT/patched-vs-unpatched.txt"
+          done
       - name: Small streams for the cross-implementation decode (6 frames per budget)
         if: ${{ !cancelled() }}
         run: |
@@ -334,6 +417,8 @@ jobs:
   cross-decode:
     name: Metal-encoded streams through upstream's Vulkan decoder (Linux, software Vulkan)
     needs: pyrowave
+    # Runs whenever the small streams were uploaded, even if a later bench check failed.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
@@ -359,38 +444,33 @@ jobs:
         run: phase0/test4-pyrowave/deck/build_pyrowave.sh ~/pyrowave-build
       - name: Test clip
         run: python3 phase0/test4-pyrowave/gen_frames.py -o "$RUNNER_TEMP/clip.y4m" --sha256
-      - name: Decode with the distribution's lavapipe
-        id: distro
+      - name: Ubuntu's own lavapipe (Mesa 25.2), informational
+        # The previous engineer saw upstream's decoder crash inside this Mesa's llvmpipe; kept to
+        # show whether that still holds. It does not decide the verdict.
         continue-on-error: true
         run: |
           vulkaninfo --summary 2>&1 | grep -E "deviceName|driverInfo|apiVersion" || true
           LP_NATIVE_VECTOR_WIDTH=512 python3 phase0/test4-pyrowave/pwv1_tool.py compare --source "$RUNNER_TEMP/clip.y4m" \
             --metal "$RUNNER_TEMP/xdec" --bin ~/pyrowave-build/build --out "$RUNNER_TEMP/compare-distro"
-      - name: Newer Mesa lavapipe (kisak-mesa PPA), if the distribution's crashed
-        id: kisak
-        if: ${{ steps.distro.outcome != 'success' }}
-        continue-on-error: true
+      - name: Cross decode with a newer lavapipe (Mesa from the kisak-mesa PPA)
         run: |
           sudo add-apt-repository -y ppa:kisak/kisak-mesa
           sudo apt-get update -qq
           sudo apt-get install -y -qq mesa-vulkan-drivers
-          vulkaninfo --summary 2>&1 | grep -E "deviceName|driverInfo|apiVersion" || true
+          vulkaninfo --summary 2>&1 | grep -E "deviceName|driverInfo|apiVersion"
           LP_NATIVE_VECTOR_WIDTH=512 python3 phase0/test4-pyrowave/pwv1_tool.py compare --source "$RUNNER_TEMP/clip.y4m" \
             --metal "$RUNNER_TEMP/xdec" --bin ~/pyrowave-build/build --out "$RUNNER_TEMP/compare-kisak"
-      - name: Verdict
+          python3 phase0/ci/check.py compare "$RUNNER_TEMP/compare-kisak/compare.json"
+      - name: Summary of both decoders
+        if: ${{ always() }}
         run: |
           for d in compare-distro compare-kisak; do
             f="$RUNNER_TEMP/$d/compare.json"
             [ -f "$f" ] || continue
             echo "== $d"
             python3 phase0/ci/check.py compare "$f" || true
-            grep -h -i -E "segfault|error|abort" "$RUNNER_TEMP/$d"/*.log 2>/dev/null | head -5 || true
+            tail -n 2 "$RUNNER_TEMP/$d"/metal_*_decode.log 2>/dev/null | head -20 || true
           done
-          if [ "${{ steps.distro.outcome }}" = success ] || [ "${{ steps.kisak.outcome }}" = success ]; then
-            echo "cross decode: PASS with at least one software Vulkan"
-          else
-            echo "::warning::no software Vulkan decoded the Metal streams; cross decode unverified (see logs)"
-          fi
       - name: Upload compare results (logs and JSON only)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4

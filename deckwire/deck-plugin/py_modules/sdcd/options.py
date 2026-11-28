@@ -8,11 +8,17 @@ from .profiles import DEFAULT_PROFILE
 _PAD = PadSettings()
 
 DEFAULT_OPTIONS = {
-    # Deck as Controller's options
-    "screen_off": True, "pad_haptics": True, "qam_to_host": False,
+    # Deck as Controller's options. screen_off is off here (upstream: on): with deckwire the
+    # Deck's screen is the display. keep_awake stays on: while the controller is taken Steam
+    # sees no input and would put the Deck to sleep in the middle of a stream.
+    "screen_off": False, "pad_haptics": True, "qam_to_host": False,
     "keep_awake": True, "switch_deck_layout": False,
     "profile": DEFAULT_PROFILE,
     "connection": "usb",  # deckwire is about the cable; Bluetooth still works as upstream
+    # Wired: take the controller as soon as a computer is attached ("connect", upstream's
+    # behaviour), or only when "Use as controller" is switched on in the panel ("manual"; the
+    # cable carries the network, mouse and keyboard until then).
+    "controller_grab": "connect",
     # The USB gadget: fixed while it exists (see NEXT_START_OPTIONS)
     "usb_functions": ",".join(FUNCTIONS),
     "usb_speed": DEFAULT_SPEED,
@@ -36,7 +42,7 @@ RUNTIME_OPTIONS = ("screen_off", "pad_haptics", "qam_to_host", "keep_awake", "sw
 RESTART_OPTIONS = ("profile", "connection")
 # Shape the USB gadget. Rebuilding it re-enumerates the device and drops the network, so
 # these are only saved while the daemon runs and take effect the next time it starts.
-NEXT_START_OPTIONS = ("usb_functions", "usb_speed", "usb_identity", "usb_net")
+NEXT_START_OPTIONS = ("usb_functions", "usb_speed", "usb_identity", "usb_net", "controller_grab")
 # Options the daemon itself can change (the trackpad chord); the backend saves them.
 DAEMON_OWNED_OPTIONS = ("pad_mode",)
 
@@ -48,7 +54,7 @@ def validate(options: dict) -> dict:
     from .pointer import CHORD_BUTTONS, MODES
     choices = {"connection": ("bluetooth", "usb"), "usb_speed": tuple(SPEEDS),
                "usb_identity": IDENTITIES, "pad_mode": MODES,
-               "toggle_chord": CHORD_BUTTONS + ("off",)}
+               "toggle_chord": CHORD_BUTTONS + ("off",), "controller_grab": ("connect", "manual")}
     out = {}
     for key, default in DEFAULT_OPTIONS.items():
         if key not in options:

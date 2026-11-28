@@ -13,7 +13,7 @@ import threading
 
 import pytest
 
-from fakes import raw_report
+from fakes import OtherOwner, raw_report
 from rig import Rig, wait_for
 from sdcd import wired
 
@@ -138,13 +138,10 @@ def test_without_grab_never_touches_the_controller(daemon_mod, rig, monkeypatch,
 
 
 def test_second_instance_refused_and_leaves_the_first_alone(daemon_mod, rig, monkeypatch, tmp_path):
-    """Another deckwire process owns the cable: this one must not build, bind or clean up."""
-    other = subprocess.Popen(["sleep", "30"])
-    try:
-        os.makedirs(os.path.dirname(rig.owner_file))
-        with open(rig.owner_file, "w") as f:
-            json.dump({"pid": other.pid, "start": wired._start_time(other.pid),
-                       "who": "deckwire-gadget", "controller": True}, f)
+    """Another deckwire process owns the cable (and the controller): this one must not build,
+    bind or clean up, and must not hand the controller back to usbhid under it (review R4)."""
+    monkeypatch.setattr(wired, "CLAIM_WAIT", 0.2)
+    with OtherOwner(rig.owner_file, "deckwire-gadget", controller=True) as other:
         nm_conf = os.path.join(rig.nm_dir, "90-deckwire-usb.conf")
         os.makedirs(rig.nm_dir)
         with open(nm_conf, "w") as f:
@@ -155,9 +152,7 @@ def test_second_instance_refused_and_leaves_the_first_alone(daemon_mod, rig, mon
         assert rig.fs.log == []  # nothing built or torn down
         assert open(nm_conf).read() == "theirs"
         assert wired.read_owner(rig.owner_file)["pid"] == other.pid
-    finally:
-        other.kill()
-        other.wait()
+        assert "rebind" not in names(rig), "rebound usbhid under the live owner's grab"
 
 
 def test_bluetooth_mode_sets_up_and_restores_bluez(daemon_mod, rig, monkeypatch, tmp_path):

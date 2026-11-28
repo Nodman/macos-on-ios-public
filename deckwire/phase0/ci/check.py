@@ -125,11 +125,23 @@ def cmd_probe_vsync(a):
         stat_ok(r.get("cadisplaylink"), "display %s CADisplayLink" % r.get("id"))
         stat_ok(r.get("cvdisplaylink"), "display %s CVDisplayLink" % r.get("id"))
         ca, cv = r["cadisplaylink"], r["cvdisplaylink"]
-        print("display %s: CADisplayLink %.2f Hz (%d callbacks, median %.3f ms, %d late); "
-              "CVDisplayLink %.2f Hz (nominal %s, actual %s) %s" % (
+        print("display %s: CADisplayLink %.2f Hz (%d callbacks, median %.3f ms, %d late; asked %s Hz, link frame "
+              "%s ms); CVDisplayLink %.2f Hz (nominal %s, actual %s) %s" % (
                   r["id"], ca["mean_hz"], ca["count"], ca["interval_median_ms"],
-                  ca["intervals_over_1_5x_median"], cv["mean_hz"], cv.get("cv_nominal_hz"),
-                  cv.get("cv_actual_hz"), VM))
+                  ca["intervals_over_1_5x_median"], ca.get("requested_hz"), ca.get("link_frame_duration_median_ms"),
+                  cv["mean_hz"], cv.get("cv_nominal_hz"), cv.get("cv_actual_hz"), VM))
+        if a.expect_hz and a.display is not None:
+            # What the probe must get right: the link's own rate and the vsync grid of its
+            # timestamps. The callback rate (mean_hz) can be lower when the process is not woken
+            # for every vsync (seen on the VM for a non-main display); it is printed above.
+            link_hz = ca.get("link_hz") or 0
+            grid_hz = 1000.0 / ca["interval_p1_ms"] if ca.get("interval_p1_ms") else 0
+            if abs(link_hz - a.expect_hz) > a.tolerance or abs(grid_hz - a.expect_hz) > a.tolerance:
+                fail("display %s: link rate %.2f Hz, timestamp grid %.2f Hz, on a display running at %.0f Hz"
+                     % (r["id"], link_hz, grid_hz, a.expect_hz))
+            print("display %s: link rate %.2f Hz and timestamp grid %.2f Hz match the display; callbacks %.2f Hz%s"
+                  % (r["id"], link_hz, grid_hz, ca["mean_hz"],
+                     " (BELOW the link rate)" if ca.get("callbacks_below_link_rate") else ""))
     if a.display is not None and not any(r.get("id") == a.display for r in vs):
         fail("no vsync result for display %d" % a.display)
     print("OK: vsync measured")
@@ -151,8 +163,11 @@ def cmd_probe_capture(a):
     fps = r.get("complete_fps")
     if not finite(fps) or fps <= 0:
         fail("no complete frames captured (status counts %s)" % r.get("status_counts"))
-    print("display %d: %.1f complete frames/s at %s, status counts %s %s" % (
-        a.display, fps, r.get("capture_size"), r.get("status_counts"), VM))
+    print("display %d: %.1f complete frames/s at %s over %.2f s, status counts %s %s" % (
+        a.display, fps, r.get("capture_size"), r.get("window_seconds") or 0, r.get("status_counts"), VM))
+    if a.max_fps and fps > a.max_fps:
+        fail("%.1f complete frames/s is more than the display's %.0f Hz can deliver: the count is wrong"
+             % (fps, a.max_fps))
     print("OK: ScreenCaptureKit delivered complete frames")
 
 
@@ -230,6 +245,13 @@ def cmd_bench(a):
         if a.min_psnr_y and (p["y"] < a.min_psnr_y or p["min_y"] < a.min_psnr_y - 3):
             fail("%s: self-decode PSNR Y %.2f (worst %.2f) below %.1f dB" % (e["file"], p["y"], p["min_y"],
                                                                              a.min_psnr_y))
+    # More bits must never give a worse picture: a decode or rate-control fault shows up here
+    # before any absolute threshold would catch it.
+    by_rate = sorted(encs, key=lambda e: e["mbps"])
+    for lo, hi in zip(by_rate, by_rate[1:]):
+        if hi["metal_selfcheck_psnr"]["y"] + 0.05 < lo["metal_selfcheck_psnr"]["y"]:
+            fail("self-decode PSNR Y falls from %.2f dB at %g Mbit/s to %.2f dB at %g Mbit/s" % (
+                lo["metal_selfcheck_psnr"]["y"], lo["mbps"], hi["metal_selfcheck_psnr"]["y"], hi["mbps"]))
     runs = summ.get("runs", [])
     for r in runs:
         t, g = r["total_ms"], r["gpu_ms"]
@@ -244,6 +266,75 @@ def cmd_bench(a):
     if summ.get("pass_report"):
         print("per-pass report: %d lines" % len(summ["pass_report"]))
     print("OK: %d encodes, %d timed runs" % (len(encs), len(runs)))
+
+
+def block_payload(buf, off, ballot):
+    """(bytes the block's contents need, number of sign bits) - the walk of bitstream.md that
+    pwv1_tool.block_implied_size does, also returning the sign-bit count."""
+    import struct
+    from pwv1_tool import popcount
+    n = popcount(ballot)
+    qs_off = off + 8 + 2 * n
+    p = qs_off + n
+    signs = 0
+    for i in range(n):
+        cw, = struct.unpack_from("<H", buf, off + 8 + 2 * i)
+        q = buf[qs_off + i] & 0xF
+        for s in range(8):
+            planes = ((cw >> (2 * s)) & 3) + q
+            if planes:
+                acc = 0
+                for k in range(planes):
+                    acc |= buf[p + k]
+                signs += popcount(acc)
+                p += planes
+    return p + (signs + 7) // 8 - off, signs
+
+
+def frame_blocks(buf):
+    """One PWV1 frame as {block_index: canonical block bytes}, sequence header dropped.
+
+    Two encodes of the same picture by the Metal encoder differ in bits no decoder reads: the
+    unused high bits of a block's last sign byte (sign bits are packed from bit 0) and the
+    padding after it up to the 4-byte boundary carry whatever was in the GPU buffer before
+    (seen on the hosted VM: same binary, same input, two runs). Those bits are cleared here,
+    so a difference that remains is a difference in what the decoder sees."""
+    import struct
+    out, off = {}, 0
+    while off + 8 <= len(buf):
+        ballot, w1 = struct.unpack_from("<HH", buf, off)
+        if w1 >> 15:
+            off += 8
+            continue
+        size = (w1 & 0xFFF) * 4
+        w2, = struct.unpack_from("<I", buf, off + 4)
+        need, signs = block_payload(buf, off, ballot)
+        blk = bytearray(buf[off:off + min(need, size)])
+        if signs % 8 and blk:
+            blk[-1] &= (1 << (signs % 8)) - 1
+        out[w2 >> 8] = bytes(blk)
+        off += max(size, 8)
+    return out
+
+
+def cmd_same_blocks(a):
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "test4-pyrowave"))
+    from pwv1_tool import read_pwv1  # noqa: E402 - the run book's own reader
+    _, fa = read_pwv1(a.a)
+    _, fb = read_pwv1(a.b)
+    if len(fa) != len(fb):
+        fail("%d frames vs %d" % (len(fa), len(fb)))
+    same_bytes = sum(1 for x, y in zip(fa, fb) if x == y)
+    diff_blocks = total = 0
+    for x, y in zip(fa, fb):
+        bx, by = frame_blocks(x), frame_blocks(y)
+        total += len(bx)
+        diff_blocks += len(set(bx) ^ set(by)) + sum(1 for k in set(bx) & set(by) if bx[k] != by[k])
+    print("%s vs %s: %d frames, %d byte-identical; %d of %d coded blocks differ" % (
+        os.path.basename(a.a), os.path.basename(a.b), len(fa), same_bytes, diff_blocks, total))
+    if diff_blocks:
+        fail("the two streams code different blocks")
+    print("OK: same coded blocks in every frame (block order aside)")
 
 
 # --------------------------------------------------------------------------- lid script
@@ -272,13 +363,20 @@ def cmd_lid(a):
                    "sleep_assertions,virtual_display_online"):
         fail("samples.csv header changed: %s" % rows[0])
     for r in rows[1:]:
-        if len(r.split(",")) != 8:
+        f = r.split(",")
+        if len(f) != 8:
             fail("malformed sample row: %s" % r)
+        if f[2] not in ("0", "1", "?"):
+            fail("lid_closed column is %r, expected 0, 1 or ?" % f[2])
+        if a.expect_virtual and f[7] != a.expect_virtual:
+            fail("virtual_display_online is %r in row %s, expected %s" % (f[7], r, a.expect_virtual))
     if a.applied:
         if "applied: pmset -a disablesleep 1 -> SleepDisabled = 1" not in log:
             fail("run.log does not show the setting applied and read back as 1")
         if "restored: SleepDisabled = " not in log:
             fail("run.log does not show the restore")
+        if "on disk: SleepDisabled = " not in log:
+            fail("run.log does not show the restored value reaching the preferences file")
     elif "applied" in log or os.path.isfile(os.path.join(d, "pmset_after.txt")):
         fail("--no-apply run applied something")
     line = [l for l in summary.splitlines() if l.startswith("SleepDisabled before:")]
@@ -323,9 +421,12 @@ def main():
     p = sub.add_parser("probe-vsync")
     p.add_argument("file")
     p.add_argument("--display", type=int)
+    p.add_argument("--expect-hz", type=float, help="with --display: CADisplayLink must measure this rate")
+    p.add_argument("--tolerance", type=float, default=3.0)
     p = sub.add_parser("probe-capture")
     p.add_argument("file")
     p.add_argument("--display", type=int, required=True)
+    p.add_argument("--max-fps", type=float, help="fail above this rate (the display's refresh, plus slack)")
     p = sub.add_parser("gc")
     p.add_argument("file")
     p = sub.add_parser("nettest")
@@ -334,11 +435,15 @@ def main():
     p.add_argument("dir")
     p.add_argument("--min-psnr-y", type=float, default=0)
     p.add_argument("--expect-frames", type=int, default=0)
+    p = sub.add_parser("same-blocks")
+    p.add_argument("a")
+    p.add_argument("b")
     p = sub.add_parser("lid")
     p.add_argument("dir")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--applied", action="store_true")
     g.add_argument("--no-apply", action="store_true")
+    p.add_argument("--expect-virtual", help="value every sample's virtual_display_online must have")
     p = sub.add_parser("compare")
     p.add_argument("file")
     a = ap.parse_args()
