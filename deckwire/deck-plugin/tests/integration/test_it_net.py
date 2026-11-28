@@ -173,14 +173,20 @@ def test_systemd_networkd_gets_the_lease(link, tmp_path):
     try:
         assert kit.wait_for(lambda: "10.77.90.2/30" in kit.ns_addrs("mac", link["if"]), 30), output()
         ifindex = kit.sh("ip", "-n", "mac", "-o", "link", "show", link["if"]).stdout.split(":")[0]
-        lease = kit.wait_for(lambda: kit.read(f"/run/systemd/netif/leases/{ifindex}", ""), 10) or ""
-        kit.save("networkd-lease.txt", lease)
-        assert "ADDRESS=10.77.90.2" in lease, lease
-        assert "ROUTER=" not in lease and "DNS=" not in lease, lease
+        # its own account (debug log): offered, acked, 24 h lease, renewal at 12 h, no router
+        # (it doesn't write its lease file when run like this; dhcpcd's test checks the options)
+        log_text = output(10 ** 7)
+        for line in ("Received DHCPOFFER from 10.77.90.1", "Received DHCPACK from 10.77.90.1",
+                     "lease expires in 23h 59min", "T1 expires in 11h 59min",
+                     "DHCPv4 address 10.77.90.2/30 acquired from 10.77.90.1",
+                     "No valid router address received from DHCP server"):
+            assert line in log_text, line
         assert "default" not in kit.sh("ip", "-n", "mac", "route").stdout
         kit.ns("mac", "ping", "-c", "2", "-W", "2", "10.77.90.1")
         served = len(leases_served(link["up"]))
-        kit.ns("mac", "networkctl", "renew", link["if"])
+        # renew through its D-Bus API (Manager.RenewLink), as networkctl renew does
+        kit.sh("busctl", "call", "org.freedesktop.network1", "/org/freedesktop/network1",
+               "org.freedesktop.network1.Manager", "RenewLink", "i", ifindex.strip())
         assert kit.wait_for(lambda: len(leases_served(link["up"])) > served, 15), output()
     finally:
         proc.terminate()
