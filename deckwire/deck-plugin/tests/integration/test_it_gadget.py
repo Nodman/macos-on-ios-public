@@ -102,7 +102,7 @@ def test_up_enumerates_and_down_leaves_nothing(functions, identity, speed):
             bulk = data_alts[1]["endpoints"]
             assert {e["attributes"] & 3 for e in bulk} == {2}
             assert {e["max_packet"] for e in bulk} == {1024 if host_speed == "5000" else 512}
-            assert kit.interface_driver(dev, len(want) - 2) == "cdc_ncm"
+            assert kit.wait_for(lambda: kit.interface_driver(dev, len(want) - 2) == "cdc_ncm", 10)
 
         # --- the plugin's view -------------------------------------------------------------
         st = kit.status()

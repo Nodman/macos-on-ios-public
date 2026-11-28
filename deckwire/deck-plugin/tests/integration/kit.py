@@ -257,9 +257,17 @@ def host_netdev(dev: str, timeout: float = 15.0) -> str | None:
     return wait_for(find, timeout)
 
 
-def soft_connect(connect: bool, udc: str = UDC):
-    """Plug or unplug the cable: the controller's pull-up, as a cable pull looks to the host."""
-    write(f"/sys/class/udc/{udc}/soft_connect", "connect" if connect else "disconnect")
+def unplug(dev: str):
+    """The host lets go of the device (it deconfigures it: SET_CONFIGURATION 0, all its
+    drivers unbind), as when the Mac sleeps or the cable is pulled, as far as the gadget's
+    functions can tell. A real cable pull can't be simulated here: dummy_hcd's soft_connect
+    leaves the host unable to enumerate the device again (Linux 7.2)."""
+    write(os.path.join(dev, "authorized"), "0")
+
+
+def replug(dev: str):
+    """The host takes the device again: configuration, drivers, a new network interface."""
+    write(os.path.join(dev, "authorized"), "1")
 
 
 # ---- evdev, the host's input devices ------------------------------------------------------

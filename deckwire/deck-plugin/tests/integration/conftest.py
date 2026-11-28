@@ -101,8 +101,6 @@ def _force_clean():
     FakeDeckController.remove_leftover()
     for name in ("mac",):
         subprocess.run(["ip", "netns", "del", name], check=False, capture_output=True)
-    for udc in (kit.UDC, kit.DECK_UDC):
-        try:
-            kit.soft_connect(True, udc)
-        except OSError:
-            pass
+    # a test that stopped half way may have left systemd-networkd running in its namespace
+    subprocess.run(["systemctl", "stop", "systemd-networkd.service"], check=False,
+                   capture_output=True)

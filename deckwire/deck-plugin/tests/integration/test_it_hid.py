@@ -85,11 +85,13 @@ def dualsense():
         yield up, dev
 
 
-def find_input(dev, interface, suffix=""):
+def find_input(dev, interface):
+    """The gamepad input device (sticks and face buttons), not the motion sensors, touchpad
+    or headset jack hid-playstation also creates."""
     def look():
         for i in kit.input_devices(dev):
-            if i["interface"] == interface and i["event"] and i["name"].endswith(suffix) \
-                    and (suffix or "Motion" not in i["name"] and "Touchpad" not in i["name"]):
+            if (i["interface"] == interface and i["event"] and kit.has(i["caps"], "key", kit.BTN_SOUTH)
+                    and kit.has(i["caps"], "abs", kit.ABS_X)):
                 return i
         return None
     return kit.wait_for(look, 20)
@@ -116,7 +118,8 @@ def test_hid_playstation_accepts_the_dualsense(dualsense):
     assert hid_driver(dev, 0) == "playstation"
     names = sorted(i["name"] for i in kit.input_devices(dev) if i["interface"] == 0)
     base = "Sony Interactive Entertainment DualSense Edge Wireless Controller"
-    assert names == sorted([base, base + " Motion Sensors", base + " Touchpad"]), names
+    assert names == sorted([base, base + " Headset Jack", base + " Motion Sensors",
+                            base + " Touchpad"]), names
     caps = pad["caps"]
     for code in (kit.BTN_SOUTH, kit.BTN_EAST, kit.BTN_NORTH, kit.BTN_WEST):
         assert kit.has(caps, "key", code)
@@ -196,6 +199,17 @@ def test_sony_identity_mouse_keyboard_is_claimed_by_hid_playstation_on_linux(dua
 
 # ---- mouse and keyboard under the neutral identity: hid-generic ----------------------------
 
+def mk_inputs(dev):
+    """The host's mouse and keyboard input devices of interface 1, once their evdev nodes exist."""
+    def find(kind, code):
+        return next((i for i in kit.input_devices(dev) if i["interface"] == 1 and i["event"]
+                     and kit.has(i["caps"], kind, code)), None)
+    mouse = kit.wait_for(lambda: find("rel", kit.REL_X), 20)
+    kbd = kit.wait_for(lambda: find("key", kit.KEY_A), 20)
+    assert mouse and kbd, kit.input_devices(dev)
+    return mouse, kbd
+
+
 @pytest.fixture
 def mk_host():
     """Neutral identity, so hid-generic binds the mouse/keyboard interface (interface 1)."""
@@ -203,11 +217,7 @@ def mk_host():
         up.wait_started()
         dev = kit.host_device(*NEUTRAL)
         assert dev
-        mouse = kit.wait_for(lambda: next((i for i in kit.input_devices(dev) if i["interface"] == 1
-                                           and kit.has(i["caps"], "rel", kit.REL_X)), None), 20)
-        kbd = kit.wait_for(lambda: next((i for i in kit.input_devices(dev) if i["interface"] == 1
-                                         and kit.has(i["caps"], "key", kit.KEY_A)), None), 20)
-        assert mouse and kbd, kit.input_devices(dev)
+        mouse, kbd = mk_inputs(dev)
         fd = os.open(kit.hidg_for("mousekbd"), os.O_RDWR | os.O_NONBLOCK)
         mk = MouseKeyboard(fd)
         stop = threading.Event()
@@ -215,6 +225,14 @@ def mk_host():
         stop.set()
         if mk.fd is not None:
             mk.close()
+
+
+def settle(mk, timeout=2.0):
+    """What the daemon does on every Deck report (every ~4 ms): flush() until nothing is owed."""
+    deadline = time.monotonic() + timeout
+    while (mk.pending() or mk.keys_down) and time.monotonic() < deadline:
+        mk.flush()
+        time.sleep(0.004)
 
 
 def test_descriptor_parsed_into_mouse_and_keyboard(mk_host):
@@ -232,24 +250,21 @@ def test_mouse_reports_become_evdev_events(mk_host):
     _, mouse, _, mk, _ = mk_host
     with kit.Evdev(mouse["event"]) as ev:
         ev.drain()
-        mk.move(dx=10, dy=-5)
-        got = ev.events(2, until=lambda e: (kit.EV_REL, kit.REL_Y, -5) in e)
-        assert (kit.EV_REL, kit.REL_X, 10) in got and (kit.EV_REL, kit.REL_Y, -5) in got, got
-        mk.move(wheel=1)
-        got = ev.events(2, until=lambda e: (kit.EV_REL, kit.REL_WHEEL, 1) in e)
-        assert (kit.EV_REL, kit.REL_WHEEL, 1) in got, got
-        mk.move(pan=-2)
-        got = ev.events(2, until=lambda e: (kit.EV_REL, kit.REL_HWHEEL, -2) in e)
-        assert (kit.EV_REL, kit.REL_HWHEEL, -2) in got, got
+        for kwargs, want in ((dict(dx=10, dy=-5), [(kit.EV_REL, kit.REL_X, 10), (kit.EV_REL, kit.REL_Y, -5)]),
+                             (dict(wheel=1), [(kit.EV_REL, kit.REL_WHEEL, 1)]),
+                             (dict(pan=-2), [(kit.EV_REL, kit.REL_HWHEEL, -2)])):
+            mk.move(**kwargs)
+            settle(mk)
+            got = ev.events(2, until=lambda e: all(w in e for w in want))
+            assert all(w in got for w in want), (kwargs, got)
         for bit, code in ((mousekbd.BUTTON_LEFT, kit.BTN_LEFT), (mousekbd.BUTTON_RIGHT, kit.BTN_RIGHT),
                           (mousekbd.BUTTON_MIDDLE, kit.BTN_MIDDLE), (mousekbd.BUTTON_BACK, kit.BTN_SIDE),
                           (mousekbd.BUTTON_FORWARD, kit.BTN_EXTRA)):
-            mk.move(buttons=bit)
-            got = ev.events(2, until=lambda e: (kit.EV_KEY, code, 1) in e)
-            assert (kit.EV_KEY, code, 1) in got, (hex(code), got)
-            mk.move(buttons=0)
-            got = ev.events(2, until=lambda e: (kit.EV_KEY, code, 0) in e)
-            assert (kit.EV_KEY, code, 0) in got, (hex(code), got)
+            for value, buttons in ((1, bit), (0, 0)):
+                mk.move(buttons=buttons)
+                settle(mk)
+                got = ev.events(2, until=lambda e: (kit.EV_KEY, code, value) in e)
+                assert (kit.EV_KEY, code, value) in got, (hex(code), value, got)
 
 
 def test_typing_and_modifiers(mk_host):
@@ -262,8 +277,8 @@ def test_typing_and_modifiers(mk_host):
         assert got == [(kit.EV_KEY, kit.KEY_A, 1), (kit.EV_KEY, kit.KEY_A, 0),
                        (kit.EV_KEY, kit.KEY_LEFTSHIFT, 1), (kit.EV_KEY, kit.KEY_A, 1),
                        (kit.EV_KEY, kit.KEY_A, 0), (kit.EV_KEY, kit.KEY_LEFTSHIFT, 0)], got
-        # every modifier bit is a modifier key
-        mk._send_now(lambda: mousekbd.keyboard_report(0x01 | 0x40), mk._keys_pressed, 1)
+        # every modifier bit is a modifier key: left Ctrl (0x01) and right Alt (0x40)
+        assert mk._send_now(lambda: mousekbd.keyboard_report(0x01 | 0x40), mk._keys_pressed, 1)
         got = ev.events(2, until=lambda e: (kit.EV_KEY, kit.KEY_RIGHTALT, 1) in e)
         assert (kit.EV_KEY, kit.KEY_LEFTCTRL, 1) in got and (kit.EV_KEY, kit.KEY_RIGHTALT, 1) in got
         assert mk.release(1)
@@ -289,8 +304,7 @@ def test_keyboard_leds_come_back_via_set_report(mk_host):
 
 
 def test_get_report_on_the_mouse_keyboard_interface(mk_host):
-    """Preloaded input reports are answered at once; an ID nobody loaded waits f_hid's 2.5 s
-    for userspace and then comes back as zeros."""
+    """Preloaded input reports are answered at once."""
     dev = mk_host[0]
     node = kit.wait_for(lambda: hidraw_of(dev, 1), 20)
     data, took = get_report(node, HIDIOCGINPUT, mousekbd.MOUSE_ID, 10)
@@ -314,16 +328,22 @@ def writable(fd: int) -> bool:
     return bool(select.select([], [fd], [], 0)[1])
 
 
+def stall(dev: str, fd: int):
+    """The host stops polling the interface (usbhid unbound), and f_hid's one slot is full."""
+    unbind_usbhid(dev, 1)
+    time.sleep(0.2)  # a transfer the host had already started may still complete
+    while writable(fd):
+        os.write(fd, mousekbd.mouse_report(0, 0, 0))
+        time.sleep(0.05)
+
+
 def test_one_report_in_flight_then_eagain(mk_host):
-    """The host stops polling (usbhid unbound): f_hid takes one report, then EAGAIN and select()
-    says not writable; when the host polls again the slot frees."""
+    """The host stops polling: f_hid takes one report, then EAGAIN and select() says not
+    writable; when the host polls again the slot frees."""
     dev, _, _, mk, _ = mk_host
     fd = mk.fd
-    unbind_usbhid(dev, 1)
     try:
-        time.sleep(0.2)  # let an in-flight transfer of the host's finish
-        while writable(fd):  # fill the one slot
-            os.write(fd, mousekbd.mouse_report(0, 1, 0))
+        stall(dev, fd)
         assert not writable(fd)
         with pytest.raises(BlockingIOError):
             os.write(fd, mousekbd.mouse_report(0, 1, 0))
@@ -333,11 +353,9 @@ def test_one_report_in_flight_then_eagain(mk_host):
 
 
 def test_stale_motion_dropped_and_owed_key_up_retried(mk_host):
-    dev, _, kbd, mk, _ = mk_host
-    unbind_usbhid(dev, 1)
+    dev, _, _, mk, _ = mk_host
     try:
-        time.sleep(0.2)
-        mk.move(dx=5)        # taken: in flight until the host polls
+        stall(dev, mk.fd)
         mk.move(dx=7)        # can't go: pending
         assert mk.pending()
         time.sleep(mk.STALE_MOTION * 3)
@@ -346,71 +364,66 @@ def test_stale_motion_dropped_and_owed_key_up_retried(mk_host):
     finally:
         bind_usbhid(dev, 1)
     assert kit.wait_for(lambda: writable(mk.fd), 10)
-    # a keystroke the host stops reading in the middle of
-    kbd = kit.wait_for(lambda: next((i for i in kit.input_devices(dev) if i["interface"] == 1
-                                     and kit.has(i["caps"], "key", kit.KEY_A)), None), 20)
-    with kit.Evdev(kbd["event"]):
-        unbind_usbhid(dev, 1)
-        time.sleep(0.2)
-        mk.type_text("a")  # key-down taken, key-up owed: typing gives up after 0.5 s
-        assert mk.keys_down
-        bind_usbhid(dev, 1)
-    kbd = kit.wait_for(lambda: next((i for i in kit.input_devices(dev) if i["interface"] == 1
-                                     and kit.has(i["caps"], "key", kit.KEY_A)), None), 20)
-    with kit.Evdev(kbd["event"]):
-        # the stale key-down reached the host: "a" is held there (auto-repeat) ...
-        assert kit.wait_for(lambda: key_down(kbd["event"], kit.KEY_A), 5)
-        # ... until the writer's retry (the daemon calls flush() on every Deck report)
-        for _ in range(100):
-            mk.flush()
-            if not mk.keys_down:
-                break
-            time.sleep(0.01)
-        assert not mk.keys_down
-        assert kit.wait_for(lambda: not key_down(kbd["event"], kit.KEY_A), 5)
+    # a keystroke the host stops reading in the middle of: key-down taken, key-up owed
+    _, kbd = mk_inputs(dev)
+    unbind_usbhid(dev, 1)
+    time.sleep(0.2)
+    while writable(mk.fd):  # whatever the host had started on is done
+        time.sleep(0.05)
+    assert not mk.keys_down
+    mk.type_text("a")  # the key-down goes into the free slot; the key-up times out (0.5 s)
+    assert mk.keys_down
+    bind_usbhid(dev, 1)
+    _, kbd = mk_inputs(dev)
+    # the stale key-down reached the host: "a" is held there (it would auto-repeat) ...
+    assert kit.wait_for(lambda: key_down(kbd["event"], kit.KEY_A), 5)
+    # ... until the writer's retry (the daemon calls flush() on every Deck report)
+    settle(mk)
+    assert not mk.keys_down
+    assert kit.wait_for(lambda: not key_down(kbd["event"], kit.KEY_A), 5)
 
 
 def test_buttons_released_before_close(mk_host):
     """f_hid's release() does nothing: a button the host saw pressed stays pressed after the
     device file is closed. The writer's release() lets go first."""
     dev, mouse, _, mk, _ = mk_host
-    with kit.Evdev(mouse["event"]) as ev:
+    with kit.Evdev(mouse["event"]):
         mk.move(buttons=mousekbd.BUTTON_LEFT)
+        settle(mk)
         assert kit.wait_for(lambda: key_down(mouse["event"], kit.BTN_LEFT), 5)
-        # closing a second fd of the device, without releasing, changes nothing
+        # closing another fd of the device, without releasing, changes nothing for the host
         os.close(os.open(kit.hidg_for("mousekbd"), os.O_RDWR))
         time.sleep(0.3)
         assert key_down(mouse["event"], kit.BTN_LEFT)
         assert mk.release(1)
         mk.close()
         assert kit.wait_for(lambda: not key_down(mouse["event"], kit.BTN_LEFT), 5)
-        del ev
 
 
-def test_unplug_gives_eshutdown_and_replug_works(mk_host):
-    """Before the host configures the device and after it disconnects, write() fails with
-    ESHUTDOWN (not EAGAIN) and select() never says writable. After a re-plug the LED reader
-    still works (it must survive the read errors of a disconnect)."""
+def test_host_away_gives_eshutdown_and_coming_back_works(mk_host):
+    """The host deconfigures the device (it sleeps, the cable goes): write() fails with
+    ESHUTDOWN (not EAGAIN), select() never says writable, and read() fails while poll() says
+    readable. The LED reader must survive that and work again once the host is back."""
     dev, _, _, mk, stop = mk_host
     mk.start_rx(stop)
-    kit.soft_connect(False)
+    kit.unplug(dev)
     try:
-        assert kit.host_gone(dev)
-        time.sleep(0.2)
+        assert kit.wait_for(lambda: kit.read(f"/sys/class/udc/{kit.UDC}/state") != "configured", 10)
         with pytest.raises(OSError) as e:
             os.write(mk.fd, mousekbd.mouse_report(0, 1, 0))
         assert e.value.errno == errno.ESHUTDOWN
         assert not writable(mk.fd)
         with pytest.raises(OSError):
             mk.move(dx=1)  # the daemon catches this; the session ends via the DualSense link
+        with pytest.raises(OSError) as e:
+            os.read(mk.fd, 16)
+        kit.save("read-while-away.txt", f"read() while the host is away: {e.value!r}")
+        time.sleep(0.5)
+        assert mk.rx_thread.is_alive(), "the LED reader died while the host was away"
     finally:
-        kit.soft_connect(True)
-    dev = kit.host_device(*NEUTRAL)
-    assert dev and kit.wait_for(lambda: writable(mk.fd), 10)
-    time.sleep(0.5)
-    assert mk.rx_thread.is_alive(), "the LED reader died with the disconnect"
-    kbd = kit.wait_for(lambda: next((i for i in kit.input_devices(dev) if i["interface"] == 1
-                                     and kit.has(i["caps"], "key", kit.KEY_A)), None), 20)
+        kit.replug(dev)
+    assert kit.wait_for(lambda: writable(mk.fd), 10)
+    _, kbd = mk_inputs(dev)
     with kit.Evdev(kbd["event"]) as ev:
         ev.set_led(kit.LED_SCROLLL, True)
         assert kit.wait_for(lambda: mk.leds & mousekbd.LED_SCROLL_LOCK, 5), mk.leds

@@ -101,6 +101,12 @@ echo "LANG=C.UTF-8" > "$root/etc/locale.conf"
 echo "deckwire integration-test VM, built $(date -u +%Y-%m-%dT%H:%MZ) from Arch Linux Archive $ARCHIVE_DATE" \
 	> "$root/etc/deckwire-it-vm"
 systemd-machine-id-setup --root="$root" >/dev/null 2>&1 || true
+# ... and if systemd applies its presets anyway (first boot), they say the same
+mkdir -p "$root/etc/systemd/system-preset"
+printf '%s\n' "disable systemd-networkd.service" "disable systemd-networkd.socket" \
+	"disable systemd-networkd-varlink.socket" "disable systemd-resolved.service" \
+	"enable NetworkManager.service" "enable deckwire-it.service" \
+	> "$root/etc/systemd/system-preset/10-deckwire-it.preset"
 rm -rf "$root/var/cache/pacman/pkg/"* "$root/etc/resolv.conf"
 
 cp "$root/boot/vmlinuz-linux" "$out/vmlinuz"

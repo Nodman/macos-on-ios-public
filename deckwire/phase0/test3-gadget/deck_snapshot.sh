@@ -34,7 +34,8 @@ done
 [ "$(id -u)" -eq 0 ] || echo "note: not root; the kernel log and some gadget files may be unreadable" >&2
 
 here="$(cd "$(dirname "$0")" && pwd)"
-user_home="$HOME"
+# HOME can be unset (a systemd unit, `env -i`, some sudo setups): fall back to the passwd entry
+user_home="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"
 if [ -n "${SUDO_USER:-}" ]; then user_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"; fi
 [ -n "$out_root" ] || out_root="$user_home/deckwire-phase0/test3"
 dir="$out_root/$(date +%Y%m%d-%H%M%S)-$label-deck"
