@@ -1,0 +1,425 @@
+# deckwire: build, test and bundle the patched Punktfunk macOS host (deckwire/mac-host) on a
+# hosted Apple silicon runner. Unrelated to the macos-on-ios code in this repository.
+#
+#   native  apply the series (sh and bash 3.2), first native compile of pyrowave-metal-sys, its
+#           tests, the encoder smoke test and a decode of its output with upstream's Metal decoder
+#   gates   needs native: tests with and without `pyrowave`, clippy -D warnings, fmt, and
+#           Punktfunk's own gate scripts
+#   host    needs native: release build, ad-hoc signed app bundle (artifact), then a loopback
+#           session on the runner as far as a headless VM allows
+#
+# The runner is a VM with a paravirtual GPU, not the owner's Mac: timings here mean nothing, and
+# the smoke test relaxes upstream's GPU family gate on such a device (ci/relax-gpu-family.sh).
+name: deckwire mac-host
+
+on:
+  push:
+    branches: [claude/festive-brown-b3qf7x]
+    paths:
+      - '.github/workflows/deckwire-mac-host.yml'
+      - 'deckwire/mac-host/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deckwire-mac-host-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PF_PIN: 4fb92611eac04de42009196f62ead68315d12347
+  PF_URL: https://github.com/punktfunk/punktfunk
+  PW_PIN: a32b05e03d70826b19d4d11ff74fe166ed74371b
+  PW_URL: https://github.com/Themaister/pyrowave
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  # libopus' vendored CMake project predates CMake 4's minimum.
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 75
+    outputs:
+      apple7: ${{ steps.gpu.outputs.apple7 }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: repo
+
+      - name: Upstream pins (cached)
+        id: pins
+        uses: actions/cache@v4
+        with:
+          path: |
+            pin-punktfunk
+            pin-pyrowave
+          key: deckwire-pins-${{ env.PF_PIN }}-${{ env.PW_PIN }}
+
+      - name: Fetch the pins
+        if: steps.pins.outputs.cache-hit != 'true'
+        run: |
+          for p in "pin-punktfunk $PF_URL $PF_PIN" "pin-pyrowave $PW_URL $PW_PIN"; do
+            set -- $p
+            git init -q "$1"
+            git -C "$1" fetch -q --depth 1 "$2" "$3"
+            git -C "$1" checkout -q --detach FETCH_HEAD
+          done
+
+      - name: Apply the series with /bin/sh, then with /bin/bash 3.2, as the README says
+        run: |
+          /bin/bash --version | head -1
+          cp -R pin-punktfunk pf
+          /bin/sh repo/deckwire/mac-host/apply.sh pf
+          cp -R pin-punktfunk pf-bash
+          /bin/bash repo/deckwire/mac-host/apply.sh pf-bash
+          a=$(git -C pf rev-parse 'HEAD^{tree}'); b=$(git -C pf-bash rev-parse 'HEAD^{tree}')
+          echo "sh tree $a, bash tree $b"
+          [ "$a" = "$b" ] || { echo "::error::sh and bash 3.2 applied different trees"; exit 1; }
+          rm -rf pf-bash
+
+      - name: Metal device
+        id: gpu
+        run: |
+          cat > "$RUNNER_TEMP/gpu.swift" <<'SWIFT'
+          import Metal
+          guard let d = MTLCreateSystemDefaultDevice() else { print("no Metal device"); exit(1) }
+          print("device:", d.name, "apple7:", d.supportsFamily(.apple7), "mac2:", d.supportsFamily(.mac2))
+          print("apple7=\(d.supportsFamily(.apple7))")
+          SWIFT
+          swiftc -O "$RUNNER_TEMP/gpu.swift" -o "$RUNNER_TEMP/gpu"
+          "$RUNNER_TEMP/gpu" | tee "$RUNNER_TEMP/gpu.txt"
+          grep '^apple7=' "$RUNNER_TEMP/gpu.txt" >> "$GITHUB_OUTPUT"
+          sw_vers; xcodebuild -version; clang --version | head -1
+
+      - name: Rust toolchain from rust-toolchain.toml
+        working-directory: pf
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" \
+            --profile minimal -c clippy -c rustfmt
+          rustc --version; cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pf -> target
+          key: native
+          cache-on-failure: true
+
+      - name: First native compile of pyrowave-metal-sys (-vv)
+        working-directory: pf
+        run: cargo build --locked -vv -p pyrowave-metal-sys
+
+      - name: pyrowave-metal-sys tests (plain, and with the C++ bitstream oracle)
+        working-directory: pf
+        run: |
+          cargo test --locked -p pyrowave-metal-sys
+          cargo test --locked -p pyrowave-metal-sys --features bitstream-oracle
+
+      - name: Smoke test, as shipped
+        id: smoke_shipped
+        working-directory: pf
+        run: |
+          set +e
+          cargo test --locked -p pf-encode -p pf-capture --features pf-encode/pyrowave --lib pyrowave_metal \
+            -- --ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/smoke-shipped.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" = 0 ]; then echo "passed=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+          # The one failure a paravirtual GPU is expected to give: upstream's Apple7 family gate.
+          if [ "${{ steps.gpu.outputs.apple7 }}" = false ] && grep -qi 'unsupported device\|UNSUPPORTED_DEVICE\|(-5)' "$RUNNER_TEMP/smoke-shipped.log"; then
+            echo "::notice::as shipped, the encoder refuses this VM's GPU (no Apple7 family); rerunning with the family gate relaxed"
+            exit 0
+          fi
+          echo "::error::the smoke test failed for a reason other than the GPU family gate"
+          exit 1
+
+      - name: Smoke test, GPU family gate relaxed (CI only, paravirtual GPU)
+        if: steps.smoke_shipped.outputs.passed != 'true'
+        working-directory: pf
+        run: |
+          sh ../repo/deckwire/mac-host/ci/relax-gpu-family.sh \
+            crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_common.mm
+          DECKWIRE_PYROWAVE_DUMP="$RUNNER_TEMP/dump" \
+            cargo test --locked -p pf-encode -p pf-capture --features pf-encode/pyrowave --lib pyrowave_metal \
+            -- --ignored --test-threads=1 --nocapture
+          git checkout -- crates/codec/pyrowave-metal-sys/vendor
+
+      - name: Smoke test dump (as shipped passed)
+        if: steps.smoke_shipped.outputs.passed == 'true'
+        working-directory: pf
+        run: |
+          DECKWIRE_PYROWAVE_DUMP="$RUNNER_TEMP/dump" \
+            cargo test --locked -p pf-encode -p pf-capture --features pf-encode/pyrowave --lib pyrowave_metal \
+            -- --ignored --test-threads=1 --nocapture
+
+      - name: Decode the smoke test's AUs with upstream's Metal decoder, PSNR against the input
+        run: |
+          relax=; [ "${{ steps.gpu.outputs.apple7 }}" = false ] && relax=--relax-gpu-family
+          sh repo/deckwire/mac-host/ci/build-decode-check.sh pin-pyrowave "$RUNNER_TEMP/dc" $relax
+          ls -l "$RUNNER_TEMP/dump"
+          "$RUNNER_TEMP/dc/decode_check" "$RUNNER_TEMP/dump" 1280 800 30 35
+
+      - name: Keep the decode tool for the host job
+        uses: actions/upload-artifact@v4
+        with:
+          name: decode-check
+          path: ${{ runner.temp }}/dc/decode_check
+          retention-days: 5
+
+      - name: Smoke-test frames and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test-output
+          path: |
+            ${{ runner.temp }}/dump
+            ${{ runner.temp }}/smoke-shipped.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  gates:
+    needs: native
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: repo
+
+      - name: Upstream pins (cached)
+        uses: actions/cache@v4
+        with:
+          path: |
+            pin-punktfunk
+            pin-pyrowave
+          key: deckwire-pins-${{ env.PF_PIN }}-${{ env.PW_PIN }}
+
+      - name: Apply the series
+        run: |
+          [ -d pin-punktfunk/.git ] || { git init -q pin-punktfunk; git -C pin-punktfunk fetch -q --depth 1 "$PF_URL" "$PF_PIN"; git -C pin-punktfunk checkout -q --detach FETCH_HEAD; }
+          cp -R pin-punktfunk pf
+          sh repo/deckwire/mac-host/apply.sh pf
+
+      - name: Rust toolchain from rust-toolchain.toml
+        working-directory: pf
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" \
+            --profile minimal -c clippy -c rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pf -> target
+          key: gates
+          cache-on-failure: true
+
+      - name: Format
+        working-directory: pf
+        run: cargo fmt --all --check
+
+      - name: Tests of the touched crates, with pyrowave
+        working-directory: pf
+        run: cargo test --locked -p pyrowave-metal-sys -p pf-encode-core -p pf-encode -p pf-capture --features pf-encode/pyrowave
+
+      - name: Tests of the touched crates, without pyrowave
+        working-directory: pf
+        run: cargo test --locked -p pyrowave-metal-sys -p pf-encode-core -p pf-encode -p pf-capture
+
+      - name: Clippy -D warnings, touched crates, with and without pyrowave
+        working-directory: pf
+        run: |
+          cargo clippy --locked --all-targets -p pyrowave-metal-sys -p pf-encode-core -p pf-encode -p pf-capture \
+            --features pf-encode/pyrowave -- -D warnings
+          cargo clippy --locked --all-targets -p pyrowave-metal-sys -p pf-encode-core -p pf-encode -p pf-capture \
+            -- -D warnings
+
+      - name: Clippy -D warnings, the host and the encode worker
+        working-directory: pf
+        run: cargo clippy --locked --all-targets -p punktfunk-host -p punktfunk-encode-worker -- -D warnings
+
+      - name: Punktfunk's gate scripts
+        working-directory: pf
+        env:
+          WRITING_BASE: ${{ env.PF_PIN }}
+        run: |
+          python3 scripts/ci/check-workflow-paths.py --self-test
+          python3 scripts/ci/check-workflow-paths.py
+          sh scripts/ci/check-writing.sh --self-test
+          sh scripts/ci/check-writing.sh
+          sh scripts/ci/check-unsafe-hygiene.sh
+          python3 scripts/ci/check-crate-groups.py --self-test
+          python3 scripts/ci/check-crate-groups.py
+          python3 scripts/ci/check-host-layers.py --self-test
+          python3 scripts/ci/check-host-layers.py
+
+      - name: Vendored-tree inventory rows (audit.yml's check)
+        working-directory: pf
+        run: |
+          missing=0
+          for d in $(git ls-files crates clients packaging | awk -F/vendor/ 'NF > 1 { split($2, t, "/"); print $1 "/vendor/" t[1] }' | sort -u); do
+            grep -qF "\`$d\`" compliance/vendored-components.md \
+              || { echo "::error::$d has no row in compliance/vendored-components.md"; missing=1; }
+          done
+          exit $missing
+
+      - name: THIRD-PARTY-NOTICES drift
+        working-directory: pf
+        run: |
+          bash scripts/gen-third-party-notices.sh
+          git diff --exit-code -- THIRD-PARTY-NOTICES.txt clients/linux/THIRD-PARTY-NOTICES.txt \
+            clients/windows/THIRD-PARTY-NOTICES.txt \
+            clients/apple/Sources/PunktfunkKit/Resources/THIRD-PARTY-NOTICES.txt \
+            clients/android/app/src/main/assets/THIRD-PARTY-NOTICES.txt
+
+  host:
+    needs: native
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: repo
+
+      - name: Upstream pins (cached)
+        uses: actions/cache@v4
+        with:
+          path: |
+            pin-punktfunk
+            pin-pyrowave
+          key: deckwire-pins-${{ env.PF_PIN }}-${{ env.PW_PIN }}
+
+      - name: Apply the series
+        run: |
+          [ -d pin-punktfunk/.git ] || { git init -q pin-punktfunk; git -C pin-punktfunk fetch -q --depth 1 "$PF_URL" "$PF_PIN"; git -C pin-punktfunk checkout -q --detach FETCH_HEAD; }
+          cp -R pin-punktfunk pf
+          sh repo/deckwire/mac-host/apply.sh pf
+          echo "SERIES_HEAD=$(git -C pf rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Rust toolchain from rust-toolchain.toml
+        working-directory: pf
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" \
+            --profile minimal -c clippy -c rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pf -> target
+          key: host-release
+          cache-on-failure: true
+
+      - name: Build the host (release, default features, pyrowave included)
+        working-directory: pf
+        run: cargo build --release --locked -p punktfunk-host
+
+      - name: Toolchain facts for the README
+        run: |
+          xcode-select -p
+          xcrun -f xcstringstool || echo "no xcstringstool on the selected developer dir"
+          ls /Library/Developer/CommandLineTools/usr/bin/xcstringstool 2>&1 || true
+          xcrun -f actool || true
+
+      - name: bun and the web console payloads (packaging/macos, as Punktfunk's CI)
+        working-directory: pf
+        run: |
+          BUN="$(sh packaging/macos/fetch-bun.sh "$RUNNER_TEMP/pkg-cache")"
+          echo "BUN=$BUN" >> "$GITHUB_ENV"
+          bash scripts/ci/retry.sh 3 sh packaging/macos/build-payloads.sh -u "$BUN" -o "$RUNNER_TEMP/payloads"
+
+      - name: Bundle, ad-hoc signed
+        working-directory: pf
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          APP="$(sh packaging/macos/bundle.sh -b target/release/punktfunk-host -i - -v "$VERSION" \
+            -o "$RUNNER_TEMP/dist" -u "$BUN" -w "$RUNNER_TEMP/payloads")"
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          codesign -dv --verbose=2 "$APP" 2>&1 | head -20
+          "$APP/Contents/MacOS/punktfunk-host" --version
+
+      - name: Package the app and its note
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$RUNNER_TEMP/out/Punktfunk-Host-deckwire.zip"
+          cat > "$RUNNER_TEMP/out/READ-ME-FIRST.txt" <<EOF
+          Punktfunk Host $VERSION with deckwire's PyroWave Metal encoder (deckwire/mac-host).
+
+          Built by GitHub Actions run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          deckwire commit:        ${{ github.sha }}
+          Punktfunk pin:          $PF_PIN
+          patched tree (apply.sh): $SERIES_HEAD
+          Built on:               $(sw_vers -productName) $(sw_vers -productVersion), $(xcodebuild -version | head -1)
+
+          AD-HOC SIGNED AND NOT NOTARISED. macOS will refuse to open it until you clear the
+          quarantine flag:  xattr -dr com.apple.quarantine "Punktfunk Host.app"
+          You must grant Screen Recording (and System Audio Recording, Local Network) yourself, and
+          again after every new build: an ad-hoc signature changes with each build.
+          No virtual gamepads (they need a provisioning profile this build cannot have).
+
+          NOT RUN ON REAL HARDWARE. Built and tested on a hosted macOS VM with a paravirtual GPU.
+          See deckwire/mac-host/README.md for what CI verified and what still needs your Mac.
+          EOF
+          cat "$RUNNER_TEMP/out/READ-ME-FIRST.txt"
+          shasum -a 256 "$RUNNER_TEMP/out/Punktfunk-Host-deckwire.zip"
+
+      - name: Upload the app
+        uses: actions/upload-artifact@v4
+        with:
+          name: punktfunk-host-deckwire-${{ github.sha }}
+          path: ${{ runner.temp }}/out
+          retention-days: 90
+
+      # Stretch: as far as a headless VM goes. Never fails the run; the summary says where it stopped.
+      - name: Runner image TCC and SIP state
+        continue-on-error: true
+        run: |
+          csrutil status || true
+          for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
+            echo "== $db"
+            sudo sqlite3 "$db" "select service, client, auth_value from access where service in ('kTCCServiceScreenCapture','kTCCServiceAudioCapture','kTCCServiceAccessibility','kTCCServicePostEvent')" || true
+          done
+          system_profiler SPDisplaysDataType | head -30 || true
+
+      - name: Build the reference client (punktfunk-probe)
+        continue-on-error: true
+        working-directory: pf
+        run: cargo build --release --locked -p punktfunk-probe
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: decode-check
+          path: ${{ runner.temp }}/dc
+
+      # The uploaded app is the shipped code. On a GPU without the Apple7 family the loopback runs
+      # a second bundle, built after the upload, with the family gate relaxed (CI only).
+      - name: Host for the loopback
+        continue-on-error: true
+        working-directory: pf
+        run: |
+          LOOP_APP="$APP"
+          if [ "${{ needs.native.outputs.apple7 }}" = false ]; then
+            sh ../repo/deckwire/mac-host/ci/relax-gpu-family.sh \
+              crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_common.mm
+            cargo build --release --locked -p punktfunk-host
+            LOOP_APP="$(sh packaging/macos/bundle.sh -b target/release/punktfunk-host -i - -v "$VERSION" \
+              -o "$RUNNER_TEMP/dist-ci-relaxed")"
+            git checkout -- crates/codec/pyrowave-metal-sys/vendor
+          fi
+          echo "LOOP_APP=$LOOP_APP" >> "$GITHUB_ENV"
+
+      - name: Loopback session with PyroWave (headless VM, best effort)
+        id: loopback
+        continue-on-error: true
+        run: |
+          chmod +x "$RUNNER_TEMP/dc/decode_check"
+          sh repo/deckwire/mac-host/ci/loopback.sh "$LOOP_APP/Contents/MacOS/punktfunk-host" \
+            pf/target/release/punktfunk-probe "$RUNNER_TEMP/dc/decode_check" "$RUNNER_TEMP/loopback"
+
+      - name: Loopback logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: loopback-logs
+          path: ${{ runner.temp }}/loopback
+          if-no-files-found: ignore
+          retention-days: 14
