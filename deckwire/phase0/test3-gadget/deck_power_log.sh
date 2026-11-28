@@ -19,7 +19,7 @@ set -u
 minutes=15
 interval=10
 label=""
-out_root="$HOME/deckwire-phase0/test3"
+out_root="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}/deckwire-phase0/test3"
 sysfs="${POWER_SUPPLY_ROOT:-/sys/class/power_supply}"
 while [ $# -gt 0 ]; do
 	case "$1" in

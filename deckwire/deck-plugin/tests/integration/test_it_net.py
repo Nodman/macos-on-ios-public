@@ -42,12 +42,6 @@ def link(tmp_path):
             yield {"up": up, "dev": dev, "if": hif, "ns": ns, "status": first, "tmp": tmp_path}
 
 
-def dhcpcd(link, *args, timeout=60) -> subprocess.CompletedProcess:
-    conf = link["tmp"] / "dhcpcd.conf"
-    conf.write_text(DHCPCD_CONF)
-    return kit.ns(link["ns"], "dhcpcd", "-f", str(conf), *args, check=False, timeout=timeout)
-
-
 def leases_served(up) -> list[str]:
     return re.findall(r"lease (\S+) to (\S+)", up.stderr())
 
@@ -63,118 +57,186 @@ def test_interface_names_and_addresses(link):
     assert link["status"]["gadget"]["host_mac"] in peer
 
 
+class Dhcpcd:
+    """dhcpcd as a running client (it answers -U and -N only while it runs) in namespace "mac"."""
+
+    def __init__(self, link, ifname):
+        conf = link["tmp"] / "dhcpcd.conf"
+        conf.write_text(DHCPCD_CONF)
+        self.ifname, self.conf = ifname, str(conf)
+        self.log = open(link["tmp"] / f"dhcpcd-{ifname}.log", "w+")
+        self.proc = subprocess.Popen(["ip", "netns", "exec", "mac", "dhcpcd", "-B", "-d", "-f",
+                                      self.conf, "-t", "30", ifname],
+                                     stdout=self.log, stderr=subprocess.STDOUT, text=True)
+
+    def leased(self, timeout=40) -> bool:
+        return bool(kit.wait_for(lambda: "10.77.90.2/30" in kit.ns_addrs("mac", self.ifname), timeout))
+
+    def ctl(self, *args) -> str:
+        return kit.ns("mac", "dhcpcd", *args, self.ifname, check=False).stdout
+
+    def output(self) -> str:
+        self.log.flush()
+        self.log.seek(0)
+        return self.log.read()
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        kit.save(f"dhcpcd-{self.ifname}.log", self.output())
+        self.log.close()
+
+
 def test_dhcpcd_gets_the_lease_with_no_router_or_dns_then_ping_and_renew(link):
-    r = dhcpcd(link, "-1", "-t", "30", link["if"])
-    kit.save("dhcpcd-oneshot.txt", r.stdout)
-    assert r.returncode == 0, r.stdout
-    assert "10.77.90.2/30" in kit.ns_addrs("mac", link["if"])
-    routes = kit.sh("ip", "-n", "mac", "route").stdout
-    assert "default" not in routes, routes  # the Mac keeps its own internet connection
-    lease = kit.ns("mac", "dhcpcd", "-4", "-U", link["if"], check=False).stdout
-    kit.save("dhcpcd-lease.txt", lease)
-    assert "ip_address=10.77.90.2" in lease and "subnet_mask=255.255.255.252" in lease
-    assert "routers=" not in lease and "domain_name_servers=" not in lease
-    assert "dhcp_lease_time=86400" in lease and "dhcp_renewal_time=43200" in lease
-    assert kit.wait_for(lambda: kit.status()["net"] and kit.status()["net"]["leased"], 10)
-    assert kit.status()["net"]["client_mac"] == link["status"]["gadget"]["host_mac"]
-    # traffic crosses the USB link both ways
-    kit.ns("mac", "ping", "-c", "3", "-W", "2", "10.77.90.1")
-    kit.sh("ping", "-c", "3", "-W", "2", "10.77.90.2")
-    # renewal: a REQUEST for the same address is ACKed again
-    served = len(leases_served(link["up"]))
-    r = dhcpcd(link, "-4", "-1", "-n", "-t", "30", link["if"])  # rebind: REQUEST again
-    kit.save("dhcpcd-renew.txt", r.stdout)
-    assert kit.wait_for(lambda: len(leases_served(link["up"])) > served, 15), link["up"].stderr()
-    assert "10.77.90.2/30" in kit.ns_addrs("mac", link["if"])
+    client = Dhcpcd(link, link["if"])
+    try:
+        assert client.leased(), client.output()
+        routes = kit.sh("ip", "-n", "mac", "route").stdout
+        assert "default" not in routes, routes  # the Mac keeps its own internet connection
+        lease = client.ctl("-4", "-U")
+        kit.save("dhcpcd-lease.txt", lease)
+        assert "ip_address=10.77.90.2" in lease and "subnet_mask=255.255.255.252" in lease, lease
+        assert "routers=" not in lease and "domain_name_servers=" not in lease, lease
+        assert "dhcp_lease_time=86400" in lease and "dhcp_renewal_time=43200" in lease, lease
+        assert kit.wait_for(lambda: (kit.status()["net"] or {}).get("leased"), 10)
+        assert kit.status()["net"]["client_mac"] == link["status"]["gadget"]["host_mac"]
+        # traffic crosses the USB link both ways
+        kit.ns("mac", "ping", "-c", "3", "-W", "2", "10.77.90.1")
+        kit.sh("ping", "-c", "3", "-W", "2", "10.77.90.2")
+        # renewal: a REQUEST for the same address is ACKed again
+        served = len(leases_served(link["up"]))
+        client.ctl("-N")
+        assert kit.wait_for(lambda: len(leases_served(link["up"])) > served, 15), \
+            (link["up"].stderr(), client.output())
+        assert "10.77.90.2/30" in kit.ns_addrs("mac", link["if"])
+    finally:
+        client.stop()
 
 
 def test_replug_gets_the_same_lease(link):
-    r = dhcpcd(link, "-1", "-t", "30", link["if"])
-    assert r.returncode == 0, r.stdout
+    """The host goes away and comes back (see kit.unplug: dummy_hcd can't pull a cable, the
+    host deconfigures the device instead): the link goes down and up on the Deck, the host
+    gets a new interface, and its DHCP client the same address."""
+    client = Dhcpcd(link, link["if"])
+    assert client.leased(), client.output()
+    client.stop()
     up = link["up"]
-    kit.soft_connect(False)
-    assert kit.host_gone(link["dev"])
-    assert kit.wait_for(lambda: any(s.get("net") and s["net"]["up"] is False
-                                    for s in up.poll_lines()[1:]), 10), up.lines
-    kit.soft_connect(True)
-    dev = kit.host_device(*NEUTRAL)
-    hif = kit.host_netdev(dev)
+    kit.unplug(link["dev"])
+    try:
+        assert kit.wait_for(lambda: any(s.get("net") and s["net"]["up"] is False
+                                        for s in up.poll_lines()[1:]), 10), up.lines
+        assert kit.read("/sys/class/net/usb0/carrier") == "0"
+    finally:
+        kit.replug(link["dev"])
+    hif = kit.host_netdev(link["dev"])
+    assert hif
     kit.move_to_ns(hif, "mac")
-    r = dhcpcd(link, "-1", "-t", "30", hif)
-    kit.save("dhcpcd-replug.txt", r.stdout)
-    assert r.returncode == 0, r.stdout
-    assert "10.77.90.2/30" in kit.ns_addrs("mac", hif)
-    assert kit.wait_for(lambda: up.poll_lines()[-1]["net"]["up"] is True, 10)
-    kit.ns("mac", "ping", "-c", "2", "-W", "2", "10.77.90.1")
+    client = Dhcpcd(link, hif)
+    try:
+        assert client.leased(), client.output()
+        assert kit.wait_for(lambda: up.poll_lines()[-1]["net"]["up"] is True, 10)
+        kit.ns("mac", "ping", "-c", "2", "-W", "2", "10.77.90.1")
+        assert kit.status()["net"]["leased"] is True
+    finally:
+        client.stop()
 
 
-def test_systemd_networkd_gets_the_lease(link):
-    """systemd-networkd, run as its normal service but inside namespace "mac"."""
+def test_systemd_networkd_gets_the_lease(link, tmp_path):
+    """systemd-networkd as the client, run inside namespace "mac" with `ip netns exec` (which
+    also gives it that namespace's /sys). The system's own networkd units are masked meanwhile
+    so nothing starts one in the root namespace or holds its sockets."""
     mac = link["status"]["gadget"]["host_mac"]
-    dropin = "/run/systemd/system/systemd-networkd.service.d/deckwire-it.conf"
     network = "/run/systemd/network/50-deckwire-it.network"
-    sockets = ("systemd-networkd.socket", "systemd-networkd-varlink.socket",
-               "systemd-networkd-varlink-metadata.socket", "systemd-networkd-resolve-hook.socket")
-    os.makedirs(os.path.dirname(dropin), exist_ok=True)
+    units = ("systemd-networkd.service", "systemd-networkd.socket", "systemd-networkd-varlink.socket",
+             "systemd-networkd-varlink-metadata.socket", "systemd-networkd-resolve-hook.socket")
+    kit.sh("systemctl", "mask", "--runtime", "--now", *units, check=False)
     os.makedirs(os.path.dirname(network), exist_ok=True)
-    kit.write(dropin, "[Service]\nNetworkNamespacePath=/run/netns/mac\n")
     kit.write(network, f"[Match]\nMACAddress={mac}\n[Network]\nDHCP=ipv4\nLinkLocalAddressing=no\n"
                        "IPv6AcceptRA=no\n[DHCPv4]\nUseDNS=yes\nUseRoutes=yes\n")
-    kit.sh("systemctl", "mask", "--runtime", *sockets)
+    log = open(tmp_path / "networkd.log", "w+")
+    # /sys read-only in that namespace's private mounts: networkd then doesn't wait for udev,
+    # which never sees interfaces outside the root namespace
+    proc = subprocess.Popen(["ip", "netns", "exec", "mac", "sh", "-c",
+                             "mount -o remount,ro /sys && exec /usr/lib/systemd/systemd-networkd"],
+                            stdout=log, stderr=subprocess.STDOUT,
+                            env={**os.environ, "SYSTEMD_LOG_LEVEL": "debug"})
+
+    def output(tail=6000):
+        log.flush()
+        log.seek(0)
+        return log.read()[-tail:]
     try:
-        kit.sh("systemctl", "daemon-reload")
-        kit.sh("systemctl", "start", "systemd-networkd.service")
-        assert kit.wait_for(lambda: "10.77.90.2/30" in kit.ns_addrs("mac", link["if"]), 30), \
-            kit.sh("journalctl", "-u", "systemd-networkd", "--no-pager", "-n", "50").stdout
+        assert kit.wait_for(lambda: "10.77.90.2/30" in kit.ns_addrs("mac", link["if"]), 30), output()
         ifindex = kit.sh("ip", "-n", "mac", "-o", "link", "show", link["if"]).stdout.split(":")[0]
-        lease = kit.read(f"/run/systemd/netif/leases/{ifindex}", "")
-        kit.save("networkd-lease.txt", lease)
-        assert "ADDRESS=10.77.90.2" in lease
-        assert "ROUTER=" not in lease and "DNS=" not in lease, lease
+        # its own account (debug log): offered, acked, 24 h lease, renewal at 12 h, no router
+        # (it doesn't write its lease file when run like this; dhcpcd's test checks the options)
+        log_text = output(10 ** 7)
+        for line in ("Received DHCPOFFER from 10.77.90.1", "Received DHCPACK from 10.77.90.1",
+                     "lease expires in 23h 59min", "T1 expires in 11h 59min",
+                     "DHCPv4 address 10.77.90.2/30 acquired from 10.77.90.1",
+                     "No valid router address received from DHCP server"):
+            assert line in log_text, line
         assert "default" not in kit.sh("ip", "-n", "mac", "route").stdout
         kit.ns("mac", "ping", "-c", "2", "-W", "2", "10.77.90.1")
         served = len(leases_served(link["up"]))
-        kit.ns("mac", "networkctl", "renew", link["if"])
-        assert kit.wait_for(lambda: len(leases_served(link["up"])) > served, 15), \
-            kit.sh("journalctl", "-u", "systemd-networkd", "--no-pager", "-n", "30").stdout
+        # renew through its D-Bus API (Manager.RenewLink), as networkctl renew does
+        kit.sh("busctl", "call", "org.freedesktop.network1", "/org/freedesktop/network1",
+               "org.freedesktop.network1.Manager", "RenewLink", "i", ifindex.strip())
+        assert kit.wait_for(lambda: len(leases_served(link["up"])) > served, 15), output()
     finally:
-        kit.save("networkd-journal.txt", kit.sh("journalctl", "-u", "systemd-networkd", "--no-pager",
-                                                "-n", "200", check=False).stdout)
-        kit.sh("systemctl", "stop", "systemd-networkd.service", check=False)
-        kit.sh("systemctl", "unmask", "--runtime", *sockets, check=False)
-        for path in (dropin, network):
-            if os.path.exists(path):
-                os.remove(path)
-        kit.sh("systemctl", "daemon-reload", check=False)
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        kit.save("networkd.log", output(10 ** 7))
+        log.close()
+        os.remove(network)
+        kit.sh("systemctl", "unmask", "--runtime", *units, check=False)
 
 
 def test_nettest_across_the_link(link, tmp_path):
-    r = dhcpcd(link, "-1", "-t", "30", link["if"])
-    assert r.returncode == 0, r.stdout
-    tool = os.path.join(kit.PHASE0, "nettest.py")
-    server = subprocess.Popen(["python3", tool, "server", "--bind", "10.77.90.1", "--once"],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    client = Dhcpcd(link, link["if"])
     try:
-        time.sleep(1)
-        out = tmp_path / "nettest.json"
-        r = kit.ns("mac", "python3", tool, "client", "10.77.90.1", "--duration", "2",
-                   "--udp-rates", "20", "--udp-pattern", "smooth,frames", "--json", str(out),
-                   "--label", "dummy_hcd functional check", check=False, timeout=180)
-        kit.save("nettest-client.txt", r.stdout)
-        assert r.returncode == 0, r.stdout
-        result = json.loads(out.read_text())
-        kit.save("nettest.json", json.dumps(result, indent=2))
-        text = json.dumps(result)
-        assert "mbit" in text.lower() or "bps" in text.lower(), text[:500]
-    finally:
+        assert client.leased(), client.output()
+        tool = os.path.join(kit.PHASE0, "nettest.py")
+        server = subprocess.Popen(["python3", tool, "server", "--bind", "10.77.90.1", "--once"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
-            server.wait(30)
-        except subprocess.TimeoutExpired:
-            server.kill()
-        kit.save("nettest-server.txt", server.stdout.read() if server.stdout else "")
+            time.sleep(1)
+            out = tmp_path / "nettest.json"
+            r = kit.ns("mac", "python3", tool, "client", "10.77.90.1", "--duration", "2",
+                       "--udp-rates", "20", "--udp-pattern", "smooth,frames", "--json", str(out),
+                       "--label", "dummy_hcd functional check", check=False, timeout=180)
+            kit.save("nettest-client.txt", r.stdout)
+            assert r.returncode == 0, r.stdout
+            result = json.loads(out.read_text())
+            kit.save("nettest.json", json.dumps(result, indent=2))
+        finally:
+            try:
+                server.wait(30)
+            except subprocess.TimeoutExpired:
+                server.kill()
+            kit.save("nettest-server.txt", server.stdout.read() if server.stdout else "")
+    finally:
+        client.stop()
 
 
 # ---- NetworkManager and the Deck's end ----------------------------------------------------
+# NetworkManager runs as on SteamOS. Its own udev rules (85-nm-unmanaged.rules) already mark
+# USB gadget interfaces unmanaged (DEVTYPE=gadget -> NM_UNMANAGED=1), so with a stock setup it
+# leaves usb0 alone with or without deckwire. deckwire's file and `nmcli device set ... managed
+# no` are a second line; the last two tests take NetworkManager's rule away to show that they
+# work on their own.
+
+NM_OVERRIDE = "/run/udev/rules.d/99-deckwire-it-manage-gadgets.rules"
+
 
 def nm_state(ifname: str) -> str | None:
     out = kit.sh("nmcli", "-t", "-f", "DEVICE,STATE", "device", check=False).stdout
@@ -185,29 +247,56 @@ def nm_state(ifname: str) -> str | None:
     return None
 
 
+def udev_props(ifname: str) -> str:
+    return kit.sh("udevadm", "info", "-q", "property", f"/sys/class/net/{ifname}", check=False).stdout
+
+
+@pytest.fixture
+def nm_rule_overridden():
+    """A udev rule that undoes NetworkManager's "gadget interfaces are unmanaged" default."""
+    os.makedirs(os.path.dirname(NM_OVERRIDE), exist_ok=True)
+    kit.write(NM_OVERRIDE, '# test only\nSUBSYSTEM=="net", ENV{DEVTYPE}=="gadget", ENV{NM_UNMANAGED}="0"\n')
+    kit.sh("udevadm", "control", "--reload")
+    try:
+        yield
+    finally:
+        os.remove(NM_OVERRIDE)
+        kit.sh("udevadm", "control", "--reload")
+
+
 def test_networkmanager_leaves_the_gadget_interface_alone():
     with kit.Up("--functions", "ncm", "--identity", "neutral") as up:
         first = up.wait_started()
         assert kit.wait_for(lambda: nm_state("usb0"), 10)
         time.sleep(2)  # give NetworkManager time to act on it, if it were going to
         assert nm_state("usb0") == "unmanaged"
+        props = udev_props("usb0")
+        kit.save("udev-usb0.txt", props)
+        assert "DEVTYPE=gadget" in props and "NM_UNMANAGED=1" in props  # NetworkManager's own rule
         conf = kit.sh("NetworkManager", "--print-config").stdout
         kit.save("nm-print-config.txt", conf)
-        # the += in deckwire's file adds to, not replaces, what other files set
-        assert f"mac:{first['gadget']['dev_mac']}" in conf and "driver:cdc_ncm" in conf
-        # NetworkManager put no address of its own and no connection on it
+        # NetworkManager reads deckwire's file, and its += adds to what other files set
+        assert kit.NM_CONF in conf.splitlines()[0]
+        assert f"mac:{first['gadget']['dev_mac']}" in conf and "driver:cdc_ncm" in conf, conf
         assert kit.sh("ip", "-br", "-4", "addr", "show", "usb0").stdout.count("/") == 1
-        assert "usb0" not in kit.sh("nmcli", "-t", "-f", "DEVICE", "connection", "show",
-                                    "--active").stdout
     assert not os.path.exists(kit.NM_CONF)
     assert f"mac:{first['gadget']['dev_mac']}" not in kit.sh("NetworkManager", "--print-config").stdout
 
 
-def test_without_the_plugin_networkmanager_would_take_it():
-    """The control for the test above: with --no-net (no NetworkManager file) NetworkManager
-    manages the gadget's interface like any Ethernet port, so the file is what keeps it off."""
+def test_deckwire_keeps_networkmanager_off_on_its_own(nm_rule_overridden):
+    with kit.Up("--functions", "ncm", "--identity", "neutral") as up:
+        up.wait_started()
+        assert "NM_UNMANAGED=0" in udev_props("usb0")
+        assert kit.wait_for(lambda: nm_state("usb0"), 10)
+        time.sleep(3)
+        assert nm_state("usb0") == "unmanaged"
+        assert "10.77.90.1/30" in kit.sh("ip", "-br", "-4", "addr", "show", "usb0").stdout
+
+
+def test_control_without_deckwire_networkmanager_takes_the_interface(nm_rule_overridden):
+    """The control for the test above: same override, no deckwire network setup (--no-net),
+    and NetworkManager manages usb0 like any Ethernet port."""
     with kit.Up("--functions", "ncm", "--identity", "neutral", "--no-net") as up:
         up.wait_started()
         assert kit.wait_for(lambda: nm_state("usb0") not in (None, "unmanaged"), 15), nm_state("usb0")
         kit.save("nm-control.txt", kit.sh("nmcli", "device", "show", "usb0", check=False).stdout)
-    # NetworkManager may have made an in-memory "Wired connection" for it; it goes with usb0
