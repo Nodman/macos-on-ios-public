@@ -47,5 +47,10 @@ fi
 if ! grep -q 'codec.*pyrowave\|pyrowave.*codec' "$out/probe.log"; then
     echo "note: the probe log does not name PyroWave as the session's codec"
 fi
-echo "== decode the received stream with upstream's Metal decoder"
-"$decode" --stream "$out/loopback.pyrowave" 600
+echo "== PyroWave on both ends?"
+grep -q 'video codec negotiated codec=PyroWave' "$out/host.log" || { echo "the session did not negotiate PyroWave"; exit 1; }
+grep -q 'pyrowave-metal encoder open' "$out/host.log" || { echo "the PyroWave encoder never opened"; exit 1; }
+# Datagram-aligned AUs (the host's `shard_payload`) are whole windows; the decode removes them.
+window=$(sed -n 's/.*datagram-aligned packetization on.*shard_payload=\([0-9]*\).*/\1/p' "$out/host.log" | head -n 1)
+echo "== decode the received stream with upstream's Metal decoder (windows: ${window:-none})"
+"$decode" --stream "$out/loopback.pyrowave" 600 ${window:-0}
