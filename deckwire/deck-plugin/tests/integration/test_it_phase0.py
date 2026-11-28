@@ -21,7 +21,7 @@ def test_deck_snapshot_records_the_live_gadget(tmp_path):
         kit.save("deck_snapshot-stdout.txt", r.stdout)
         assert r.returncode == 0, r.stdout
         (run,) = glob.glob(str(tmp_path / "*-it-ncm-super-deck"))
-        files = {n: open(os.path.join(run, n)).read() for n in os.listdir(run)}
+        files = {n: open(os.path.join(run, n), errors="replace").read() for n in os.listdir(run)}
         for name, text in files.items():
             kit.save(f"deck_snapshot-{name}", text)
         summary = files["summary.txt"]
@@ -35,6 +35,7 @@ def test_deck_snapshot_records_the_live_gadget(tmp_path):
         cfg = files["configfs.txt"]
         assert "function link: hid.dualsense" in cfg and "function link: ncm.usb0" in cfg
         assert "ifname: usb0" in cfg and "no_out_endpoint: 1" in cfg
+        assert "report_desc: (hex)  05 01" in cfg and "\ufffd" not in cfg  # readable text
         assert "== gadget netdev usb0" in files["net.txt"]
         assert "configfs-gadget" in files["kernel.txt"] or "deckwire" in files["kernel.txt"], \
             files["kernel.txt"][-2000:]

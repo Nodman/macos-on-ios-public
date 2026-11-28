@@ -160,6 +160,12 @@ scrolling, keys mapped to controller buttons.
   `/run/NetworkManager/conf.d/90-deckwire-usb.conf` with `unmanaged-devices+=mac:<dev_addr>`, then
   `nmcli general reload conf`; once the interface exists, `nmcli device set <if> managed no`. Both are
   best effort. Then `ip addr flush`, `ip addr add 10.77.90.1/30`, `ip link set up`.
+  Seen with NetworkManager 1.58 (dummy_hcd VM): NetworkManager's own udev rules already mark USB
+  gadget interfaces unmanaged (`DEVTYPE=gadget` → `NM_UNMANAGED=1`), so on a stock setup usb0 is
+  left alone with or without deckwire; with that rule overridden, deckwire's mechanism alone keeps it
+  unmanaged (and without deckwire NetworkManager takes it). Caveat: a file in
+  `/etc/NetworkManager/conf.d` that sets `unmanaged-devices=` with a plain `=` replaces deckwire's
+  `+=` entry (`/etc` is read after `/run`); `nmcli device set … managed no` still applies then.
 - DHCP server (`dhcp.py`): UDP 67 on the NCM interface only (`SO_BINDTODEVICE`, plus an `IP_PKTINFO`
   check per packet). One lease, 24 h, renewal at 12 h. It sends only the subnet mask and lease times:
   **no router and no DNS server**, so the Mac keeps its own internet connection. The first client gets
@@ -316,17 +322,18 @@ Deck's controller (28de:1205) so `--grab` runs too. What it showed:
   answered at once. Under the Sony identity Linux leaves this interface unbound (see above).
 - **f_hid semantics:** one report in flight, then EAGAIN and `select()` not writable while the host
   doesn't poll; the slot frees when it polls again (and the held report is then delivered, late);
-  ESHUTDOWN (not EAGAIN) before configuration and after an unplug; while unplugged, `read()` fails
-  and `poll()` says readable, so the LED reader now waits instead of ending; stale motion is dropped;
+  ESHUTDOWN (not EAGAIN) while the host has the device deconfigured; then `read()` fails and
+  `poll()` says readable, so the LED reader now waits instead of ending; stale motion is dropped;
   an owed key-up is retried and ends the host's key repeat; a button stays pressed on the host after
   `close()` unless released first; removing the gadget with `/dev/hidgN` open is fine.
 - **Network:** `usb0` keeps its name (the host end is renamed by udev, e.g. `enu1i2`); with the host
   end in its own network namespace, dhcpcd and systemd-networkd both get 10.77.90.2/30 with no router
-  and no DNS server (lease 24 h, renewal 12 h), renew it, get it again after an unplug and re-plug,
-  and ping and `phase0/test3-gadget/nettest.py` work across the link (dummy_hcd's throughput means
-  nothing). NetworkManager leaves `usb0` unmanaged with deckwire's file (its `+=` adds to other
-  `unmanaged-devices` settings), forgets it after `down`, and does manage `usb0` without the file
-  (the control case).
+  and no DNS server (lease 24 h, renewal 12 h), renew it, get it again after the host lets go of the
+  device and takes it again (the Deck sees the link go down and up; a real cable pull can't be
+  simulated: dummy_hcd's soft-disconnect leaves the host unable to enumerate again), and ping and
+  `phase0/test3-gadget/nettest.py` work across the link (dummy_hcd's throughput means nothing).
+  NetworkManager: see [USB network](#usb-network) for what keeps it off `usb0`, checked with a
+  control case.
 - **Controller grab:** `up --grab` unbinds usbhid from the controller's three interfaces, holds the
   gamepad interface through usbfs (usbhid can't bind it meanwhile), sends its settings commands,
   turns its reports into DualSense and (in mouse mode) pointer events on the host, and on SIGTERM,

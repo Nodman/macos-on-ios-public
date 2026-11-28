@@ -8,15 +8,21 @@ from sdcd.mousekbd import BUTTON_LEFT, MouseKeyboard, keyboard_report, text_to_k
 
 
 class FHid:
-    """/dev/hidgN as f_hid behaves: write() takes ONE report and holds it until the host polls;
-    until then writes fail with EAGAIN. `polling` makes the host poll on every wait."""
+    """/dev/hidgN as f_hid behaves (checked on Linux 7.2 with dummy_hcd, tests/integration):
+    write() takes ONE report and holds it until the host polls; until then writes fail with
+    EAGAIN. While the host has the device deconfigured (`configured` False: before it sets the
+    configuration, after it lets go) writes fail with ESHUTDOWN instead, and a report that was
+    in flight is lost. `polling` makes the host poll on every wait."""
 
     def __init__(self):
         self.in_flight: bytes | None = None
         self.received: list[bytes] = []  # what the host has read, in order
         self.polling = True
+        self.configured = True
 
     def write(self, fd, data):
+        if not self.configured:
+            raise OSError(108, "Cannot send after transport endpoint shutdown")  # ESHUTDOWN
         if self.in_flight is not None:
             raise BlockingIOError
         self.in_flight = bytes(data)
@@ -24,9 +30,13 @@ class FHid:
 
     def poll(self):
         """The host reads the pending report (one interrupt IN transfer)."""
-        if self.in_flight is not None:
+        if self.configured and self.in_flight is not None:
             self.received.append(self.in_flight)
             self.in_flight = None
+
+    def deconfigure(self):
+        self.configured = False
+        self.in_flight = None
 
     def wait(self, timeout):
         if self.polling:
@@ -188,6 +198,24 @@ def test_release_lets_go_of_keys_too():
     hid.polling = True
     assert mk.release(timeout=0.05) is True  # session end / mode switch
     assert hid.received[-1] == keyboard_report(0) or hid.in_flight == keyboard_report(0)
+
+
+def test_host_away_is_an_error_not_back_pressure():
+    """f_hid answers ESHUTDOWN while the host has the device deconfigured (asleep, cable out):
+    the writer raises (the daemon's callers catch it and the session ends), typing stops at
+    once, and everything works again once the host is back."""
+    import pytest
+    hid, mk = make()
+    hid.deconfigure()
+    with pytest.raises(OSError):
+        mk.move(1, 0)
+    start = time.monotonic()
+    assert mk.type_text("abc") == ""
+    assert time.monotonic() - start < 0.5  # no waiting on a host that isn't there
+    hid.configured = True
+    mk.move(0, 0, buttons=BUTTON_LEFT)
+    hid.poll()
+    assert hid.received and hid.received[-1][1] == BUTTON_LEFT
 
 
 def test_type_text_gives_up_on_a_dead_host():

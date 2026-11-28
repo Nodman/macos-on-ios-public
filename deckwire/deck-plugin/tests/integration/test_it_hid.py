@@ -274,9 +274,11 @@ def test_typing_and_modifiers(mk_host):
         assert mk.type_text("aA") == ""
         got = [e for e in ev.events(3, until=lambda e: len([x for x in e if x[0] == kit.EV_KEY]) >= 6)
                if e[0] == kit.EV_KEY]
+        # within one report Linux reports the modifier byte before the key array, so the
+        # all-up report after "A" gives Shift up before A up
         assert got == [(kit.EV_KEY, kit.KEY_A, 1), (kit.EV_KEY, kit.KEY_A, 0),
                        (kit.EV_KEY, kit.KEY_LEFTSHIFT, 1), (kit.EV_KEY, kit.KEY_A, 1),
-                       (kit.EV_KEY, kit.KEY_A, 0), (kit.EV_KEY, kit.KEY_LEFTSHIFT, 0)], got
+                       (kit.EV_KEY, kit.KEY_LEFTSHIFT, 0), (kit.EV_KEY, kit.KEY_A, 0)], got
         # every modifier bit is a modifier key: left Ctrl (0x01) and right Alt (0x40)
         assert mk._send_now(lambda: mousekbd.keyboard_report(0x01 | 0x40), mk._keys_pressed, 1)
         got = ev.events(2, until=lambda e: (kit.EV_KEY, kit.KEY_RIGHTALT, 1) in e)
@@ -367,10 +369,8 @@ def test_stale_motion_dropped_and_owed_key_up_retried(mk_host):
     # a keystroke the host stops reading in the middle of: key-down taken, key-up owed
     _, kbd = mk_inputs(dev)
     unbind_usbhid(dev, 1)
-    time.sleep(0.2)
-    while writable(mk.fd):  # whatever the host had started on is done
-        time.sleep(0.05)
-    assert not mk.keys_down
+    time.sleep(0.2)  # whatever the host had started on is done; the slot is free
+    assert writable(mk.fd) and not mk.keys_down
     mk.type_text("a")  # the key-down goes into the free slot; the key-up times out (0.5 s)
     assert mk.keys_down
     bind_usbhid(dev, 1)
@@ -403,15 +403,21 @@ def test_buttons_released_before_close(mk_host):
 def test_host_away_gives_eshutdown_and_coming_back_works(mk_host):
     """The host deconfigures the device (it sleeps, the cable goes): write() fails with
     ESHUTDOWN (not EAGAIN), select() never says writable, and read() fails while poll() says
-    readable. The LED reader must survive that and work again once the host is back."""
+    readable. The LED reader must survive that and work again once the host is back.
+    The UDC's sysfs state still says "configured" meanwhile (composite.c sets that for
+    configuration 0 too), so it can't tell this case apart; a cable pull is "not attached"."""
     dev, _, _, mk, stop = mk_host
     mk.start_rx(stop)
     kit.unplug(dev)
     try:
-        assert kit.wait_for(lambda: kit.read(f"/sys/class/udc/{kit.UDC}/state") != "configured", 10)
-        with pytest.raises(OSError) as e:
-            os.write(mk.fd, mousekbd.mouse_report(0, 1, 0))
-        assert e.value.errno == errno.ESHUTDOWN
+        def refused():
+            try:
+                os.write(mk.fd, mousekbd.mouse_report(0, 0, 0))
+            except OSError as e:
+                return e.errno
+            return None
+        assert kit.wait_for(lambda: refused() == errno.ESHUTDOWN, 10), refused()
+        assert kit.read(f"/sys/class/udc/{kit.UDC}/state") == "configured"
         assert not writable(mk.fd)
         with pytest.raises(OSError):
             mk.move(dx=1)  # the daemon catches this; the session ends via the DualSense link

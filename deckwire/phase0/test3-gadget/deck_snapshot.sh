@@ -55,7 +55,12 @@ dump_dir() { # print every readable regular file directly in a directory
 	local f
 	for f in "$1"/*; do
 		if [ -f "$f" ] && [ -r "$f" ]; then
-			printf '%s: %s\n' "${f##*/}" "$(head -c 300 "$f" 2>/dev/null | tr '\n' ' ')"
+			if head -c 300 "$f" 2>/dev/null | LC_ALL=C grep -q '[^[:print:][:space:]]'; then
+				# binary (a HID report descriptor): hex, so the file stays readable text
+				printf '%s: (hex) %s\n' "${f##*/}" "$(head -c 300 "$f" | od -An -tx1 -v | tr -s ' \n' '  ')"
+			else
+				printf '%s: %s\n' "${f##*/}" "$(head -c 300 "$f" 2>/dev/null | tr '\n' ' ')"
+			fi
 		fi
 	done
 }

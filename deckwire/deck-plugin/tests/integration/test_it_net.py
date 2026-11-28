@@ -146,25 +146,29 @@ def test_replug_gets_the_same_lease(link):
         client.stop()
 
 
-def test_systemd_networkd_gets_the_lease(link):
-    """systemd-networkd, run as its normal service but inside namespace "mac"."""
+def test_systemd_networkd_gets_the_lease(link, tmp_path):
+    """systemd-networkd as the client, run inside namespace "mac" with `ip netns exec` (which
+    also gives it that namespace's /sys). The system's own networkd units are masked meanwhile
+    so nothing starts one in the root namespace or holds its sockets."""
     mac = link["status"]["gadget"]["host_mac"]
-    dropin = "/run/systemd/system/systemd-networkd.service.d/deckwire-it.conf"
     network = "/run/systemd/network/50-deckwire-it.network"
-    sockets = ("systemd-networkd.socket", "systemd-networkd-varlink.socket",
-               "systemd-networkd-varlink-metadata.socket", "systemd-networkd-resolve-hook.socket")
-    kit.sh("systemctl", "stop", "systemd-networkd.service", *sockets, check=False)
-    os.makedirs(os.path.dirname(dropin), exist_ok=True)
+    units = ("systemd-networkd.service", "systemd-networkd.socket", "systemd-networkd-varlink.socket",
+             "systemd-networkd-varlink-metadata.socket", "systemd-networkd-resolve-hook.socket")
+    kit.sh("systemctl", "mask", "--runtime", "--now", *units, check=False)
     os.makedirs(os.path.dirname(network), exist_ok=True)
-    kit.write(dropin, "[Service]\nNetworkNamespacePath=/run/netns/mac\n")
     kit.write(network, f"[Match]\nMACAddress={mac}\n[Network]\nDHCP=ipv4\nLinkLocalAddressing=no\n"
                        "IPv6AcceptRA=no\n[DHCPv4]\nUseDNS=yes\nUseRoutes=yes\n")
-    kit.sh("systemctl", "mask", "--runtime", *sockets)
+    log = open(tmp_path / "networkd.log", "w+")
+    proc = subprocess.Popen(["ip", "netns", "exec", "mac", "/usr/lib/systemd/systemd-networkd"],
+                            stdout=log, stderr=subprocess.STDOUT,
+                            env={**os.environ, "SYSTEMD_LOG_LEVEL": "debug"})
+
+    def output():
+        log.flush()
+        log.seek(0)
+        return log.read()[-6000:]
     try:
-        kit.sh("systemctl", "daemon-reload")
-        kit.sh("systemctl", "start", "systemd-networkd.service")
-        assert kit.wait_for(lambda: "10.77.90.2/30" in kit.ns_addrs("mac", link["if"]), 30), \
-            kit.sh("journalctl", "-u", "systemd-networkd", "--no-pager", "-n", "50").stdout
+        assert kit.wait_for(lambda: "10.77.90.2/30" in kit.ns_addrs("mac", link["if"]), 30), output()
         ifindex = kit.sh("ip", "-n", "mac", "-o", "link", "show", link["if"]).stdout.split(":")[0]
         lease = kit.wait_for(lambda: kit.read(f"/run/systemd/netif/leases/{ifindex}", ""), 10) or ""
         kit.save("networkd-lease.txt", lease)
@@ -174,17 +178,18 @@ def test_systemd_networkd_gets_the_lease(link):
         kit.ns("mac", "ping", "-c", "2", "-W", "2", "10.77.90.1")
         served = len(leases_served(link["up"]))
         kit.ns("mac", "networkctl", "renew", link["if"])
-        assert kit.wait_for(lambda: len(leases_served(link["up"])) > served, 15), \
-            kit.sh("journalctl", "-u", "systemd-networkd", "--no-pager", "-n", "30").stdout
+        assert kit.wait_for(lambda: len(leases_served(link["up"])) > served, 15), output()
     finally:
-        kit.save("networkd-journal.txt", kit.sh("journalctl", "-u", "systemd-networkd", "--no-pager",
-                                                "-n", "200", check=False).stdout)
-        kit.sh("systemctl", "stop", "systemd-networkd.service", check=False)
-        kit.sh("systemctl", "unmask", "--runtime", *sockets, check=False)
-        for path in (dropin, network):
-            if os.path.exists(path):
-                os.remove(path)
-        kit.sh("systemctl", "daemon-reload", check=False)
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        kit.save("networkd.log", output())
+        log.close()
+        os.remove(network)
+        kit.sh("systemctl", "unmask", "--runtime", *units, check=False)
 
 
 def test_nettest_across_the_link(link, tmp_path):
