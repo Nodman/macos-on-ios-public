@@ -18,12 +18,12 @@ on a Mac.
  .gitea/workflows/macos-host.yml               |   2 +
  Cargo.lock                                    |   2 +
  crates/host/pf-encode/Cargo.toml              |  19 +-
- .../pf-encode/src/enc/macos/pyrowave_metal.rs | 578 ++++++++++++++++++
+ .../pf-encode/src/enc/macos/pyrowave_metal.rs | 605 ++++++++++++++++++
  .../src/enc/macos/pyrowave_metal_mode.rs      | 194 ++++++
  .../pf-encode/src/enc/macos/videotoolbox.rs   |  11 +-
  crates/host/pf-encode/src/lib.rs              |  11 +
  crates/host/pf-encode/src/resolve/macos.rs    |  21 +-
- 8 files changed, 828 insertions(+), 10 deletions(-)
+ 8 files changed, 855 insertions(+), 10 deletions(-)
  create mode 100644 crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
  create mode 100644 crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
 
@@ -118,10 +118,10 @@ index 0522695..a0210f7 100644
  # builds need this feature or an Intel box has no QSV path.
 diff --git a/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs b/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
 new file mode 100644
-index 0000000..45c1071
+index 0000000..099057d
 --- /dev/null
 +++ b/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
-@@ -0,0 +1,578 @@
+@@ -0,0 +1,605 @@
 +//! PyroWave host encoder on macOS: upstream's Metal port (`pyrowave-metal-sys`) reading the
 +//! IOSurface behind each ScreenCaptureKit buffer, with no copy and no conversion. Every frame is
 +//! intra, so keyframe requests and reference invalidation do nothing. Opened only for a session
@@ -622,19 +622,29 @@ index 0000000..45c1071
 +        }
 +    }
 +
-+    /// A full-range NV12 IOSurface buffer, as capture delivers it: an XOR texture that moves
-+    /// with `n`, so every frame has detail and differs from the last, and a chroma ramp.
-+    fn frame(n: u32) -> CapturedFrame {
++    /// Frame `n`'s planes: an XOR texture in luma that moves with `n`, so every frame has
++    /// detail and differs from the last; Cb a horizontal ramp and Cr a falling vertical one, so
++    /// a decode with swapped or misplaced chroma planes cannot match the input.
++    fn planes(n: u32) -> (Vec<u8>, Vec<u8>) {
++        let (w, h) = (W as usize, H as usize);
++        let y = (0..w * h)
++            .map(|i| ((i % w) ^ (i / w)).wrapping_add(n as usize * 8) as u8)
++            .collect();
++        let uv = (0..w * h / 2)
++            .map(|i| match (i % w, i / w) {
++                (x, _) if x % 2 == 0 => (64 + x * 128 / w) as u8,
++                (_, row) => (192 - row * 128 / (h / 2)) as u8,
++            })
++            .collect();
++        (y, uv)
++    }
++
++    /// A full-range NV12 IOSurface buffer holding `planes`, as capture delivers it.
++    fn frame(n: u32, (y, uv): &(Vec<u8>, Vec<u8>)) -> CapturedFrame {
 +        let (w, h) = (W as usize, H as usize);
 +        let buffer = new_pixel_buffer(w, h, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
 +            .expect("pixel buffer");
-+        let y: Vec<u8> = (0..w * h)
-+            .map(|i| ((i % w) ^ (i / w)).wrapping_add(n as usize * 8) as u8)
-+            .collect();
-+        let uv: Vec<u8> = (0..w * h / 2)
-+            .map(|i| (64 + (i % w) * 128 / w) as u8)
-+            .collect();
-+        copy_into(&buffer, &[(&y, w, h), (&uv, w, h / 2)]).expect("fill");
++        copy_into(&buffer, &[(y, w, h), (uv, w, h / 2)]).expect("fill");
 +        CapturedFrame {
 +            width: W,
 +            height: H,
@@ -644,6 +654,19 @@ index 0000000..45c1071
 +            cursor: None,
 +            provenance: Default::default(),
 +        }
++    }
++
++    /// With `DECKWIRE_PYROWAVE_DUMP=<dir>`, frame `n`'s input as `in-<n>.nv12` and its raw
++    /// PyroWave bitstream as `au-<n>.bin`, for deckwire's `decode_check` to decode and compare.
++    fn dump(n: u32, (y, uv): &(Vec<u8>, Vec<u8>), bitstream: &[u8]) {
++        let Some(dir) = std::env::var_os("DECKWIRE_PYROWAVE_DUMP") else {
++            return;
++        };
++        let dir = std::path::Path::new(&dir);
++        std::fs::create_dir_all(dir).expect("dump dir");
++        std::fs::write(dir.join(format!("in-{n}.nv12")), [&y[..], &uv[..]].concat())
++            .expect("dump input");
++        std::fs::write(dir.join(format!("au-{n}.bin")), bitstream).expect("dump AU");
 +    }
 +
 +    /// `(width, height, sequence, chroma444, colour bits)` from a frame's sequence header.
@@ -669,7 +692,8 @@ index 0000000..45c1071
 +        let budget = enc.budget.bytes;
 +        let mut sequences = Vec::new();
 +        for n in 0..4 {
-+            enc.submit(&frame(n)).expect("submit");
++            let input = planes(n);
++            enc.submit(&frame(n, &input)).expect("submit");
 +            let au = enc.poll().expect("poll").expect("an AU per frame");
 +            assert!(au.keyframe && !au.chunk_aligned);
 +            assert!(
@@ -680,6 +704,7 @@ index 0000000..45c1071
 +            let (w, h, seq, c444, colour) = sequence_header(&au.data);
 +            assert_eq!((w, h, c444, colour), (W, H, false, 0x10), "frame {n}");
 +            sequences.push(seq);
++            dump(n, &input, &au.data);
 +            println!(
 +                "frame {n}: {} B of {budget} B, sequence {seq}",
 +                au.data.len()
@@ -690,13 +715,15 @@ index 0000000..45c1071
 +        }
 +
 +        enc.set_wire_chunking(1408);
-+        enc.submit(&frame(4)).expect("submit chunked");
++        let input = planes(4);
++        enc.submit(&frame(4, &input)).expect("submit chunked");
 +        let au = enc.poll().expect("poll").expect("a chunked AU");
 +        assert!(au.chunk_aligned && au.data.len() % 1408 == 0);
 +        let blocks = unwindow(&au.data, 1408).expect("well-formed windows");
 +        assert!(blocks.len() <= budget);
 +        let (w, h, seq, _, _) = sequence_header(&blocks);
 +        assert_eq!((w, h, seq), (W, H, (sequences[3] + 1) & 7));
++        dump(4, &input, &blocks);
 +        assert!(enc.poll().expect("poll").is_none(), "one AU per submit");
 +    }
 +}

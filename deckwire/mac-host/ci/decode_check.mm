@@ -1,0 +1,342 @@
+// decode_check.mm: decode PyroWave access units with upstream's own Metal DECODER and compare
+// them with the picture that went in. CI and owner tool for deckwire's mac-host; not part of
+// the Punktfunk patch series.
+//
+// The Mac host's smoke test (pf-encode, `a_420f_buffer_encodes_into_an_au_the_deck_reads`)
+// writes, when DECKWIRE_PYROWAVE_DUMP=<dir> is set, each frame's input as `in-<n>.nv12`
+// (Y plane, then interleaved CbCr, no padding) and its access unit as `au-<n>.bin` (the raw
+// PyroWave bitstream: the dense AU, or the chunked AU with its windows removed). This tool
+// decodes every `au-<n>.bin` that has an `in-<n>.nv12` beside it and prints PSNR per plane,
+// plus Cb and Cr compared against the swapped input planes. A swapped, shifted or wrong
+// plane shows as a PSNR far below the floor.
+//
+//   decode_check <dir> <width> <height> <min luma dB> <min chroma dB>
+//   decode_check --stream <file> [max frames]    a concatenated PyroWave stream (a client dump):
+//                                                 counts the frames that parse and decode
+//
+// Built by build-decode-check.sh against upstream metal/ at the pin (decoder included).
+// The decoder is upstream's Metal port, not the Deck's Vulkan decoder: same bitstream, same
+// shaders transpiled, different runtime.
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "pyrowave_metal.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace
+{
+void log_cb(void *, const char *msg)
+{
+	fprintf(stderr, "pyrowave: %s\n", msg);
+}
+
+bool read_file(const std::string &path, std::vector<uint8_t> &out)
+{
+	FILE *f = fopen(path.c_str(), "rb");
+	if (!f)
+		return false;
+	fseek(f, 0, SEEK_END);
+	long n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	out.resize(size_t(n > 0 ? n : 0));
+	bool ok = n <= 0 || fread(out.data(), 1, out.size(), f) == out.size();
+	fclose(f);
+	return ok;
+}
+
+double psnr(const uint8_t *a, const uint8_t *b, size_t n, size_t stride_b = 1)
+{
+	double sse = 0.0;
+	for (size_t i = 0; i < n; i++)
+	{
+		double d = double(a[i]) - double(b[i * stride_b]);
+		sse += d * d;
+	}
+	if (sse == 0.0)
+		return 99.0;
+	return 10.0 * std::log10(255.0 * 255.0 / (sse / double(n)));
+}
+
+struct Decoder
+{
+	id<MTLDevice> mtl = nil;
+	id<MTLCommandQueue> queue = nil;
+	pyrowave_device dev = nullptr;
+	pyrowave_decoder dec = nullptr;
+	id<MTLTexture> planes[3] = {};
+	id<MTLBuffer> readback[3] = {};
+	int w = 0, h = 0;
+
+	bool init(int width, int height)
+	{
+		w = width;
+		h = height;
+		mtl = MTLCreateSystemDefaultDevice();
+		if (!mtl)
+		{
+			fprintf(stderr, "error: no Metal device\n");
+			return false;
+		}
+		queue = [mtl newCommandQueue];
+		pyrowave_device_create_info info = {};
+		info.mtl_device = (__bridge void *)mtl;
+		info.message_callback = log_cb;
+		pyrowave_result r = pyrowave_device_create(&info, &dev);
+		if (r != PYROWAVE_SUCCESS)
+		{
+			fprintf(stderr, "error: pyrowave_device_create: %s\n", pyrowave_result_to_string(r));
+			return false;
+		}
+		pyrowave_decoder_create_info dinfo = {};
+		dinfo.device = dev;
+		dinfo.width = w;
+		dinfo.height = h;
+		dinfo.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
+		r = pyrowave_decoder_create(&dinfo, &dec);
+		if (r != PYROWAVE_SUCCESS)
+		{
+			fprintf(stderr, "error: pyrowave_decoder_create: %s\n", pyrowave_result_to_string(r));
+			return false;
+		}
+		for (int i = 0; i < 3; i++)
+		{
+			int pw = i ? w / 2 : w, ph = i ? h / 2 : h;
+			MTLTextureDescriptor *d = [MTLTextureDescriptor
+					texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+					                             width:NSUInteger(pw)
+					                            height:NSUInteger(ph)
+					                         mipmapped:NO];
+			d.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+			d.storageMode = MTLStorageModePrivate;
+			planes[i] = [mtl newTextureWithDescriptor:d];
+			readback[i] = [mtl newBufferWithLength:NSUInteger(pw * ph) options:MTLResourceStorageModeShared];
+			if (!planes[i] || !readback[i])
+			{
+				fprintf(stderr, "error: cannot allocate plane %d\n", i);
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// Push one frame's packets and decode it; the planes land in `readback`.
+	bool decode(const uint8_t *data, size_t size, bool &complete)
+	{
+		@autoreleasepool
+		{
+			pyrowave_result r = pyrowave_decoder_push_packet(dec, data, size);
+			if (r != PYROWAVE_SUCCESS)
+			{
+				fprintf(stderr, "error: push_packet: %s\n", pyrowave_result_to_string(r));
+				return false;
+			}
+			complete = pyrowave_decoder_decode_is_ready(dec, false);
+			if (!complete && !pyrowave_decoder_decode_is_ready(dec, true))
+			{
+				fprintf(stderr, "error: the frame is not decodable, not even partially\n");
+				return false;
+			}
+			id<MTLCommandBuffer> cmd = [queue commandBuffer];
+			pyrowave_gpu_buffers bufs = {};
+			for (int i = 0; i < 3; i++)
+				bufs.planes[i] = (__bridge void *)planes[i];
+			r = pyrowave_decoder_decode_gpu_buffer(dec, (__bridge void *)cmd, &bufs);
+			if (r != PYROWAVE_SUCCESS)
+			{
+				fprintf(stderr, "error: decode_gpu_buffer: %s\n", pyrowave_result_to_string(r));
+				return false;
+			}
+			id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+			for (int i = 0; i < 3; i++)
+			{
+				NSUInteger pw = planes[i].width, ph = planes[i].height;
+				[blit copyFromTexture:planes[i]
+				          sourceSlice:0
+				          sourceLevel:0
+				         sourceOrigin:MTLOriginMake(0, 0, 0)
+				           sourceSize:MTLSizeMake(pw, ph, 1)
+				             toBuffer:readback[i]
+				    destinationOffset:0
+				destinationBytesPerRow:pw
+				destinationBytesPerImage:pw * ph];
+			}
+			[blit endEncoding];
+			[cmd commit];
+			[cmd waitUntilCompleted];
+			if (cmd.status != MTLCommandBufferStatusCompleted)
+			{
+				fprintf(stderr, "error: the decode command buffer failed: %s\n",
+				        cmd.error ? cmd.error.localizedDescription.UTF8String : "no error object");
+				return false;
+			}
+			return true;
+		}
+	}
+
+	const uint8_t *plane(int i) const
+	{
+		return static_cast<const uint8_t *>(readback[i].contents);
+	}
+
+	~Decoder()
+	{
+		if (dec)
+			pyrowave_decoder_destroy(dec);
+		if (dev)
+			pyrowave_device_destroy(dev);
+	}
+};
+
+int check_dir(const char *dir, int w, int h, double min_luma, double min_chroma)
+{
+	Decoder d;
+	if (!d.init(w, h))
+		return 1;
+	const size_t luma = size_t(w) * size_t(h), chroma = luma / 4;
+	int frames = 0, failures = 0;
+	for (int n = 0; n < 1000; n++)
+	{
+		std::vector<uint8_t> au, in;
+		const std::string base = std::string(dir) + "/";
+		if (!read_file(base + "au-" + std::to_string(n) + ".bin", au))
+			continue;
+		if (!read_file(base + "in-" + std::to_string(n) + ".nv12", in) || in.size() != luma + 2 * chroma)
+		{
+			fprintf(stderr, "error: frame %d: in-%d.nv12 is missing or not %zu bytes\n", n, n, luma + 2 * chroma);
+			failures++;
+			continue;
+		}
+		bool complete = false;
+		if (!d.decode(au.data(), au.size(), complete))
+		{
+			failures++;
+			continue;
+		}
+		frames++;
+		const uint8_t *u_in = in.data() + luma, *v_in = in.data() + luma + 1;
+		double y = psnr(d.plane(0), in.data(), luma);
+		double cb = psnr(d.plane(1), u_in, chroma, 2);
+		double cr = psnr(d.plane(2), v_in, chroma, 2);
+		double cb_swapped = psnr(d.plane(1), v_in, chroma, 2);
+		double cr_swapped = psnr(d.plane(2), u_in, chroma, 2);
+		printf("frame %d: %zu B%s, PSNR Y %.2f dB, Cb %.2f dB, Cr %.2f dB "
+		       "(against swapped input: Cb %.2f dB, Cr %.2f dB)\n",
+		       n, au.size(), complete ? "" : " (partial)", y, cb, cr, cb_swapped, cr_swapped);
+		if (!complete)
+		{
+			fprintf(stderr, "error: frame %d: the decoder reports missing packets\n", n);
+			failures++;
+		}
+		if (y < min_luma || cb < min_chroma || cr < min_chroma)
+		{
+			fprintf(stderr, "error: frame %d: below the floor (luma %.1f dB, chroma %.1f dB)\n", n, min_luma,
+			        min_chroma);
+			failures++;
+		}
+	}
+	printf("%d frames decoded, %d failures\n", frames, failures);
+	if (frames == 0)
+	{
+		fprintf(stderr, "error: no au-<n>.bin with an in-<n>.nv12 in %s\n", dir);
+		return 1;
+	}
+	return failures ? 1 : 0;
+}
+
+uint32_t le32(const uint8_t *p)
+{
+	return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+}
+
+// A concatenated stream: walk the packets, cut a frame at each start-of-frame header.
+int check_stream(const char *path, int max_frames)
+{
+	std::vector<uint8_t> s;
+	if (!read_file(path, s) || s.size() < 8)
+	{
+		fprintf(stderr, "error: cannot read %s, or it is empty\n", path);
+		return 1;
+	}
+	std::vector<size_t> starts;
+	size_t off = 0;
+	while (off + 8 <= s.size())
+	{
+		uint32_t w0 = le32(&s[off]);
+		size_t len;
+		if (w0 >> 31)
+		{
+			starts.push_back(off);
+			len = 8;
+		}
+		else
+		{
+			len = size_t((w0 >> 16) & 0xfff) * 4;
+			if (len < 8)
+			{
+				fprintf(stderr, "error: a packet at byte %zu claims %zu bytes\n", off, len);
+				return 1;
+			}
+		}
+		off += len;
+	}
+	if (starts.empty())
+	{
+		fprintf(stderr, "error: no start-of-frame header in %s\n", path);
+		return 1;
+	}
+	uint32_t w0 = le32(&s[starts[0]]);
+	int w = int(w0 & 0x3fff) + 1, h = int((w0 >> 14) & 0x3fff) + 1;
+	printf("%s: %zu bytes, %zu frames, %dx%d\n", path, s.size(), starts.size(), w, h);
+	Decoder d;
+	if (!d.init(w, h))
+		return 1;
+	int decoded = 0, partial = 0;
+	for (size_t i = 0; i < starts.size() && int(i) < max_frames; i++)
+	{
+		size_t end = i + 1 < starts.size() ? starts[i + 1] : std::min(off, s.size());
+		bool complete = false;
+		if (!d.decode(&s[starts[i]], end - starts[i], complete))
+			return 1;
+		decoded++;
+		partial += complete ? 0 : 1;
+		if (i == 0)
+		{
+			// The first frame's luma, as a PGM, for a person to look at.
+			std::string pgm = std::string(path) + ".frame0.pgm";
+			if (FILE *f = fopen(pgm.c_str(), "wb"))
+			{
+				fprintf(f, "P5\n%d %d\n255\n", w, h);
+				fwrite(d.plane(0), 1, size_t(w) * size_t(h), f);
+				fclose(f);
+				printf("first frame's luma: %s\n", pgm.c_str());
+			}
+		}
+	}
+	printf("%d frames decoded, %d of them partial\n", decoded, partial);
+	return decoded > 0 && partial == 0 ? 0 : 1;
+}
+} // namespace
+
+int main(int argc, char **argv)
+{
+	@autoreleasepool
+	{
+		if (argc >= 3 && strcmp(argv[1], "--stream") == 0)
+			return check_stream(argv[2], argc >= 4 ? atoi(argv[3]) : 1000000);
+		if (argc != 6)
+		{
+			fprintf(stderr, "usage: %s <dir> <width> <height> <min luma dB> <min chroma dB>\n"
+			                "       %s --stream <file> [max frames]\n", argv[0], argv[0]);
+			return 2;
+		}
+		return check_dir(argv[1], atoi(argv[2]), atoi(argv[3]), atof(argv[4]), atof(argv[5]));
+	}
+}
