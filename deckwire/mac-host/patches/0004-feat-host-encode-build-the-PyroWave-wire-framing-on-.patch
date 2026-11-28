@@ -11,16 +11,82 @@ pyrowave feature is on.
 
 Add packetize_frame: the packetize step over the three calls both C APIs
 share (EncodedFrameQuery), with the checks pyrowave_ffi makes. Tests run
-it against a port of upstream's packetize, dense and chunked, including
-the Metal variant that stops at the buffer's end.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
+it against a model of upstream's packetize and against upstream's own
+C++, built on Linux through pyrowave-metal-sys's bitstream-oracle.
 ---
+ .gitea/workflows/arch.yml                     |   1 +
+ .gitea/workflows/deb.yml                      |   1 +
+ .gitea/workflows/rpm.yml                      |   1 +
+ Cargo.lock                                    |   1 +
+ crates/host/pf-encode-core/Cargo.toml         |   5 +
  crates/host/pf-encode-core/src/lib.rs         |  13 +-
- .../host/pf-encode-core/src/pyrowave_wire.rs  | 232 +++++++++++++++++-
- 2 files changed, 238 insertions(+), 7 deletions(-)
+ .../host/pf-encode-core/src/pyrowave_wire.rs  | 410 +++++++++++++++++-
+ 7 files changed, 424 insertions(+), 8 deletions(-)
 
+diff --git a/.gitea/workflows/arch.yml b/.gitea/workflows/arch.yml
+index a17d940..7785021 100644
+--- a/.gitea/workflows/arch.yml
++++ b/.gitea/workflows/arch.yml
+@@ -38,6 +38,7 @@ on:
+       - 'crates/codec/pf-vaapi/**'
+       - 'crates/codec/pf-vkdecode/**'
+       - 'crates/codec/pyrowave-sys/**'
++      - 'crates/codec/pyrowave-metal-sys/**'
+       - 'crates/core/**'
+       - 'crates/host/pf-audio/**'
+       - 'crates/host/pf-capture/**'
+diff --git a/.gitea/workflows/deb.yml b/.gitea/workflows/deb.yml
+index 8f2eeb4..02fb58f 100644
+--- a/.gitea/workflows/deb.yml
++++ b/.gitea/workflows/deb.yml
+@@ -53,6 +53,7 @@ on:
+       - 'crates/codec/pf-vaapi/**'
+       - 'crates/codec/pf-vkdecode/**'
+       - 'crates/codec/pyrowave-sys/**'
++      - 'crates/codec/pyrowave-metal-sys/**'
+       - 'crates/core/**'
+       - 'crates/host/pf-audio/**'
+       - 'crates/host/pf-capture/**'
+diff --git a/.gitea/workflows/rpm.yml b/.gitea/workflows/rpm.yml
+index b1e8cbe..d049934 100644
+--- a/.gitea/workflows/rpm.yml
++++ b/.gitea/workflows/rpm.yml
+@@ -35,6 +35,7 @@ on:
+       - 'crates/codec/pf-vaapi/**'
+       - 'crates/codec/pf-vkdecode/**'
+       - 'crates/codec/pyrowave-sys/**'
++      - 'crates/codec/pyrowave-metal-sys/**'
+       - 'crates/core/**'
+       - 'crates/host/pf-audio/**'
+       - 'crates/host/pf-capture/**'
+diff --git a/Cargo.lock b/Cargo.lock
+index 185cf21..002da0f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3835,6 +3835,7 @@ dependencies = [
+  "nvidia-video-codec-sdk",
+  "pf-driver-proto",
+  "pf-frame",
++ "pyrowave-metal-sys",
+  "pyrowave-sys",
+  "serde_json",
+  "tracing",
+diff --git a/crates/host/pf-encode-core/Cargo.toml b/crates/host/pf-encode-core/Cargo.toml
+index 3f17b2b..7e2cac0 100644
+--- a/crates/host/pf-encode-core/Cargo.toml
++++ b/crates/host/pf-encode-core/Cargo.toml
+@@ -30,6 +30,11 @@ pyrowave-sys = { path = "../../codec/pyrowave-sys", optional = true }
+ # Reads `clients/shared/render-scale-vectors.json`.
+ serde_json = "1"
+ 
++[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
++# Upstream's C++ packetize, which `pyrowave_wire`'s tests run `packetize_frame` against. Plain C++
++# on Linux; the full Metal build on a Mac.
++pyrowave-metal-sys = { path = "../../codec/pyrowave-metal-sys", features = ["bitstream-oracle"] }
++
+ [features]
+ default = []
+ # The shared direct-NVENC glue and session; entry points resolved at runtime.
 diff --git a/crates/host/pf-encode-core/src/lib.rs b/crates/host/pf-encode-core/src/lib.rs
 index 1829ba9..5fb15d5 100644
 --- a/crates/host/pf-encode-core/src/lib.rs
@@ -63,7 +129,7 @@ index 1829ba9..5fb15d5 100644
      false
  }
 diff --git a/crates/host/pf-encode-core/src/pyrowave_wire.rs b/crates/host/pf-encode-core/src/pyrowave_wire.rs
-index 4046c20..c8e32a2 100644
+index 4046c20..d1353bc 100644
 --- a/crates/host/pf-encode-core/src/pyrowave_wire.rs
 +++ b/crates/host/pf-encode-core/src/pyrowave_wire.rs
 @@ -9,7 +9,9 @@
@@ -152,6 +218,15 @@ index 4046c20..c8e32a2 100644
  /// Frame `packets` (offset, size into `bitstream`) into the wire AU: [`AuLayout`] laid into a
  /// `Vec`. `None` copies the single dense packet.
  pub fn build_au(
+@@ -655,7 +725,7 @@ impl AuStream {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
+     use super::*;
+ 
+     fn walk(au: &[u8], chunk: usize) -> Vec<u8> {
 @@ -1046,6 +1116,166 @@ mod tests {
          assert!(unwindow(&packed, chunk).is_err(), "non-zero padding");
      }
@@ -161,14 +236,14 @@ index 4046c20..c8e32a2 100644
 +    /// `sizes` bytes, zero for an uncoded block, behind an 8-byte sequence header. The first
 +    /// `head_blocks` blocks are the head bands. `size_bound` is the Metal packetize, which stops
 +    /// short of `out`'s end instead of writing past it.
-+    struct Upstream {
++    pub(super) struct Upstream {
 +        sizes: Vec<usize>,
 +        head_blocks: usize,
 +        size_bound: bool,
 +    }
 +
 +    impl Upstream {
-+        fn new(sizes: &[usize], head_blocks: usize) -> Upstream {
++        pub(super) fn new(sizes: &[usize], head_blocks: usize) -> Upstream {
 +            Upstream {
 +                sizes: sizes.to_vec(),
 +                head_blocks,
@@ -319,3 +394,183 @@ index 4046c20..c8e32a2 100644
      /// The only floor is 64 KiB a frame: a low rate at a low frame rate is honoured.
      #[test]
      fn frame_budget_floors_at_64_kib_a_frame() {
+@@ -1074,3 +1304,179 @@ mod tests {
+         assert_eq!(s.wire_chunk, Some(1408));
+     }
+ }
++
++/// [`packetize_frame`] against upstream's own C++ packetize (`pyrowave_bitstream.cpp`, through
++/// pyrowave-metal-sys's `bitstream-oracle`), over a synthetic encode result: what the GPU block
++/// packer leaves for a 1280x800 frame. No GPU, so it runs on Linux.
++#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
++mod upstream_packetize {
++    use super::*;
++    use pyrowave_metal_sys::{oracle as up, pyrowave_packet};
++    use std::ffi::c_void;
++
++    const W: i32 = 1280;
++    const H: i32 = 800;
++    const SEQUENCE: u32 = 5;
++
++    /// One encoded frame: per 32x32 block `{offset_u32, num_words}`, and the words, each coded
++    /// block opening with its `BitstreamHeader`.
++    struct Encoded {
++        meta: Vec<[u32; 2]>,
++        words: Vec<u32>,
++        coded: Vec<usize>,
++    }
++
++    impl Encoded {
++        /// Block sizes from a fixed LCG: about one in five uncoded, the rest 2..=301 words.
++        fn new() -> Encoded {
++            // SAFETY: a layout query over plain integers.
++            let blocks = unsafe { up::pyrowave_oracle_block_count(W, H, 0) };
++            assert_eq!(blocks as u32, block_count_32x32(W as u32, H as u32, false));
++            let mut seed = 0x1234_5678_u32;
++            let (mut meta, mut words, mut coded) = (Vec::new(), Vec::new(), Vec::new());
++            for index in 0..blocks as u32 {
++                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
++                let r = seed >> 16;
++                let n = if r % 5 == 0 { 0 } else { 2 + r % 300 };
++                meta.push([words.len() as u32, n]);
++                if n == 0 {
++                    continue;
++                }
++                coded.push(index as usize);
++                // ballot | payload_words:12, sequence:3, extended:0; quant_code | block_index.
++                words.push(0xffff | ((n | SEQUENCE << 12) << 16));
++                words.push(0x40 | index << 8);
++                words.extend((2..n).map(|k| index.wrapping_mul(0x9e37_79b9) ^ k));
++            }
++            Encoded { meta, words, coded }
++        }
++
++        fn bytes(&self, index: usize) -> Vec<u8> {
++            let [at, n] = self.meta[index];
++            self.words[at as usize..(at + n) as usize]
++                .iter()
++                .flat_map(|w| w.to_le_bytes())
++                .collect()
++        }
++    }
++
++    impl EncodedFrameQuery for Encoded {
++        fn count(&mut self, boundary: usize) -> anyhow::Result<usize> {
++            // SAFETY: `meta` holds one pair per block of this layout and outlives the call.
++            Ok(unsafe {
++                up::pyrowave_oracle_num_packets(W, H, 0, -1, self.meta.as_ptr().cast(), boundary, 0)
++            })
++        }
++
++        fn count_head(&mut self, bands: i32, boundary: usize) -> anyhow::Result<usize> {
++            // SAFETY: as in `count`.
++            Ok(unsafe {
++                up::pyrowave_oracle_num_packets(
++                    W,
++                    H,
++                    0,
++                    bands,
++                    self.meta.as_ptr().cast(),
++                    boundary,
++                    0,
++                )
++            })
++        }
++
++        fn write(
++            &mut self,
++            packets: &mut [(usize, usize)],
++            boundary: usize,
++            out: &mut [u8],
++        ) -> anyhow::Result<usize> {
++            let mut raw = vec![pyrowave_packet::default(); packets.len()];
++            // SAFETY: `raw` holds the count `packetize_frame` asked for at this boundary, `out`
++            // is `out.len()` writable bytes, and `meta` and `words` describe one whole frame.
++            let n = unsafe {
++                up::pyrowave_oracle_packetize(
++                    W,
++                    H,
++                    0,
++                    raw.as_mut_ptr(),
++                    boundary,
++                    out.as_mut_ptr().cast::<c_void>(),
++                    out.len(),
++                    self.meta.as_ptr().cast(),
++                    self.words.as_ptr().cast(),
++                    0,
++                )
++            };
++            for (to, p) in packets.iter_mut().zip(&raw[..n]) {
++                *to = (p.offset, p.size);
++            }
++            Ok(n)
++        }
++    }
++
++    /// Dense mode: one packet, the upstream sequence header (size, sequence, block total,
++    /// 4:2:0) with left siting stamped, then every coded block in index order.
++    #[test]
++    fn a_dense_frame_matches_upstream() {
++        let mut frame = Encoded::new();
++        let payload: usize = frame.coded.iter().map(|&i| frame.bytes(i).len()).sum();
++        let cap = 8 + payload + 64;
++        let mut bs = vec![0u8; cap];
++        let (packets, head) = packetize_frame(&mut frame, &mut bs, cap, None, false).unwrap();
++        assert_eq!((packets, head), (vec![(0, 8 + payload)], 1));
++        let w0 = u32::from_le_bytes(bs[0..4].try_into().unwrap());
++        let w1 = u32::from_le_bytes(bs[4..8].try_into().unwrap());
++        assert_eq!(w0 & 0x3fff, W as u32 - 1, "width_minus_1");
++        assert_eq!((w0 >> 14) & 0x3fff, H as u32 - 1, "height_minus_1");
++        assert_eq!((w0 >> 28) & 0x7, SEQUENCE, "the first block's sequence");
++        assert_eq!(w0 >> 31, 1, "extended");
++        assert_eq!(w1 & 0xff_ffff, frame.coded.len() as u32, "total_blocks");
++        assert_eq!((w1 >> 24) & 0x3, 0, "START_OF_FRAME");
++        assert_eq!((w1 >> 26) & 1, 0, "4:2:0");
++        assert_eq!(w1 >> 27, 0x10, "only left siting set: full range, BT.709");
++        let mut at = 8;
++        for &i in &frame.coded {
++            let b = frame.bytes(i);
++            assert_eq!(bs[at..at + b.len()], b[..], "block {i}");
++            at += b.len();
++        }
++    }
++
++    /// Chunked mode: the header, then one packet per coded block; the head is upstream's
++    /// critical count; the windowed AU carries every byte; and the Rust model in `tests` splits
++    /// the same sizes the same way.
++    #[test]
++    fn a_chunked_frame_matches_upstream_and_the_model() {
++        let mut frame = Encoded::new();
++        let payload: usize = frame.coded.iter().map(|&i| frame.bytes(i).len()).sum();
++        let cap = 8 + payload;
++        let mut bs = vec![0u8; cap];
++        let (packets, head) = packetize_frame(&mut frame, &mut bs, cap, Some(1408), false).unwrap();
++        assert_eq!(packets.len(), 1 + frame.coded.len());
++        assert_eq!(packets[0], (0, 8));
++        // SAFETY: a layout query over plain integers.
++        let head_blocks = unsafe { up::pyrowave_oracle_active_blocks(W, H, 0, HEAD_BANDS) };
++        assert_eq!(
++            head,
++            1 + frame.coded.iter().filter(|&&i| i < head_blocks).count()
++        );
++        let au = build_au(&packets, &bs, Some(1408), head);
++        assert_eq!(unwindow(&au, 1408).unwrap().len(), 8 + payload);
++
++        let sizes: Vec<usize> = frame.meta.iter().map(|m| m[1] as usize * 4).collect();
++        let mut model = super::tests::Upstream::new(&sizes, head_blocks);
++        let mut scratch = vec![0u8; cap];
++        let modelled = packetize_frame(&mut model, &mut scratch, cap, Some(1408), false).unwrap();
++        assert_eq!(modelled, (packets, head));
++    }
++
++    /// A cap one byte short of the frame is refused in both modes.
++    #[test]
++    fn a_frame_one_byte_past_its_cap_is_refused() {
++        let mut frame = Encoded::new();
++        let payload: usize = frame.coded.iter().map(|&i| frame.bytes(i).len()).sum();
++        let cap = 8 + payload - 1;
++        let mut bs = vec![0u8; cap + 64];
++        assert!(packetize_frame(&mut frame, &mut bs, cap, None, false).is_err());
++        assert!(packetize_frame(&mut frame, &mut bs, cap, Some(1408), false).is_err());
++    }
++}

@@ -4,44 +4,48 @@ Date: Sat, 28 Nov 2026 12:22:14 +0000
 Subject: [PATCH 2/7] fix(codec): clamp the Metal encoder's RDO saving to 16
  bits
 
-The Metal rate-control shader has the bug pyrowave-sys patch 0002 fixes
-in the Vulkan one: it adds the full saving to the bucket totals but packs
-only 16 bits of it, so a frame can overshoot its byte target. The Metal
-block packer writes the bitstream buffer with no bounds check, which
-makes an overshoot past the slack an out-of-bounds GPU write.
+Punktfunk's pyrowave-sys patch 0002 clamps the per-block rate saving in
+the Vulkan rate-control shader to the 16 bits an RDOperation packs. The
+Metal shader carries the same code without the clamp.
 
-Carry the same clamp as local patch 0001 on the generated MSL.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
+At this commit the clamp is a guard, not a fix: a 32x32 block's cost is
+at most 32782 words and never rises with the quant level, so a saving
+stays under 65535. Carry it as local patch 0001 so the two encoders keep
+one rate control if upstream changes either property.
 ---
- .../patches/0001-rdo-saving-clamp.patch       | 28 +++++++++++++++++++
- .../vendor/pyrowave-metal/DECKWIRE-VENDOR.txt |  9 +++++-
+ .../patches/0001-rdo-saving-clamp.patch       | 34 +++++++++++++++++++
+ .../vendor/pyrowave-metal/DECKWIRE-VENDOR.txt | 10 +++++-
  .../pyrowave-metal/shaders/pyrowave_msl.h     |  4 +++
- 3 files changed, 40 insertions(+), 1 deletion(-)
+ 3 files changed, 47 insertions(+), 1 deletion(-)
  create mode 100644 crates/codec/pyrowave-metal-sys/patches/0001-rdo-saving-clamp.patch
 
 diff --git a/crates/codec/pyrowave-metal-sys/patches/0001-rdo-saving-clamp.patch b/crates/codec/pyrowave-metal-sys/patches/0001-rdo-saving-clamp.patch
 new file mode 100644
-index 0000000..c469c6f
+index 0000000..035e442
 --- /dev/null
 +++ b/crates/codec/pyrowave-metal-sys/patches/0001-rdo-saving-clamp.patch
-@@ -0,0 +1,28 @@
-+Clamp the RDO saving to its packed width — DECKWIRE LOCAL PATCH.
+@@ -0,0 +1,34 @@
++Clamp the RDO saving to its packed width — DECKWIRE LOCAL PATCH, a guard.
 +
-+Not upstream. The Metal twin of crates/codec/pyrowave-sys/patches/0002-rdo-saving-clamp.patch.
-+analyze_rate_control adds each block's full 32-bit rate saving to the RDO bucket totals but
-+packs only its low 16 bits into the RDOperation the resolve pass applies. Once a saving passes
-+65535 cost units, resolve believes it saved more than the applied ops do, and the packed frame
-+can overshoot maximum_bitstream_size. block_packing writes the bitstream buffer with no bounds
-+check, and the encoder sizes that buffer as the target plus one BitstreamPacket per block, so an
-+overshoot past that slack is an out-of-bounds GPU write.
++Not upstream. The Metal twin of crates/codec/pyrowave-sys/patches/0002-rdo-saving-clamp.patch,
++at the same point of analyze_rate_control: the shader adds each block's full 32-bit rate saving
++to the RDO bucket totals but packs only its low 16 bits into the RDOperation the resolve pass
++applies. A saving past 65535 would make resolve over-credit, and the frame could overshoot
++maximum_bitstream_size into a buffer block_packing writes without a bounds check.
++
++At a32b05e that saving is unreachable. payload_cost is a ushort per 8x8 block, so a 32x32
++block's rate cost is at most (16 * (65535 + 24) + 64 + 31) >> 5 = 32782 words. In
++wavelet_quant, each 8x8 block's cost is non-increasing in the quant level (fewer significant
++coefficients, fewer quality planes, the same shifted plane code), and the +24 / +64 / >> 5 steps
++keep that order, so shared_rate_cost[i - 1] - shared_rate_cost[i] never wraps and never passes
++32782. The clamp is a free guard that keeps the Metal shader equal to the Vulkan one, should
++upstream change either property.
 +
 +The clamp is on the generated MSL in shaders/pyrowave_msl.h, the only copy build.rs compiles.
 +Regenerating it with metal/shaders/transpile.sh would drop the patch: re-apply it by hand.
 +
 +diff --git a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/shaders/pyrowave_msl.h b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/shaders/pyrowave_msl.h
-+index b471a29..7c3d40c 100644
++index b471a29..c64776b 100644
 +--- a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/shaders/pyrowave_msl.h
 ++++ b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/shaders/pyrowave_msl.h
 +@@ -3496,6 +3496,10 @@ void emit_rdo_operations(thread uint& gl_SubgroupInvocationID, threadgroup spvUn
@@ -49,34 +53,35 @@ index 0000000..c469c6f
 +         {
 +             uint saving = shared_rate_cost[gl_SubgroupInvocationID - 1u] - shared_rate_cost[gl_SubgroupInvocationID];
 ++            // DECKWIRE PATCH 0001: RDOperation packs saving into 16 bits; clamp the bucket
-++            // accounting to match, else resolve over-credits applied ops and the packed
-++            // bitstream can overshoot the rate target past the buffer's slack.
+++            // accounting to match, as pyrowave-sys patch 0002 does. A guard: at this commit
+++            // the rate cost never rises with quant, so a saving stays far under 65535.
 ++            saving = min(saving, 65535u);
 +             if (saving != 0u)
 +             {
 +                 int2 block32x32_index = int2(gl_WorkGroupID.xy);
 diff --git a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt
-index 379691b..27a6bb3 100644
+index 379691b..6cbe1a9 100644
 --- a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt
 +++ b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt
-@@ -23,7 +23,14 @@ Left out: pyrowave_decoder.mm (the Mac host only encodes), the CMake and Xcode
+@@ -23,7 +23,15 @@ Left out: pyrowave_decoder.mm (the Mac host only encodes), the CMake and Xcode
  projects (build.rs compiles the sources with the cc crate), pyrowave.exports,
  shaders/*.metal and shaders/transpile.sh.
  
 -Local patches (crates/codec/pyrowave-metal-sys/patches/, re-applied on re-vendor): none.
 +Local patches (crates/codec/pyrowave-metal-sys/patches/, re-applied on re-vendor):
-+  0001-rdo-saving-clamp.patch — the Metal twin of pyrowave-sys patch 0002. The
-+    analyze_rate_control shader adds the full 32-bit per-block saving to the
-+    bucket totals but packs only 16 bits of it into each RDOperation, so the
-+    resolve pass can over-credit and the packed frame can overshoot the rate
-+    target. The block packer writes the bitstream buffer without a bounds check,
-+    so an overshoot past the encoder's slack is an out-of-bounds GPU write.
-+    Clamped to the packed width, as pyrowave-sys does.
++  0001-rdo-saving-clamp.patch — the Metal twin of pyrowave-sys patch 0002, a guard.
++    The analyze_rate_control shader adds the full 32-bit per-block saving to the
++    bucket totals but packs only 16 bits of it into each RDOperation; a saving
++    past 65535 would make resolve over-credit and the frame overshoot its target.
++    At this commit that is unreachable: a 32x32 block's cost is at most 32782
++    words (16 ushort 8x8 costs) and never rises with the quant level, so the
++    subtraction never wraps. The clamp keeps the Metal shader equal to the
++    Vulkan one Punktfunk ships, should either assumption change upstream.
  
  Upstream issues this fork works around in Rust instead of patching:
    - payload_data is sized for 4:2:0 (pyrowave-sys patch 0001 fixes the Vulkan
 diff --git a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/shaders/pyrowave_msl.h b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/shaders/pyrowave_msl.h
-index b471a29..7c3d40c 100644
+index b471a29..c64776b 100644
 --- a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/shaders/pyrowave_msl.h
 +++ b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/shaders/pyrowave_msl.h
 @@ -3496,6 +3496,10 @@ void emit_rdo_operations(thread uint& gl_SubgroupInvocationID, threadgroup spvUn
@@ -84,8 +89,8 @@ index b471a29..7c3d40c 100644
          {
              uint saving = shared_rate_cost[gl_SubgroupInvocationID - 1u] - shared_rate_cost[gl_SubgroupInvocationID];
 +            // DECKWIRE PATCH 0001: RDOperation packs saving into 16 bits; clamp the bucket
-+            // accounting to match, else resolve over-credits applied ops and the packed
-+            // bitstream can overshoot the rate target past the buffer's slack.
++            // accounting to match, as pyrowave-sys patch 0002 does. A guard: at this commit
++            // the rate cost never rises with quant, so a saving stays far under 65535.
 +            saving = min(saving, 65535u);
              if (saving != 0u)
              {

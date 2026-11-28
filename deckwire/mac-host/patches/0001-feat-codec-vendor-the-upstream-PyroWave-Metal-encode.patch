@@ -11,9 +11,6 @@ Vendor the encoder half verbatim, with upstream's MIT licence, a note of
 origin and a script that re-vendors it from the pin. The decoder, build
 projects and duplicate .metal files stay out. The notices, the SBOM and
 the vendored-components table name the new tree.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
 ---
  THIRD-PARTY-NOTICES.txt                       |    3 +-
  .../src/main/assets/THIRD-PARTY-NOTICES.txt   |    3 +-
@@ -33,8 +30,8 @@ Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
  .../vendor/pyrowave-metal/pyrowave_metal.h    |  332 ++
  .../pyrowave-metal/shaders/pyrowave_msl.h     | 4424 +++++++++++++++++
  scripts/gen-third-party-notices.py            |    3 +
- scripts/vendor-pyrowave-metal.sh              |   47 +
- 19 files changed, 7814 insertions(+), 5 deletions(-)
+ scripts/vendor-pyrowave-metal.sh              |   49 +
+ 19 files changed, 7816 insertions(+), 5 deletions(-)
  create mode 100644 crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt
  create mode 100644 crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/LICENSE
  create mode 100644 crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/README.md
@@ -8004,15 +8001,16 @@ index 1344e15..f6d87e6 100755
      ("Font Awesome Free brand icons (vendored, assets/os-icons)",
 diff --git a/scripts/vendor-pyrowave-metal.sh b/scripts/vendor-pyrowave-metal.sh
 new file mode 100755
-index 0000000..65d16b1
+index 0000000..a47da8c
 --- /dev/null
 +++ b/scripts/vendor-pyrowave-metal.sh
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,49 @@
 +#!/usr/bin/env bash
 +# Re-vendors PyroWave's Metal encoder (upstream metal/) into
 +# crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal, then re-applies the local patches.
-+# Run manually, never from CI or build.rs. PYROWAVE_SRC names an existing checkout at the
-+# pin; without it the script clones (network access required).
++# Run manually, never from CI or build.rs. PYROWAVE_SRC names an existing checkout that holds
++# the pinned commit, which is read with `git archive` and left as it is; without it the script
++# clones (network access required).
 +#
 +# Keep PYROWAVE_COMMIT equal to scripts/vendor-pyrowave.sh: the Mac encoder and the Vulkan
 +# decoder on clients must come from one bitstream. Before a bump, diff bitstream/bitstream.md,
@@ -8028,13 +8026,14 @@ index 0000000..65d16b1
 +trap 'rm -rf "$WORK"' EXIT
 +
 +if [ -n "${PYROWAVE_SRC:-}" ]; then
-+  SRC="$PYROWAVE_SRC"
++  REPO="$PYROWAVE_SRC"
 +else
-+  git clone https://github.com/Themaister/pyrowave "$WORK/pyrowave"
-+  SRC="$WORK/pyrowave"
++  git clone -q https://github.com/Themaister/pyrowave "$WORK/pyrowave"
++  REPO="$WORK/pyrowave"
 +fi
-+git -C "$SRC" -c advice.detachedHead=false checkout "$PYROWAVE_COMMIT"
-+test "$(git -C "$SRC" rev-parse HEAD)" = "$PYROWAVE_COMMIT"
++SRC="$WORK/src"
++mkdir -p "$SRC"
++git -C "$REPO" archive "$PYROWAVE_COMMIT" metal LICENSE | tar -x -C "$SRC"
 +
 +# The manifest is hand-written and survives a re-vendor.
 +cp "$DEST/DECKWIRE-VENDOR.txt" "$WORK/manifest"

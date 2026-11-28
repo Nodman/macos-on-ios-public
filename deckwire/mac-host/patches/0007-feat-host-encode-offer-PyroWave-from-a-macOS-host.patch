@@ -11,9 +11,6 @@ a client that prefers it, and PUNKTFUNK_ENCODER=pyrowave pins it.
 The 10-bit and 4:4:4 answers keep saying no for PyroWave on macOS, so a
 session that negotiates it captures full-range NV12. The test that pinned
 "never offered" now pins the 8-bit 4:2:0 offer.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
 ---
  .../src/enc/macos/pyrowave_metal_mode.rs      | 23 +++++++--
  crates/host/pf-encode/src/resolve/macos.rs    | 48 ++++++++++++++-----

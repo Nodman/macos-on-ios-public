@@ -8,6 +8,20 @@ It shares nothing with the `macos-on-ios` code in the other top-level folders.
 
 Read `docs/plan.md` for the phases and the ranked risks, and `STATUS.md` for what has actually been verified.
 
+## When you are back at the hardware
+
+Nothing here has run on a Mac or a Steam Deck yet. In order:
+
+1. Run the four hardware tests: `phase0/README.md`. They decide whether the plan holds and which fallbacks apply.
+   Record the results in `STATUS.md`.
+2. Build the Mac host with the PyroWave encoder: `mac-host/README.md`. The first native compile and the
+   standalone smoke test come before any streaming.
+3. Install the Deck plugin and work through its device checklist: `deck-plugin/README.md`.
+4. Stream with PyroWave selected on the Deck, first over any network, then over the cable.
+
+Expect first-run fixes in the Mac-side code: the Swift and Objective-C++ were written without a Mac to compile on.
+Each README lists the likeliest failures in order.
+
 ## Layout
 
 | Path | What |

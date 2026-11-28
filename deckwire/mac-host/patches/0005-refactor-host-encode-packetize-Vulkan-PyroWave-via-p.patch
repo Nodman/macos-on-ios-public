@@ -8,9 +8,6 @@ pyrowave_ffi carried its own copy of the packetize step. It now answers
 EncodedFrameQuery for a pyrowave-sys encoder and calls packetize_frame,
 so the Vulkan and Metal encoders share one set of checks and the tests
 that pin them. Behaviour is unchanged.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
 ---
  .../host/pf-encode-core/src/pyrowave_ffi.rs   | 106 ++++++++----------
  1 file changed, 48 insertions(+), 58 deletions(-)

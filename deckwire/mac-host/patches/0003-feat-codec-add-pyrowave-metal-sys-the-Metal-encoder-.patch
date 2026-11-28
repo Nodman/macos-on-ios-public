@@ -4,27 +4,27 @@ Date: Sat, 28 Nov 2026 12:24:40 +0000
 Subject: [PATCH 3/7] feat(codec): add pyrowave-metal-sys, the Metal encoder
  crate
 
-Add pyrowave-metal-sys. build.rs compiles the vendored sources as
-Objective-C++ under ARC with the cc crate and links Metal, IOSurface,
-Foundation and the Objective-C runtime, on macOS targets only. On a
-non-macOS host it skips the native build with a warning, so the crate
-still type-checks for aarch64-apple-darwin from Linux.
+build.rs compiles the vendored sources as Objective-C++ under ARC with
+the cc crate and links Metal, IOSurface, Foundation, CoreGraphics and
+the Objective-C runtime, on macOS targets only. On a non-macOS host it
+skips the native build with a warning, so the crate still type-checks
+for aarch64-apple-darwin from Linux.
 
-The bindings are hand-written for the calls the host makes, so no macOS
-SDK is needed to generate them. Tests hold them to the vendored header's
-text and to the C layout, and run on every target.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
+The bindings are hand-written for the calls the host makes; tests hold
+them to the vendored header's text and to the C layout. The
+bitstream-oracle feature builds upstream's C++ packetize on any target,
+for tests of the host's packetize step.
 ---
- Cargo.lock                                 |   7 +
- Cargo.toml                                 |   2 +
- crates/codec/pyrowave-metal-sys/Cargo.toml |  17 ++
- crates/codec/pyrowave-metal-sys/build.rs   |  60 +++++
- crates/codec/pyrowave-metal-sys/src/lib.rs | 284 +++++++++++++++++++++
- 5 files changed, 370 insertions(+)
+ Cargo.lock                                    |   7 +
+ Cargo.toml                                    |   2 +
+ crates/codec/pyrowave-metal-sys/Cargo.toml    |  22 ++
+ crates/codec/pyrowave-metal-sys/build.rs      |  93 +++++
+ .../oracle/bitstream_oracle.cpp               |  55 +++
+ crates/codec/pyrowave-metal-sys/src/lib.rs    | 345 ++++++++++++++++++
+ 6 files changed, 524 insertions(+)
  create mode 100644 crates/codec/pyrowave-metal-sys/Cargo.toml
  create mode 100644 crates/codec/pyrowave-metal-sys/build.rs
+ create mode 100644 crates/codec/pyrowave-metal-sys/oracle/bitstream_oracle.cpp
  create mode 100644 crates/codec/pyrowave-metal-sys/src/lib.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
@@ -60,10 +60,10 @@ index 7572bae..e014c64 100644
      "crates/client/pf-client-core",
 diff --git a/crates/codec/pyrowave-metal-sys/Cargo.toml b/crates/codec/pyrowave-metal-sys/Cargo.toml
 new file mode 100644
-index 0000000..f15e6aa
+index 0000000..49102e1
 --- /dev/null
 +++ b/crates/codec/pyrowave-metal-sys/Cargo.toml
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,22 @@
 +[package]
 +name = "pyrowave-metal-sys"
 +description = "Vendored PyroWave Metal encoder (upstream metal/, MIT) built from source, with hand-written bindings for the C API calls the macOS host makes. Same upstream pin as pyrowave-sys; vendor/pyrowave-metal/DECKWIRE-VENDOR.txt records it."
@@ -79,14 +79,19 @@ index 0000000..f15e6aa
 +# Compiles the Objective-C++ and C++ sources on a macOS host; nothing on other hosts.
 +cc = "1"
 +
++[features]
++# Upstream's C++ packetize (`pyrowave_bitstream.cpp`) plus test hooks over it, as `oracle`. Built
++# on every target, Linux included, for tests of the host's packetize step. Never in a shipped build.
++bitstream-oracle = []
++
 +[lints]
 +workspace = true
 diff --git a/crates/codec/pyrowave-metal-sys/build.rs b/crates/codec/pyrowave-metal-sys/build.rs
 new file mode 100644
-index 0000000..36f3ac8
+index 0000000..03558eb
 --- /dev/null
 +++ b/crates/codec/pyrowave-metal-sys/build.rs
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,93 @@
 +//! Compile the vendored PyroWave Metal encoder (`vendor/pyrowave-metal`) into a static archive
 +//! and link the frameworks it calls.
 +//!
@@ -99,9 +104,14 @@ index 0000000..36f3ac8
 +//! A macOS target on a non-macOS host is a cross type-check (`cargo check --target
 +//! aarch64-apple-darwin` on Linux): there is no SDK to compile against, so the build is skipped
 +//! with a warning. Such a build type-checks; it cannot link.
++//!
++//! The `bitstream-oracle` feature adds `oracle/bitstream_oracle.cpp`, test hooks over upstream's
++//! packetize. `pyrowave_bitstream.cpp` is plain C++ with no Metal in it, so on other targets the
++//! feature compiles just those two files, and the host's packetize step is tested against the
++//! real upstream code on Linux.
 +
 +use std::env;
-+use std::path::PathBuf;
++use std::path::{Path, PathBuf};
 +
 +const SOURCES: [&str; 3] = [
 +    "pyrowave_common.mm",
@@ -109,11 +119,21 @@ index 0000000..36f3ac8
 +    "pyrowave_bitstream.cpp",
 +];
 +
++const ORACLE: &str = "oracle/bitstream_oracle.cpp";
++
 +fn main() {
 +    println!("cargo:rerun-if-changed=build.rs");
 +    println!("cargo:rerun-if-changed=vendor/pyrowave-metal");
++    println!("cargo:rerun-if-changed=oracle");
++
++    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
++    let vendor = manifest.join("vendor/pyrowave-metal");
++    let oracle = env::var_os("CARGO_FEATURE_BITSTREAM_ORACLE").is_some();
 +
 +    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
++        if oracle {
++            build_oracle(&manifest, &vendor);
++        }
 +        return;
 +    }
 +    let host = env::var("HOST").unwrap_or_default();
@@ -126,9 +146,8 @@ index 0000000..36f3ac8
 +        return;
 +    }
 +
-+    let vendor =
-+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("vendor/pyrowave-metal");
-+    cc::Build::new()
++    let mut build = cc::Build::new();
++    build
 +        .cpp(true)
 +        .std("c++14")
 +        .flag("-x")
@@ -137,22 +156,102 @@ index 0000000..36f3ac8
 +        .define("NDEBUG", None)
 +        .opt_level(2)
 +        .include(&vendor)
-+        .files(SOURCES.iter().map(|s| vendor.join(s)))
-+        .compile("pyrowave_metal");
++        .files(SOURCES.iter().map(|s| vendor.join(s)));
++    if oracle {
++        build.file(manifest.join(ORACLE));
++    }
++    build.compile("pyrowave_metal");
 +
 +    // `id<MTL…>` and MTLCreateSystemDefaultDevice; IOSurfaceGet*; NSString, NSError and the
-+    // ARC runtime.
++    // ARC runtime. CoreGraphics because MTLCreateSystemDefaultDevice can return nil in a
++    // command-line process that does not link it; the host has it through ScreenCaptureKit,
++    // a test binary would not.
 +    println!("cargo:rustc-link-lib=framework=Metal");
 +    println!("cargo:rustc-link-lib=framework=IOSurface");
 +    println!("cargo:rustc-link-lib=framework=Foundation");
++    println!("cargo:rustc-link-lib=framework=CoreGraphics");
 +    println!("cargo:rustc-link-lib=objc");
++}
++
++/// Upstream's C++ packetize and the oracle hooks, as plain C++ for a non-macOS target.
++fn build_oracle(manifest: &Path, vendor: &Path) {
++    cc::Build::new()
++        .cpp(true)
++        .std("c++14")
++        .define("NDEBUG", None)
++        .opt_level(2)
++        .include(vendor)
++        .file(vendor.join("pyrowave_bitstream.cpp"))
++        .file(manifest.join(ORACLE))
++        .compile("pyrowave_bitstream_oracle");
++}
+diff --git a/crates/codec/pyrowave-metal-sys/oracle/bitstream_oracle.cpp b/crates/codec/pyrowave-metal-sys/oracle/bitstream_oracle.cpp
+new file mode 100644
+index 0000000..d130709
+--- /dev/null
++++ b/crates/codec/pyrowave-metal-sys/oracle/bitstream_oracle.cpp
+@@ -0,0 +1,55 @@
++// Test hooks over the vendored pyrowave_bitstream.cpp: upstream's block layout and packetize,
++// called from Rust tests with a synthetic encode result instead of a GPU. Built only with the
++// `bitstream-oracle` feature; nothing in the encoder calls them.
++
++#include "pyrowave_bitstream.hpp"
++#include "pyrowave_metal.h"
++
++using namespace PyroWave;
++
++namespace
++{
++bool make_layout(BlockLayout &layout, int width, int height, int chroma444)
++{
++	return layout.init(width, height, chroma444 ? ChromaSubsampling::Chroma444 : ChromaSubsampling::Chroma420);
++}
++}
++
++extern "C"
++{
++int pyrowave_oracle_block_count(int width, int height, int chroma444)
++{
++	BlockLayout layout;
++	return make_layout(layout, width, height, chroma444) ? layout.block_count_32x32 : -1;
++}
++
++size_t pyrowave_oracle_active_blocks(int width, int height, int chroma444, int bands)
++{
++	BlockLayout layout;
++	if (!make_layout(layout, width, height, chroma444) || bands < 0 || bands >= DecompositionLevels)
++		return 0;
++	return get_num_active_blocks(layout, bands);
++}
++
++// `bands` < 0 counts the whole frame, as compute_num_packets does.
++size_t pyrowave_oracle_num_packets(int width, int height, int chroma444, int bands,
++                                   const void *meta, size_t packet_boundary, size_t padding)
++{
++	BlockLayout layout;
++	if (!make_layout(layout, width, height, chroma444) || bands >= DecompositionLevels)
++		return 0;
++	return compute_num_critical_packets(layout, bands, meta, packet_boundary, padding);
++}
++
++size_t pyrowave_oracle_packetize(int width, int height, int chroma444, pyrowave_packet *packets,
++                                 size_t packet_boundary, void *out, size_t size,
++                                 const void *meta, const void *bitstream, size_t padding)
++{
++	static_assert(sizeof(pyrowave_packet) == sizeof(Packet), "pyrowave_packet layout mismatch.");
++	BlockLayout layout;
++	if (!make_layout(layout, width, height, chroma444))
++		return 0;
++	return packetize(layout, reinterpret_cast<Packet *>(packets), packet_boundary, out, size,
++	                 meta, bitstream, padding);
++}
 +}
 diff --git a/crates/codec/pyrowave-metal-sys/src/lib.rs b/crates/codec/pyrowave-metal-sys/src/lib.rs
 new file mode 100644
-index 0000000..bc3142d
+index 0000000..adeafac
 --- /dev/null
 +++ b/crates/codec/pyrowave-metal-sys/src/lib.rs
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,345 @@
 +//! Hand-written bindings to the vendored PyroWave Metal C API (`pyrowave_metal.h`), for exactly
 +//! the calls the macOS host's encoder makes. No bindgen, so no macOS SDK is needed to produce
 +//! them; the tests below hold them to the header's text and to its C layout.
@@ -320,6 +419,52 @@ index 0000000..bc3142d
 +    ) -> pyrowave_result;
 +}
 +
++/// Upstream's block layout and packetize from the vendored `pyrowave_bitstream.cpp`, driven with
++/// a synthetic encode result: `meta` is one `{offset_u32, num_words}` pair per 32x32 block, and
++/// `bitstream` the u32 words those pairs point into, as the block packer leaves them. Each call
++/// builds the layout for `width` x `height` (`chroma444` 0 or 1) afresh. Tests only.
++#[cfg(feature = "bitstream-oracle")]
++pub mod oracle {
++    use super::pyrowave_packet;
++    use std::ffi::{c_int, c_void};
++
++    unsafe extern "C" {
++        /// `block_count_32x32`, or -1 for a size the bitstream cannot carry.
++        pub fn pyrowave_oracle_block_count(width: c_int, height: c_int, chroma444: c_int) -> c_int;
++        /// `get_num_active_blocks(bands)`: blocks of the first `bands` (0..=4) wavelet bands.
++        pub fn pyrowave_oracle_active_blocks(
++            width: c_int,
++            height: c_int,
++            chroma444: c_int,
++            bands: c_int,
++        ) -> usize;
++        /// `compute_num_critical_packets`; `bands < 0` is the whole frame.
++        pub fn pyrowave_oracle_num_packets(
++            width: c_int,
++            height: c_int,
++            chroma444: c_int,
++            bands: c_int,
++            meta: *const c_void,
++            packet_boundary: usize,
++            padding: usize,
++        ) -> usize;
++        /// `packetize`: the frame into `out` (`size` bytes), packets into `packets`, which holds
++        /// the count above at this boundary; returns how many it wrote.
++        pub fn pyrowave_oracle_packetize(
++            width: c_int,
++            height: c_int,
++            chroma444: c_int,
++            packets: *mut pyrowave_packet,
++            packet_boundary: usize,
++            out: *mut c_void,
++            size: usize,
++            meta: *const c_void,
++            bitstream: *const c_void,
++            padding: usize,
++        ) -> usize;
++    }
++}
++
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
@@ -418,6 +563,21 @@ index 0000000..bc3142d
 +        assert_eq!(offset_of!(pyrowave_packet, size), 8);
 +        assert_eq!(size_of::<pyrowave_rate_control>(), 8);
 +        assert_eq!(size_of::<pyrowave_gpu_input>(), 24);
++    }
++
++    /// The oracle archive links and answers with upstream's layout: the block counts
++    /// `pyrowave_wire`'s tests pin for the RDO limit, and a refusal past 16384.
++    #[cfg(feature = "bitstream-oracle")]
++    #[test]
++    fn the_oracle_reports_upstreams_block_layout() {
++        // SAFETY: layout queries over plain integers; no pointers cross.
++        let count = |w, h, c| unsafe { oracle::pyrowave_oracle_block_count(w, h, c) };
++        assert_eq!(count(8192, 6144, 0), 73728);
++        assert_eq!(count(8192, 8192, 0), 98304);
++        assert_eq!(count(16385, 128, 0), -1);
++        // SAFETY: as above.
++        let head = unsafe { oracle::pyrowave_oracle_active_blocks(1280, 800, 0, 2) };
++        assert!(head > 0 && (head as i32) < count(1280, 800, 0));
 +    }
 +
 +    /// Link check: the archive build.rs compiled resolves, and it is the version bound here.
