@@ -185,11 +185,13 @@ class Link:
             finally:
                 self.close()
             return
-        threading.Thread(target=self._rx_loop, daemon=True, name="usb-rx").start()
+        rx = threading.Thread(target=self._rx_loop, daemon=True, name="usb-rx")
+        rx.start()
         try:
             self._send_loop()
         finally:
             self.close()
+            rx.join(timeout=1)  # done with the fd before the daemon may close it
 
     def _send_loop(self):
         # USB has no queue to keep short: the host polls every 1 ms and f_hid holds one

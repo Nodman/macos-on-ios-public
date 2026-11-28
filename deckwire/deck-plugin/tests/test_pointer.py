@@ -168,13 +168,14 @@ def test_left_pad_click_is_right_button_and_right_drag():
 
 
 def test_back_buttons():
+    assert PadSettings().back_buttons is False  # default: the paddles stay on the DualSense
     m = PadMouse(flat())
+    assert m.update(DeckInput(l4=True, r4=True, l5=True, r5=True), 0).buttons == 0
+    m = PadMouse(flat(back_buttons=True))
     assert m.update(DeckInput(l4=True), 0).buttons == BUTTON_BACK
     assert m.update(DeckInput(r4=True), 0).buttons == BUTTON_FORWARD
     assert m.update(DeckInput(l5=True), 0).buttons == BUTTON_MIDDLE
     assert m.update(DeckInput(r5=True, rpad_click=True), 0).buttons == BUTTON_MIDDLE | BUTTON_LEFT
-    m = PadMouse(flat(back_buttons=False))
-    assert m.update(DeckInput(l4=True, r4=True, l5=True), 0).buttons == 0
 
 
 def test_scroll_vertical_and_accumulation():
@@ -230,7 +231,7 @@ def test_router_touchpad_mode_leaves_input_alone():
 
 
 def test_router_mouse_mode_takes_the_pads():
-    r = PadRouter("mouse", flat())
+    r = PadRouter("mouse", flat(back_buttons=True))
     d = DeckInput(rpad_touch=True, lpad_touch=True, rpad_click=True, lpad_click=True,
                   rpad_x=500, lpad_y=-700, rpad_pressure=900, l4=True, r4=True, l5=True, r5=True, a=True, r1=True)
     out = r.route(d, 0.0)
@@ -239,10 +240,10 @@ def test_router_mouse_mode_takes_the_pads():
     assert (d.rpad_x, d.lpad_y, d.rpad_pressure) == (0, 0, 0)
     assert not (d.l4 or d.r4 or d.l5 or d.r5)
     assert d.a and d.r1  # everything else still goes to the DualSense
-    r = PadRouter("mouse", flat(back_buttons=False))
-    d = DeckInput(l4=True)
-    r.route(d, 0.0)
-    assert d.l4
+    r = PadRouter("mouse", flat())  # the default keeps the paddles on the DualSense
+    d = DeckInput(l4=True, r5=True)
+    assert r.route(d, 0.0).buttons == 0
+    assert d.l4 and d.r5
 
 
 def test_dualsense_reports_no_touches_in_mouse_mode():
@@ -282,9 +283,21 @@ def test_router_switch_resets_motion_state():
 
 def test_settings_from_options():
     s = PadSettings.from_options({"pointer_speed": "2", "pointer_accel": -1, "scroll_speed": 0,
-                                  "scroll_invert": 1, "mouse_back_buttons": False})
+                                  "scroll_invert": True, "mouse_back_buttons": True})
     assert (s.sensitivity, s.acceleration, s.scroll_speed, s.scroll_invert, s.back_buttons) == \
-        (2.0, 0.0, 0.05, True, False)
+        (2.0, 0.0, 0.05, True, True)
+
+
+@pytest.mark.parametrize("bad", ["fast", None, [], {}, float("nan"), float("inf"), True])
+def test_settings_from_malformed_options_fall_back(bad):
+    """A malformed option (hand-edited options.json, a frontend bug) must not raise inside the
+    Deck reader: it falls back to the default."""
+    s = PadSettings.from_options({"pointer_speed": bad, "pointer_accel": bad, "scroll_speed": bad,
+                                  "scroll_invert": bad if bad is not True else 1,
+                                  "mouse_back_buttons": bad if bad is not True else "yes"})
+    d = PadSettings()
+    assert (s.sensitivity, s.acceleration, s.scroll_speed, s.scroll_invert, s.back_buttons) == \
+        (d.sensitivity, d.acceleration, d.scroll_speed, d.scroll_invert, d.back_buttons)
 
 
 # ---- the toggle chord -------------------------------------------------------------

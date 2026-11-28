@@ -1,6 +1,6 @@
 """Mouse and keyboard on one USB HID interface (functions/hid.mousekbd), told apart by report ID.
 
-Input report 1, mouse (10 bytes with the ID):
+Input report 0x10, mouse (10 bytes with the ID):
   buttons  u8   bit 0 left, 1 right, 2 middle, 3 back, 4 forward (bits 5-7 padding)
   x, y     i16  relative, -32767..32767
   wheel    i16  vertical, + = away from the user (scroll up)
@@ -8,8 +8,8 @@ Input report 1, mouse (10 bytes with the ID):
 The wheel and pan are 16 bits wide so a Resolution Multiplier can be added later without
 changing the report; today each unit is one wheel detent.
 
-Input report 2, keyboard (9 bytes with the ID): modifiers u8, reserved u8, 6 key usages.
-Output report 2, keyboard LEDs (2 bytes with the ID): num, caps, scroll, compose, kana.
+Input report 0x11, keyboard (9 bytes with the ID): modifiers u8, reserved u8, 6 key usages.
+Output report 0x11, keyboard LEDs (2 bytes with the ID): num, caps, scroll, compose, kana.
 The gadget is built without an OUT endpoint where the kernel allows it, so the LEDs come
 as SET_REPORT on endpoint 0; f_hid hands both kinds to read() on /dev/hidgN.
 """
@@ -22,13 +22,17 @@ import time
 
 log = logging.getLogger("sdcd.mousekbd")
 
-MOUSE_ID, KEYBOARD_ID = 0x01, 0x02
+# Not 0x01 / 0x02: under the Sony identity this interface carries the DualSense's VID/PID too,
+# and the DualSense uses 0x01 (input) and 0x02 (output, rumble). A driver that opens every
+# interface of a "DualSense" then can't mistake these reports for the controller's, and its
+# rumble reports aren't taken for keyboard LEDs (parse_leds only accepts KEYBOARD_ID).
+MOUSE_ID, KEYBOARD_ID = 0x10, 0x11
 
 DESCRIPTOR = bytes([
     0x05, 0x01,        # Usage Page (Generic Desktop)
     0x09, 0x02,        # Usage (Mouse)
     0xA1, 0x01,        # Collection (Application)
-    0x85, MOUSE_ID,    #   Report ID (1)
+    0x85, MOUSE_ID,    #   Report ID (0x10)
     0x09, 0x01,        #   Usage (Pointer)
     0xA1, 0x00,        #   Collection (Physical)
     0x05, 0x09,        #     Usage Page (Button)
@@ -63,7 +67,7 @@ DESCRIPTOR = bytes([
     0x05, 0x01,        # Usage Page (Generic Desktop)
     0x09, 0x06,        # Usage (Keyboard)
     0xA1, 0x01,        # Collection (Application)
-    0x85, KEYBOARD_ID, #   Report ID (2)
+    0x85, KEYBOARD_ID, #   Report ID (0x11)
     0x05, 0x07,        #   Usage Page (Keyboard/Keypad)
     0x19, 0xE0,        #   Usage Minimum (Left Control)
     0x29, 0xE7,        #   Usage Maximum (Right GUI)
@@ -128,11 +132,10 @@ def keyboard_report(modifiers: int = 0, keys: tuple[int, ...] = ()) -> bytes:
 
 
 def parse_leds(msg: bytes) -> int | None:
-    """LED bits from an output report (with its report ID, or bare from hosts that omit it)."""
-    if len(msg) >= 2 and msg[0] == KEYBOARD_ID:
+    """LED bits from the keyboard's output report; None for anything else (with report IDs
+    in use, both SET_REPORT and the OUT endpoint carry the ID first)."""
+    if len(msg) >= LED_REPORT_LEN and msg[0] == KEYBOARD_ID:
         return msg[1] & 0x1F
-    if len(msg) == 1:
-        return msg[0] & 0x1F
     return None
 
 
@@ -166,28 +169,66 @@ def text_to_keys(text: str) -> tuple[list[tuple[int, int]], str]:
 class MouseKeyboard:
     """Writes mouse and keyboard reports to the mousekbd function's /dev/hidgN.
 
-    Motion that can't be sent yet (f_hid holds one report until the host polls) is kept
-    and added to the next report, so no movement is lost. Button changes are never merged
-    away: a report goes out whenever the buttons differ from the last one sent.
+    f_hid holds one report until the host polls for it; until then writes fail with EAGAIN.
+    - Motion that can't be sent yet is kept and added to the next report, but only for
+      STALE_MOTION seconds: if the host hasn't polled for longer than that (it's asleep, or
+      hasn't started polling yet), the old motion is dropped so the pointer doesn't jump
+      when it resumes. Button state is never dropped: a report goes out whenever the
+      buttons differ from the last one the host was given.
+    - A key that went down stays "held" until a key-up report was accepted; flush() keeps
+      retrying the key-up, so a host that stopped polling mid-keystroke doesn't auto-repeat.
+    - The lock is held for one write attempt at a time, never while waiting for the host.
     """
 
-    def __init__(self, fd: int, write=os.write, wait_writable=None):
-        self.fd = fd
+    STALE_MOTION = 0.05  # seconds
+
+    def __init__(self, fd: int, write=os.write, wait_writable=None, clock=time.monotonic):
+        self.fd: int | None = fd
         self._write = write
         self._wait = wait_writable or self._select_writable
+        self._clock = clock
         self.lock = threading.Lock()
         self.dx = self.dy = self.wheel = self.pan = 0
+        self.motion_since: float | None = None  # when the oldest unsent motion arrived
         self.buttons = 0
         self.sent_buttons = 0
+        self.keys_down = False  # a key-down was accepted and no key-up after it yet
+        self.typing = threading.Lock()  # one type_text() at a time
         self.leds = 0
-        self.sent = self.skipped = 0
+        self.sent = self.skipped = self.dropped = 0
+        self.rx_thread: threading.Thread | None = None
 
     def _select_writable(self, timeout: float) -> bool:
-        return bool(select.select([], [self.fd], [], timeout)[1])
+        fd = self.fd
+        if fd is None:
+            return False
+        try:
+            return bool(select.select([], [fd], [], timeout)[1])
+        except (OSError, ValueError):
+            return False
+
+    def _try_write(self, report: bytes) -> bool:
+        """One write attempt; call with the lock held. False if the host hasn't taken the last one."""
+        if self.fd is None:
+            raise OSError("mouse/keyboard device closed")
+        try:
+            self._write(self.fd, report)
+        except BlockingIOError:
+            self.skipped += 1
+            return False
+        self.sent += 1
+        return True
+
+    # ---- mouse ---------------------------------------------------------------
 
     def move(self, dx: int = 0, dy: int = 0, wheel: int = 0, pan: int = 0, buttons: int | None = None):
         """Add motion and set the buttons, then send what the host can take now."""
         with self.lock:
+            now = self._clock()
+            if self.motion_since is not None and now - self.motion_since > self.STALE_MOTION:
+                self._drop_motion()
+            if (dx or dy or wheel or pan) and self.motion_since is None:
+                self.motion_since = now
             self.dx += dx
             self.dy += dy
             self.wheel += wheel
@@ -197,64 +238,97 @@ class MouseKeyboard:
             self._flush()
 
     def flush(self):
+        """Send what's pending (motion, buttons, a key-up still owed). Call often."""
         with self.lock:
+            if self.motion_since is not None and self._clock() - self.motion_since > self.STALE_MOTION:
+                self._drop_motion()
             self._flush()
+            if self.keys_down and self.fd is not None and not self.typing.locked():
+                self._release_keys()
 
     def pending(self) -> bool:
         return bool(self.dx or self.dy or self.wheel or self.pan or self.buttons != self.sent_buttons)
 
+    def _drop_motion(self):
+        if self.dx or self.dy or self.wheel or self.pan:
+            self.dropped += 1
+            log.debug("dropped stale mouse motion (%d, %d, %d, %d)", self.dx, self.dy, self.wheel, self.pan)
+        self.dx = self.dy = self.wheel = self.pan = 0
+        self.motion_since = None
+
     def _flush(self):
-        if not self.pending():
+        if not self.pending() or self.fd is None:
             return
         parts = [_clamp(v) for v in (self.dx, self.dy, self.wheel, self.pan)]
-        try:
-            self._write(self.fd, mouse_report(self.buttons, *parts))
-        except BlockingIOError:
-            self.skipped += 1
+        if not self._try_write(mouse_report(self.buttons, *parts)):
             return
         self.dx -= parts[0]
         self.dy -= parts[1]
         self.wheel -= parts[2]
         self.pan -= parts[3]
         self.sent_buttons = self.buttons
-        self.sent += 1
+        if not (self.dx or self.dy or self.wheel or self.pan):
+            self.motion_since = None
 
-    def release(self):
-        """Let go of all buttons and drop unsent motion (mode switch, session end)."""
+    def release(self, timeout: float = 0.5) -> bool:
+        """Let go of all buttons and keys and drop unsent motion (mode switch, session start
+        and end). Returns False if the host didn't take it in time; flush() then retries."""
         with self.lock:
-            self.dx = self.dy = self.wheel = self.pan = 0
+            self._drop_motion()
             self.buttons = 0
-            if self.sent_buttons:
-                self._send_now(mouse_report(0, 0, 0))
-                self.sent_buttons = 0
+        ok = True
+        if self.sent_buttons:
+            ok = self._send_now(lambda: mouse_report(0, 0, 0), self._buttons_released, timeout)
+        if self.keys_down and not self.typing.locked():
+            ok = self._send_now(lambda: keyboard_report(0), self._keys_released, timeout) and ok
+        return ok
 
-    def _send_now(self, report: bytes, timeout: float = 0.5) -> bool:
-        """Send one report, waiting up to `timeout` for the host to take the previous one."""
-        deadline = time.monotonic() + timeout
+    def _buttons_released(self):
+        self.sent_buttons = 0
+
+    def _keys_released(self):
+        self.keys_down = False
+
+    def _send_now(self, report, on_sent, timeout: float) -> bool:
+        """Send one report, waiting up to `timeout` for the host to take the previous one.
+        The lock is taken per attempt, so the Deck reader is never held up by the wait."""
+        deadline = self._clock() + timeout
         while True:
-            try:
-                self._write(self.fd, report)
-                return True
-            except BlockingIOError:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    return False
-                self._wait(min(left, 0.05))
+            with self.lock:
+                if self._try_write(report()):
+                    on_sent()
+                    return True
+            left = deadline - self._clock()
+            if left <= 0:
+                return False
+            self._wait(min(left, 0.05))
+
+    # ---- keyboard ------------------------------------------------------------
+
+    def _release_keys(self):
+        if self._try_write(keyboard_report(0)):
+            self.keys_down = False
+
+    def _keys_pressed(self):
+        self.keys_down = True
 
     def type_text(self, text: str, stop: threading.Event | None = None) -> str:
         """Press and release a key for each character (US layout). Returns skipped characters."""
         keys, skipped = text_to_keys(text)
-        for modifiers, usage in keys:
-            if stop is not None and stop.is_set():
-                break
-            with self.lock:
-                ok = (self._send_now(keyboard_report(modifiers, (usage,)))
-                      and self._send_now(keyboard_report(0)))
-            if not ok:
-                log.info("typing stopped: the host isn't reading the keyboard")
-                with self.lock:
-                    self._send_now(keyboard_report(0))
-                break
+        with self.typing:
+            for modifiers, usage in keys:
+                if (stop is not None and stop.is_set()) or self.fd is None:
+                    break
+                try:
+                    ok = (self._send_now(lambda m=modifiers, u=usage: keyboard_report(m, (u,)),
+                                         self._keys_pressed, 0.5)
+                          and self._send_now(lambda: keyboard_report(0), self._keys_released, 0.5))
+                except OSError:  # closed during teardown
+                    break
+                if not ok:
+                    # a key-up may still be owed (keys_down): flush() keeps retrying it
+                    log.info("typing stopped: the host isn't reading the keyboard")
+                    break
         return skipped
 
     def handle_output(self, msg: bytes) -> bool:
@@ -266,17 +340,36 @@ class MouseKeyboard:
         log.info("keyboard LEDs from host: 0x%02x", leds)
         return True
 
+    # ---- the host's output reports, and closing --------------------------------
+
+    def start_rx(self, stop: threading.Event, on_change=None):
+        self.rx_thread = threading.Thread(target=self.rx_loop, args=(stop, on_change),
+                                          daemon=True, name="mousekbd-rx")
+        self.rx_thread.start()
+
     def rx_loop(self, stop: threading.Event, on_change=None):
-        """Read output reports (keyboard LEDs) until `stop` is set or the fd goes away."""
+        """Read output reports (keyboard LEDs) until `stop` is set or the device is closed."""
         while not stop.is_set():
+            fd = self.fd
+            if fd is None:
+                break
             try:
-                readable, _, _ = select.select([self.fd], [], [], 0.2)
-                if not readable:
+                readable, _, _ = select.select([fd], [], [], 0.2)
+                if not readable or self.fd != fd:
                     continue
-                msg = os.read(self.fd, REPORT_LENGTH)
+                msg = os.read(fd, REPORT_LENGTH)
             except BlockingIOError:
                 continue
             except (OSError, ValueError):  # closed under us
                 break
             if self.handle_output(msg) and on_change:
                 on_change()
+
+    def close(self):
+        """Stop using the fd (writers and the reader see None), wait for the reader, close it."""
+        with self.lock:
+            fd, self.fd = self.fd, None
+        if self.rx_thread and self.rx_thread is not threading.current_thread():
+            self.rx_thread.join(timeout=1)
+        if fd is not None:
+            os.close(fd)

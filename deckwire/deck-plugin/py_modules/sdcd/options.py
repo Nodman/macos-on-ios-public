@@ -1,4 +1,6 @@
 """Plugin options and their defaults, shared by the Decky backend, the daemon and the CLI."""
+import math
+
 from .gadget import DEFAULT_IDENTITY, DEFAULT_SPEED, FUNCTIONS
 from .pointer import DEFAULT_CHORD, DEFAULT_MODE, PadSettings
 from .profiles import DEFAULT_PROFILE
@@ -37,3 +39,34 @@ RESTART_OPTIONS = ("profile", "connection")
 NEXT_START_OPTIONS = ("usb_functions", "usb_speed", "usb_identity", "usb_net")
 # Options the daemon itself can change (the trackpad chord); the backend saves them.
 DAEMON_OWNED_OPTIONS = ("pad_mode",)
+
+
+def validate(options: dict) -> dict:
+    """Known options with the default's type, everything else dropped. A malformed value
+    (wrong type, unknown choice, NaN) falls back to the default instead of failing later."""
+    from .gadget import IDENTITIES, SPEEDS, GadgetError, parse_functions
+    from .pointer import CHORD_BUTTONS, MODES
+    choices = {"connection": ("bluetooth", "usb"), "usb_speed": tuple(SPEEDS),
+               "usb_identity": IDENTITIES, "pad_mode": MODES,
+               "toggle_chord": CHORD_BUTTONS + ("off",)}
+    out = {}
+    for key, default in DEFAULT_OPTIONS.items():
+        if key not in options:
+            continue
+        value = options[key]
+        if isinstance(default, bool):
+            ok = isinstance(value, bool)
+        elif isinstance(default, float):
+            ok = (isinstance(value, (int, float)) and not isinstance(value, bool)
+                  and math.isfinite(value))
+            value = float(value) if ok else value
+        elif key == "usb_functions":
+            try:
+                value = ",".join(parse_functions(value)) if isinstance(value, (str, list)) else None
+                ok = value is not None
+            except GadgetError:
+                ok = False
+        else:
+            ok = isinstance(value, str) and (key not in choices or value in choices[key])
+        out[key] = value if ok else default
+    return out

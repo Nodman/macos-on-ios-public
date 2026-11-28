@@ -7,13 +7,21 @@ The macOS host has no PyroWave encoder. Upstream PyroWave ships a native
 Metal port in metal/ at the same commit pyrowave-sys vendors (a32b05e),
 which takes the IOSurfaces ScreenCaptureKit hands out.
 
-Vendor the encoder half verbatim, with upstream's MIT licence and a note
-of origin, plus a script that re-vendors it from the pin. The decoder,
-build projects and duplicate .metal files stay out.
+Vendor the encoder half verbatim, with upstream's MIT licence, a note of
+origin and a script that re-vendors it from the pin. The decoder, build
+projects and duplicate .metal files stay out. The notices, the SBOM and
+the vendored-components table name the new tree.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
 ---
+ THIRD-PARTY-NOTICES.txt                       |    3 +-
+ .../src/main/assets/THIRD-PARTY-NOTICES.txt   |    3 +-
+ .../Resources/THIRD-PARTY-NOTICES.txt         |    3 +-
+ clients/linux/THIRD-PARTY-NOTICES.txt         |    3 +-
+ clients/windows/THIRD-PARTY-NOTICES.txt       |    3 +-
+ compliance/sbom/manual-components.cdx.json    |   19 +
+ compliance/vendored-components.md             |    1 +
  .../vendor/pyrowave-metal/DECKWIRE-VENDOR.txt |   32 +
  .../vendor/pyrowave-metal/LICENSE             |   20 +
  .../vendor/pyrowave-metal/README.md           |   16 +
@@ -24,8 +32,9 @@ Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
  .../vendor/pyrowave-metal/pyrowave_encoder.mm | 1346 +++++
  .../vendor/pyrowave-metal/pyrowave_metal.h    |  332 ++
  .../pyrowave-metal/shaders/pyrowave_msl.h     | 4424 +++++++++++++++++
+ scripts/gen-third-party-notices.py            |    3 +
  scripts/vendor-pyrowave-metal.sh              |   47 +
- 11 files changed, 7781 insertions(+)
+ 19 files changed, 7814 insertions(+), 5 deletions(-)
  create mode 100644 crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt
  create mode 100644 crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/LICENSE
  create mode 100644 crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/README.md
@@ -38,6 +47,153 @@ Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
  create mode 100644 crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/shaders/pyrowave_msl.h
  create mode 100755 scripts/vendor-pyrowave-metal.sh
 
+diff --git a/THIRD-PARTY-NOTICES.txt b/THIRD-PARTY-NOTICES.txt
+index f99e54d..b62d72d 100644
+--- a/THIRD-PARTY-NOTICES.txt
++++ b/THIRD-PARTY-NOTICES.txt
+@@ -18,6 +18,7 @@ VENDORED THIRD-PARTY SOURCE (inside first-party crates)
+   Granite subset (vendored, crates/codec/pyrowave-sys) — https://github.com/Themaister/Granite
+   volk (vendored, crates/codec/pyrowave-sys) — https://github.com/zeux/volk
+   Vulkan-Headers (vendored, crates/codec/pyrowave-sys) — https://github.com/KhronosGroup/Vulkan-Headers
++  pyrowave Metal port (vendored, crates/codec/pyrowave-metal-sys) — https://github.com/Themaister/pyrowave
+   Font Awesome Free brand icons (vendored, assets/os-icons) — https://fontawesome.com
+   Simple Icons (vendored, assets/os-icons) — https://simpleicons.org
+   Bazzite logo (vendored, assets/os-icons) — https://github.com/ublue-os/bazzite
+@@ -13989,7 +13990,7 @@ DEALINGS IN THE SOFTWARE.
+ 
+ 
+ ----------------------------------------------------------------------------
+-The following license (LICENSE) applies to: pyrowave (vendored, crates/codec/pyrowave-sys)
++The following license (LICENSE) applies to: pyrowave (vendored, crates/codec/pyrowave-sys), pyrowave Metal port (vendored, crates/codec/pyrowave-metal-sys)
+ ----------------------------------------------------------------------------
+ Copyright (c) 2025 Hans-Kristian Arntzen
+ 
+diff --git a/clients/android/app/src/main/assets/THIRD-PARTY-NOTICES.txt b/clients/android/app/src/main/assets/THIRD-PARTY-NOTICES.txt
+index 4442f09..60da3c3 100644
+--- a/clients/android/app/src/main/assets/THIRD-PARTY-NOTICES.txt
++++ b/clients/android/app/src/main/assets/THIRD-PARTY-NOTICES.txt
+@@ -20,6 +20,7 @@ VENDORED THIRD-PARTY SOURCE (inside first-party crates)
+   Granite subset (vendored, crates/codec/pyrowave-sys) — https://github.com/Themaister/Granite
+   volk (vendored, crates/codec/pyrowave-sys) — https://github.com/zeux/volk
+   Vulkan-Headers (vendored, crates/codec/pyrowave-sys) — https://github.com/KhronosGroup/Vulkan-Headers
++  pyrowave Metal port (vendored, crates/codec/pyrowave-metal-sys) — https://github.com/Themaister/pyrowave
+   Font Awesome Free brand icons (vendored, assets/os-icons) — https://fontawesome.com
+   Simple Icons (vendored, assets/os-icons) — https://simpleicons.org
+   Bazzite logo (vendored, assets/os-icons) — https://github.com/ublue-os/bazzite
+@@ -9425,7 +9426,7 @@ DEALINGS IN THE SOFTWARE.
+ 
+ 
+ ----------------------------------------------------------------------------
+-The following license (LICENSE) applies to: pyrowave (vendored, crates/codec/pyrowave-sys)
++The following license (LICENSE) applies to: pyrowave (vendored, crates/codec/pyrowave-sys), pyrowave Metal port (vendored, crates/codec/pyrowave-metal-sys)
+ ----------------------------------------------------------------------------
+ Copyright (c) 2025 Hans-Kristian Arntzen
+ 
+diff --git a/clients/apple/Sources/PunktfunkKit/Resources/THIRD-PARTY-NOTICES.txt b/clients/apple/Sources/PunktfunkKit/Resources/THIRD-PARTY-NOTICES.txt
+index 6afa056..a397f4e 100644
+--- a/clients/apple/Sources/PunktfunkKit/Resources/THIRD-PARTY-NOTICES.txt
++++ b/clients/apple/Sources/PunktfunkKit/Resources/THIRD-PARTY-NOTICES.txt
+@@ -20,6 +20,7 @@ VENDORED THIRD-PARTY SOURCE (inside first-party crates)
+   Granite subset (vendored, crates/codec/pyrowave-sys) — https://github.com/Themaister/Granite
+   volk (vendored, crates/codec/pyrowave-sys) — https://github.com/zeux/volk
+   Vulkan-Headers (vendored, crates/codec/pyrowave-sys) — https://github.com/KhronosGroup/Vulkan-Headers
++  pyrowave Metal port (vendored, crates/codec/pyrowave-metal-sys) — https://github.com/Themaister/pyrowave
+   Font Awesome Free brand icons (vendored, assets/os-icons) — https://fontawesome.com
+   Simple Icons (vendored, assets/os-icons) — https://simpleicons.org
+   Bazzite logo (vendored, assets/os-icons) — https://github.com/ublue-os/bazzite
+@@ -7236,7 +7237,7 @@ DEALINGS IN THE SOFTWARE.
+ 
+ 
+ ----------------------------------------------------------------------------
+-The following license (LICENSE) applies to: pyrowave (vendored, crates/codec/pyrowave-sys)
++The following license (LICENSE) applies to: pyrowave (vendored, crates/codec/pyrowave-sys), pyrowave Metal port (vendored, crates/codec/pyrowave-metal-sys)
+ ----------------------------------------------------------------------------
+ Copyright (c) 2025 Hans-Kristian Arntzen
+ 
+diff --git a/clients/linux/THIRD-PARTY-NOTICES.txt b/clients/linux/THIRD-PARTY-NOTICES.txt
+index 4f2c33b..ac7b132 100644
+--- a/clients/linux/THIRD-PARTY-NOTICES.txt
++++ b/clients/linux/THIRD-PARTY-NOTICES.txt
+@@ -20,6 +20,7 @@ VENDORED THIRD-PARTY SOURCE (inside first-party crates)
+   Granite subset (vendored, crates/codec/pyrowave-sys) — https://github.com/Themaister/Granite
+   volk (vendored, crates/codec/pyrowave-sys) — https://github.com/zeux/volk
+   Vulkan-Headers (vendored, crates/codec/pyrowave-sys) — https://github.com/KhronosGroup/Vulkan-Headers
++  pyrowave Metal port (vendored, crates/codec/pyrowave-metal-sys) — https://github.com/Themaister/pyrowave
+   Font Awesome Free brand icons (vendored, assets/os-icons) — https://fontawesome.com
+   Simple Icons (vendored, assets/os-icons) — https://simpleicons.org
+   Bazzite logo (vendored, assets/os-icons) — https://github.com/ublue-os/bazzite
+@@ -9016,7 +9017,7 @@ DEALINGS IN THE SOFTWARE.
+ 
+ 
+ ----------------------------------------------------------------------------
+-The following license (LICENSE) applies to: pyrowave (vendored, crates/codec/pyrowave-sys)
++The following license (LICENSE) applies to: pyrowave (vendored, crates/codec/pyrowave-sys), pyrowave Metal port (vendored, crates/codec/pyrowave-metal-sys)
+ ----------------------------------------------------------------------------
+ Copyright (c) 2025 Hans-Kristian Arntzen
+ 
+diff --git a/clients/windows/THIRD-PARTY-NOTICES.txt b/clients/windows/THIRD-PARTY-NOTICES.txt
+index f755f2b..1eb957a 100644
+--- a/clients/windows/THIRD-PARTY-NOTICES.txt
++++ b/clients/windows/THIRD-PARTY-NOTICES.txt
+@@ -20,6 +20,7 @@ VENDORED THIRD-PARTY SOURCE (inside first-party crates)
+   Granite subset (vendored, crates/codec/pyrowave-sys) — https://github.com/Themaister/Granite
+   volk (vendored, crates/codec/pyrowave-sys) — https://github.com/zeux/volk
+   Vulkan-Headers (vendored, crates/codec/pyrowave-sys) — https://github.com/KhronosGroup/Vulkan-Headers
++  pyrowave Metal port (vendored, crates/codec/pyrowave-metal-sys) — https://github.com/Themaister/pyrowave
+   Font Awesome Free brand icons (vendored, assets/os-icons) — https://fontawesome.com
+   Simple Icons (vendored, assets/os-icons) — https://simpleicons.org
+   Bazzite logo (vendored, assets/os-icons) — https://github.com/ublue-os/bazzite
+@@ -8928,7 +8929,7 @@ DEALINGS IN THE SOFTWARE.
+ 
+ 
+ ----------------------------------------------------------------------------
+-The following license (LICENSE) applies to: pyrowave (vendored, crates/codec/pyrowave-sys)
++The following license (LICENSE) applies to: pyrowave (vendored, crates/codec/pyrowave-sys), pyrowave Metal port (vendored, crates/codec/pyrowave-metal-sys)
+ ----------------------------------------------------------------------------
+ Copyright (c) 2025 Hans-Kristian Arntzen
+ 
+diff --git a/compliance/sbom/manual-components.cdx.json b/compliance/sbom/manual-components.cdx.json
+index df4012f..ebba5bd 100644
+--- a/compliance/sbom/manual-components.cdx.json
++++ b/compliance/sbom/manual-components.cdx.json
+@@ -84,6 +84,25 @@
+         }
+       ]
+     },
++    {
++      "type": "library",
++      "name": "pyrowave-metal",
++      "version": "a32b05e03d70826b19d4d11ff74fe166ed74371b",
++      "description": "Metal encoder of the GPU wavelet codec (upstream metal/), vendored at crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal with local patches from crates/codec/pyrowave-metal-sys/patches/; commit recorded in vendor/pyrowave-metal/DECKWIRE-VENDOR.txt",
++      "licenses": [
++        {
++          "license": {
++            "id": "MIT"
++          }
++        }
++      ],
++      "externalReferences": [
++        {
++          "type": "vcs",
++          "url": "https://github.com/Themaister/pyrowave"
++        }
++      ]
++    },
+     {
+       "type": "library",
+       "name": "libvpl",
+diff --git a/compliance/vendored-components.md b/compliance/vendored-components.md
+index 0ec04c9..110c22d 100644
+--- a/compliance/vendored-components.md
++++ b/compliance/vendored-components.md
+@@ -17,6 +17,7 @@ watch feeds below.
+ | Component | Where / pin | How to update | Watch |
+ |---|---|---|---|
+ | **pyrowave** (+ Granite, volk, Vulkan-Headers subtree) | `crates/codec/pyrowave-sys/vendor/pyrowave`, pin = `PYROWAVE_COMMIT` in `scripts/vendor-pyrowave.sh`; exact commits recorded in `vendor/pyrowave/PUNKTFUNK-VENDOR.txt` | Bump the commit in the script, re-run it (network required; never from CI), re-apply `crates/codec/pyrowave-sys/patches/`. ⚠️ **Bitstream changes are protocol-affecting** — the wire bit means "PyroWave as of this pin"; a bitstream-changing bump must bump the protocol version and re-diff the Apple Metal hand-port (see the script header). | GitHub releases/commits of Themaister/pyrowave + Themaister/Granite (niche projects, no CVE feed — repo watch is the feed) |
++| **pyrowave Metal port** (upstream `metal/`, encoder half) | `crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal`, pin = `PYROWAVE_COMMIT` in `scripts/vendor-pyrowave-metal.sh`, recorded in `vendor/pyrowave-metal/DECKWIRE-VENDOR.txt` | Keep the pin equal to `scripts/vendor-pyrowave.sh`'s, re-run the script (network, or `PYROWAVE_SRC=<checkout>`), re-apply `crates/codec/pyrowave-metal-sys/patches/`. ⚠️ Same bitstream coupling as the Vulkan tree: the Mac encoder and the clients' decoder must come from one pin | Themaister/pyrowave commits touching `metal/` (upstream calls the port minimally supported and may remove it) |
+ | **libvpl** 2.17.0 | `crates/codec/libvpl-sys/vendor/libvpl` (dispatcher statically linked; needs cmake + libclang) | Manual re-vendor from intel/libvpl at the new tag; rebuild `libvpl-sys` | Intel Security Center (INTEL-SA advisories for oneVPL/media) + intel/libvpl releases |
+ | **fec-rs** 0.1.0, forked | `crates/core/punktfunk-core/vendor/fec-rs`: hgaiser/fec-rs with the Cauchy generator matrix Moonlight's `nanors` uses (see `crates/core/punktfunk-core/Cargo.toml`) | First-party fork: fix in place, port upstream fixes by hand. ⚠️ The matrix is wire format: a stock Moonlight client must still decode our parity | hgaiser/fec-rs commits + releases (no CVE feed) |
+ | **cros-codecs** parser layer | `crates/codec/pf-bitstream/vendor/cros-codecs`, pin and every local deviation in its `PROVENANCE.md`. Parses untrusted stream bytes in every client | Follow the re-sync procedure at the end of `PROVENANCE.md`, then re-apply the deviations | AOSP `platform/system/cros-codecs` log (GitHub mirror chromeos/cros-codecs) + Android Security Bulletins |
 diff --git a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt
 new file mode 100644
 index 0000000..379691b
@@ -7832,6 +7988,20 @@ index 0000000..b471a29
 +
 +)PYROWAVE_MSL";
 +}
+diff --git a/scripts/gen-third-party-notices.py b/scripts/gen-third-party-notices.py
+index 1344e15..f6d87e6 100755
+--- a/scripts/gen-third-party-notices.py
++++ b/scripts/gen-third-party-notices.py
+@@ -90,6 +90,9 @@ VENDORED_TREES = [
+     ("Vulkan-Headers (vendored, crates/codec/pyrowave-sys)",
+      "crates/codec/pyrowave-sys/vendor/pyrowave/Granite/third_party/khronos/vulkan-headers/LICENSE.md",
+      "https://github.com/KhronosGroup/Vulkan-Headers"),
++    ("pyrowave Metal port (vendored, crates/codec/pyrowave-metal-sys)",
++     "crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/LICENSE",
++     "https://github.com/Themaister/pyrowave"),
+     # OS brand marks for the host-card OS icon (assets/os-icons/, CC BY 4.0 / CC0 /
+     # Apache-2.0 — see assets/os-icons/README.md; clients embed per-platform derivatives).
+     ("Font Awesome Free brand icons (vendored, assets/os-icons)",
 diff --git a/scripts/vendor-pyrowave-metal.sh b/scripts/vendor-pyrowave-metal.sh
 new file mode 100755
 index 0000000..65d16b1

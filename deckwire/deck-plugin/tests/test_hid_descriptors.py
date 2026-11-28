@@ -86,7 +86,7 @@ def test_keyboard_fields(mk):
 
 def test_keyboard_report_layout(mk):
     r = mousekbd.keyboard_report(0x02, (0x04, 0x05))
-    assert r == bytes([2, 0x02, 0, 0x04, 0x05, 0, 0, 0, 0])
+    assert r == bytes([mousekbd.KEYBOARD_ID, 0x02, 0, 0x04, 0x05, 0, 0, 0, 0])
     assert mk.decode("input", r, u(KEYBOARD, 0xE1)) == 1  # left shift
     assert mk.decode("input", r, u(KEYBOARD, 0xE0)) == 0
     assert len(mousekbd.keyboard_report(0, tuple(range(4, 12)))) == 9  # at most 6 keys
@@ -94,9 +94,11 @@ def test_keyboard_report_layout(mk):
 
 def test_led_report(mk):
     assert mousekbd.parse_leds(bytes([mousekbd.KEYBOARD_ID, mousekbd.LED_CAPS_LOCK])) == mousekbd.LED_CAPS_LOCK
-    assert mousekbd.parse_leds(bytes([0x03])) == 0x03  # a host that leaves out the report ID
+    assert mousekbd.parse_leds(bytes([0x03])) is None  # no report ID: not ours
     assert mousekbd.parse_leds(bytes([mousekbd.MOUSE_ID, 1, 2])) is None
     assert mousekbd.parse_leds(b"") is None
+    # a DualSense driver's rumble output report (ID 0x02) must not be read as LEDs
+    assert mousekbd.parse_leds(bytes([0x02, 0x03, 0xFF, 0xFF] + [0] * 44)) is None
 
 
 def test_dualsense_usb_descriptor_matches_reports():

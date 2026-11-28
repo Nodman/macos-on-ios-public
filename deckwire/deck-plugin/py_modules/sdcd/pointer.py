@@ -7,8 +7,9 @@ flag, a click switch and a pressure value per pad. In "mouse" mode:
   right click left button   (hold it and move the finger to drag)
   left pad    scrolls, vertically and horizontally
   left click  right button  (hold it and move on the right pad to right-drag, e.g. a game camera)
-  L4 / R4     back / forward buttons   } only with the option "mouse_back_buttons" (on by default);
-  L5 / R5     middle button            } the DualSense then doesn't see these four
+  L4 / R4     back / forward buttons   } only with the option "mouse_back_buttons" (off by default:
+  L5 / R5     middle button            } the paddles stay on the DualSense); when on, the DualSense
+                                          doesn't see these four
 
 Motion details:
 - Each touch-down starts fresh: the first reports only set the anchor ("settle"), so the
@@ -32,6 +33,7 @@ Scroll: `scroll_speed` 1.0 makes the pad's full height 16 wheel detents. Moving 
 up scrolls up (wheel +) and right pans right; macOS "natural scrolling" (its default) then
 flips both, which gives the same feel as its own trackpad. `scroll_invert` flips them here.
 """
+import math
 from dataclasses import dataclass
 
 from .deck import DeckInput
@@ -53,7 +55,7 @@ class PadSettings:
     acceleration: float = 0.5
     scroll_speed: float = 1.0
     scroll_invert: bool = False
-    back_buttons: bool = True
+    back_buttons: bool = False  # the paddles stay controller buttons unless asked
     jitter: int = 40           # pad units (of 65536)
     settle_reports: int = 2
     max_jump: int = 12000      # pad units in one report
@@ -61,13 +63,28 @@ class PadSettings:
 
     @classmethod
     def from_options(cls, options: dict) -> "PadSettings":
+        """From the plugin options; a missing or malformed value keeps the default."""
         s = cls()
-        s.sensitivity = max(0.05, float(options.get("pointer_speed", s.sensitivity)))
-        s.acceleration = max(0.0, float(options.get("pointer_accel", s.acceleration)))
-        s.scroll_speed = max(0.05, float(options.get("scroll_speed", s.scroll_speed)))
-        s.scroll_invert = bool(options.get("scroll_invert", s.scroll_invert))
-        s.back_buttons = bool(options.get("mouse_back_buttons", s.back_buttons))
+        s.sensitivity = max(0.05, _number(options.get("pointer_speed"), s.sensitivity))
+        s.acceleration = max(0.0, _number(options.get("pointer_accel"), s.acceleration))
+        s.scroll_speed = max(0.05, _number(options.get("scroll_speed"), s.scroll_speed))
+        s.scroll_invert = _flag(options.get("scroll_invert"), s.scroll_invert)
+        s.back_buttons = _flag(options.get("mouse_back_buttons"), s.back_buttons)
         return s
+
+
+def _number(value, default: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return default
+    try:
+        number = float(value)
+    except ValueError:
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _flag(value, default: bool) -> bool:
+    return value if isinstance(value, bool) else default
 
 
 @dataclass

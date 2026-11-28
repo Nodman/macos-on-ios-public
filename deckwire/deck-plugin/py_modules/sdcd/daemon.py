@@ -32,7 +32,7 @@ from gi.repository import GLib
 from . import bluez, hid, usb, wired
 from .deck import DeckController, DeckInput, SharedInput, haptic_pulse_cmd, rebind_all
 from .mousekbd import BUTTON_LEFT, BUTTON_RIGHT, MouseKeyboard
-from .options import DEFAULT_OPTIONS, RUNTIME_OPTIONS
+from .options import DEFAULT_OPTIONS, RUNTIME_OPTIONS, validate
 from .pointer import PadRouter, PadSettings, ToggleChord
 from .profiles import DEFAULT_PROFILE, Battery, Encoder, get_profile, profile_list
 
@@ -102,7 +102,7 @@ class Daemon:
     def __init__(self, settings_dir: str, options: dict, commands: bool = True, grab: bool = True):
         """commands: read commands from stdin (the Decky plugin); without, run until a signal.
         grab: take the Deck controller when a host connects (wired mode can run without)."""
-        self.options = {**DEFAULT_OPTIONS, **options}
+        self.options = {**DEFAULT_OPTIONS, **validate(options)}
         self.usb = self.options["connection"] == "usb"
         self.commands = commands
         self.grab = grab
@@ -113,13 +113,14 @@ class Daemon:
         self.usb_fd: int | None = None
         self.wired: wired.WiredStack | None = None
         self.mousekbd: MouseKeyboard | None = None
-        self.mousekbd_fd: int | None = None
+        self.typing_thread: threading.Thread | None = None
         self.router: PadRouter | None = None
         self.pad_lock = threading.Lock()  # router: the Deck reader vs. option changes
         self.chord = ToggleChord(self.options["toggle_chord"])
         self.hosts = Hosts(settings_dir)
         self.loop = GLib.MainLoop()
         self.out_lock = threading.Lock()
+        self.state_lock = threading.Lock()  # emit_state runs on several threads
         self.link_lock = threading.Lock()
         self.link: hid.Link | usb.Link | None = None
         self.encoder: Encoder | None = None
@@ -144,9 +145,14 @@ class Daemon:
     # ---- IPC -------------------------------------------------------------
 
     def emit(self, **event):
+        """One JSON line on stdout. Never raises: a closed pipe or terminal (plugin gone, ssh
+        dropped) must not kill the thread that called it, e.g. the Deck reader."""
         with self.out_lock:
-            sys.stdout.write(json.dumps(event) + "\n")
-            sys.stdout.flush()
+            try:
+                sys.stdout.write(json.dumps(event) + "\n")
+                sys.stdout.flush()
+            except (OSError, ValueError):
+                pass
 
     def emit_state(self):
         if self.link:
@@ -165,7 +171,9 @@ class Daemon:
                      wired=self.wired.status() if self.wired else None,
                      mouse_available=self.mousekbd is not None,
                      keyboard_leds=self.mousekbd.leds if self.mousekbd else 0)
-        if event != self.last_state:
+        with self.state_lock:
+            if event == self.last_state:
+                return
             self.last_state = json.loads(json.dumps(event))  # deep copy
             self.emit(**event)
 
@@ -189,7 +197,7 @@ class Daemon:
             elif cmd == "screen":
                 self.toggle_screen()
             elif cmd == "options":
-                self.options.update({k: v for k, v in msg.items() if k in RUNTIME_OPTIONS})
+                self.options.update({k: v for k, v in validate(msg).items() if k in RUNTIME_OPTIONS})
                 if self.encoder:
                     self.encoder.set_options(self.options)
                 self._apply_pad_options()
@@ -207,7 +215,7 @@ class Daemon:
             if router:
                 router.set_settings(PadSettings.from_options(self.options))
                 if router.set_mode(self.options.get("pad_mode", "")) and self.mousekbd:
-                    self.mousekbd.release()
+                    _safe(self.mousekbd.release)
 
     def _toggle_pad_mode(self, deck: DeckController):
         """The chord: switch the trackpads between the DualSense touchpad and the mouse."""
@@ -235,7 +243,8 @@ class Daemon:
             skipped = kbd.type_text(text, self.stopping)
             if skipped:
                 self.emit(type="error", message=f"Couldn't type: {skipped[:20]}")
-        threading.Thread(target=run, daemon=True, name="typing").start()
+        self.typing_thread = threading.Thread(target=run, daemon=True, name="typing")
+        self.typing_thread.start()
 
     def _connect(self, address: str | None):
         host = self.hosts.get(address) if address else self.hosts.get(self.target or "")
@@ -272,6 +281,8 @@ class Daemon:
         dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
         signal.signal(signal.SIGTERM, lambda *_: self.stop("terminated"))
         signal.signal(signal.SIGINT, lambda *_: self.stop("interrupted"))
+        # a closed terminal or a dropped ssh session must still give the controller back
+        signal.signal(signal.SIGHUP, lambda *_: self.stop("hangup"))
         self.emit(type="state", state="starting", host="", target=None, hosts=self.hosts.items,
                   screen_off=False, options=self.options)
         try:
@@ -280,12 +291,12 @@ class Daemon:
                 self._start_usb()
             else:
                 loops = (self._stdin_loop, self._listen_loop, self._reconnect_loop)
-            if not self.commands:
-                loops = loops[1:]
                 bluez.enter_gamepad_mode(self.profile)
                 self.adapter = bluez.Adapter(dbus.SystemBus(), self.profile)
                 if not self.target:
                     self.adapter.open_pairing(PAIRING_SECONDS)
+            if not self.commands:
+                loops = loops[1:]  # no plugin on stdin (the CLI): run until a signal
             for target in loops:
                 threading.Thread(target=target, daemon=True, name=target.__name__).start()
             GLib.timeout_add_seconds(2, self._tick)
@@ -313,17 +324,21 @@ class Daemon:
         GLib.idle_add(self.loop.quit)
 
     def _cleanup(self):
+        self.stopping.set()  # also after a startup failure: every helper thread winds down
         if self.link:
             self.link.close()
         if self.session_thread:
             self.session_thread.join(timeout=3)
         rebind_all()
         if self.usb:
-            for fd in (self.usb_fd, self.mousekbd_fd):
-                if fd is not None:
-                    os.close(fd)
-            self.usb_fd = self.mousekbd_fd = None
+            if self.typing_thread:
+                self.typing_thread.join(timeout=2)
+            if self.mousekbd:
+                self.mousekbd.close()  # writers and the LED reader stop using the fd first
             self.mousekbd = None
+            if self.usb_fd is not None:  # the session (and its USB threads) has ended
+                fd, self.usb_fd = self.usb_fd, None
+                os.close(fd)
             if self.wired:
                 self.wired.stop()
             return
@@ -404,19 +419,22 @@ class Daemon:
         if "dualsense" in spec.functions:
             self.usb_fd = usb.open_hidg(self.wired.hidg_path("dualsense"), self.profile, mac)
         if "mousekbd" in spec.functions:
-            self.mousekbd_fd = os.open(self.wired.hidg_path("mousekbd"), os.O_RDWR | os.O_NONBLOCK)
-            self.mousekbd = MouseKeyboard(self.mousekbd_fd)
-            threading.Thread(target=self.mousekbd.rx_loop, args=(self.stopping, self.emit_state),
-                             daemon=True, name="mousekbd-rx").start()
+            fd = os.open(self.wired.hidg_path("mousekbd"), os.O_RDWR | os.O_NONBLOCK)
+            self.mousekbd = MouseKeyboard(fd)
+            self.mousekbd.start_rx(self.stopping, self.emit_state)
 
     def _usb_loop(self):
         """Wired mode: start a session whenever a computer has set up the controller."""
         has_hid = self.usb_fd is not None or self.mousekbd is not None
-        while not self.stopping.is_set():
-            self.wired.poll()
-            if self.grab and has_hid and not self.link and self.wired.host_connected():
-                self._start_usb_session()
-            self.stopping.wait(USB_POLL)
+        try:
+            while not self.stopping.is_set():
+                self.wired.poll()
+                if self.grab and has_hid and not self.link and self.wired.host_connected():
+                    self._start_usb_session()
+                self.stopping.wait(USB_POLL)
+        except Exception as e:
+            log.exception("wired mode failed")
+            self.stop(f"error: {e}")
 
     def _start_usb_session(self):
         with self.link_lock:
@@ -487,6 +505,8 @@ class Daemon:
             link.close()
         else:
             self.screen_off = self.options["screen_off"]
+            if self.mousekbd:
+                _safe(self.mousekbd.release)  # nothing held over from an earlier session
             self.emit_state()
             threading.Thread(target=self._read_deck, args=(link, deck, latest), daemon=True,
                              name="deck-reader").start()
@@ -515,6 +535,16 @@ class Daemon:
             self.emit_state()
 
     def _read_deck(self, link: hid.Link | usb.Link, deck: DeckController, latest: SharedInput):
+        """Feed Deck reports to the host. Whatever goes wrong in here ends the session (and
+        so gives the controller back) instead of leaving the host with frozen input and no
+        hold-⋯ escape."""
+        try:
+            self._read_deck_loop(link, deck, latest)
+        except Exception:
+            log.exception("Deck input failed; ending the session")
+            link.close()
+
+    def _read_deck_loop(self, link: hid.Link | usb.Link, deck: DeckController, latest: SharedInput):
         qam_down_at = None
         qam_ours = True  # the current ⋯ press is for the plugin, not for the host
         last_config = time.monotonic()
