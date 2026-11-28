@@ -138,11 +138,15 @@ def host_connected() -> bool:
 def open_hidg(path: str, profile: Profile, mac: bytes) -> int:
     """Open the DualSense function's /dev/hidgN and preload its feature reports."""
     fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
-    for report_id in FEATURE_REPORTS:
-        data = profile.feature_report(report_id, mac)
-        if data:
-            fcntl.ioctl(fd, GADGET_HID_WRITE_GET_REPORT,
-                        struct.pack("<BBH64s4x", report_id, 0, len(data), data))
+    try:
+        for report_id in FEATURE_REPORTS:
+            data = profile.feature_report(report_id, mac)
+            if data:
+                fcntl.ioctl(fd, GADGET_HID_WRITE_GET_REPORT,
+                            struct.pack("<BBH64s4x", report_id, 0, len(data), data))
+    except BaseException:
+        os.close(fd)  # e.g. ENOTTY on a kernel without the ioctl: don't leak the fd
+        raise
     return fd
 
 

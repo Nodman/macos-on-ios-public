@@ -1,0 +1,15 @@
+# Runs the deckwire real-kernel integration tests once at boot, then powers the VM off.
+[Unit]
+Description=deckwire integration tests (dummy_hcd)
+After=multi-user.target NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /src/deckwire/deck-plugin/tests/integration/vm/guest/run-tests.sh
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

@@ -1,10 +1,11 @@
 import json
 import os
 import subprocess
+import threading
 
 import pytest
 
-from fakes import FakeConfigfs, make_sysfs, set_udc
+from fakes import FakeConfigfs, OtherOwner, make_sysfs, set_udc
 from sdcd import gadget as g
 from sdcd import net, wired
 from sdcd.profiles import get_profile
@@ -98,7 +99,7 @@ class FakeDhcp:
 @pytest.fixture
 def stack_env(tmp_path):
     FakeDhcp.instances.clear()
-    fs = FakeConfigfs(str(tmp_path / "config"))
+    fs = FakeConfigfs(str(tmp_path / "config"), devfs=str(tmp_path / "dev"))
     sysfs = make_sysfs(str(tmp_path / "sys"))
     os.makedirs(os.path.join(sysfs, "class/net/usb0"))
     with open(os.path.join(sysfs, "class/net/usb0/carrier"), "w") as f:
@@ -114,7 +115,8 @@ def stack_env(tmp_path):
         changes = []
         stack = wired.WiredStack(spec, net=use_net, gadget=gadget, usbnet=usbnet,
                                  state_file=str(tmp_path / "run/link.json"), sysfs=sysfs,
-                                 on_change=lambda: changes.append(1), dhcp_service=FakeDhcp)
+                                 on_change=lambda: changes.append(1), dhcp_service=FakeDhcp,
+                                 preload=fs.preload)
         return stack, changes
     return fs, sysfs, run, nm_dir, make, tmp_path
 
@@ -226,8 +228,11 @@ def test_stack_port_taken_cleans_up(stack_env):
 def test_stack_interface_never_appears(stack_env, monkeypatch):
     fs, _, _, _, make, _ = stack_env
     fs.ifname = "(unnamed net_device)"
+    fs.udev_delay = 0  # the /dev/hidgN wait is real; only the interface wait is cut short
     stack, _ = make()
-    monkeypatch.setattr(stack.gadget, "wait_for", lambda check, timeout=5, step=0.1: check() or None)
+    real_wait = stack.gadget.wait_for
+    monkeypatch.setattr(stack.gadget, "wait_for", lambda check, timeout=5, step=0.1:
+                        check() or None if check == stack.gadget.ncm_ifname else real_wait(check))
     with pytest.raises(RuntimeError, match="network interface"):
         stack.start()
     assert os.listdir(fs.gadgets) == []
@@ -235,81 +240,197 @@ def test_stack_interface_never_appears(stack_env, monkeypatch):
 
 # ---- ownership: one process owns the cable; nobody tears down a live owner's gadget -------
 
-@pytest.fixture
-def other_process():
-    proc = subprocess.Popen(["sleep", "30"])
-    yield proc
-    proc.kill()
-    proc.wait()
-
-
 def write_owner(path, pid, start, who="deckwire-gadget", controller=False):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         json.dump({"pid": pid, "start": start, "who": who, "controller": controller}, f)
 
 
-def test_claim_refuses_a_live_owner(tmp_path, other_process):
-    owner = str(tmp_path / "owner.json")
-    write_owner(owner, other_process.pid, wired._start_time(other_process.pid))
-    with pytest.raises(wired.CableBusy, match=f"deckwire-gadget \\(pid {other_process.pid}\\)"):
-        wired.claim(owner, "the deckwire plugin", True)
-    assert wired.live_owner(owner)["pid"] == other_process.pid
-
-
-def test_claim_replaces_a_dead_or_reused_owner(tmp_path, other_process):
-    owner = str(tmp_path / "owner.json")
-    dead = subprocess.Popen(["true"])
-    dead.wait()
-    write_owner(owner, dead.pid, "12345")
-    wired.claim(owner, "me", False)
-    assert wired.read_owner(owner)["pid"] == os.getpid()
-    # a live pid whose start time doesn't match is a reused pid, not the owner
-    write_owner(owner, other_process.pid, "1")
+def test_claim_refuses_a_live_owner(tmp_path):
+    owner = str(tmp_path / "run/owner.json")
+    with OtherOwner(owner) as other:
+        with pytest.raises(wired.CableBusy, match=f"deckwire-gadget \\(pid {other.pid}\\)"):
+            wired.claim(owner, "the deckwire plugin", True, wait=0.2)
+        assert wired.live_owner(owner)["pid"] == other.pid
+    # the kernel dropped the lock with the process: nothing stale to guess about
     assert wired.live_owner(owner) is None
-    wired.claim(owner, "me", False)
+
+
+def test_a_killed_owner_frees_the_cable(tmp_path):
+    """SIGKILL / OOM killer: the owner file stays behind, the lock doesn't."""
+    owner = str(tmp_path / "run/owner.json")
+    other = OtherOwner(owner, "the deckwire plugin", controller=True)
+    other.kill()
+    assert wired.read_owner(owner)["pid"] == other.pid  # left behind
+    assert wired.live_owner(owner) is None
+    wired.claim(owner, "me", False, wait=0)
+    assert wired.read_owner(owner)["pid"] == os.getpid()
     wired.unclaim(owner)
     assert not os.path.exists(owner)
 
 
-def test_second_stack_doesnt_touch_the_first(stack_env, other_process):
+def test_owner_file_alone_is_not_an_owner(tmp_path):
+    """A leftover owner.json naming a live (reused) pid is not an owner: only the lock counts."""
+    owner = str(tmp_path / "run/owner.json")
+    write_owner(owner, os.getppid(), wired._start_time(os.getppid()))
+    assert wired.live_owner(owner) is None
+    wired.claim(owner, "me", False, wait=0)
+    assert wired.live_owner(owner)["who"] == "me"
+    wired.unclaim(owner)
+
+
+def test_unclaim_only_by_the_holder(tmp_path):
+    owner = str(tmp_path / "run/owner.json")
+    with OtherOwner(owner) as other:
+        wired.unclaim(owner)  # this process never claimed: the other's file stays
+        assert wired.read_owner(owner)["pid"] == other.pid
+        assert wired.live_owner(owner)["pid"] == other.pid
+
+
+def test_claim_is_atomic_between_two_starters(tmp_path, monkeypatch):
+    """Review R2a: A has the claim but hasn't written owner.json yet; B must be refused, not
+    take an empty file for stale and claim as well."""
+    owner = str(tmp_path / "run/owner.json")
+    real_dump = wired.json.dump
+    a_created, b_done = threading.Event(), threading.Event()
+
+    def slow_dump(obj, f, *a, **k):
+        if threading.current_thread().name == "A":
+            a_created.set()
+            b_done.wait(5)
+        return real_dump(obj, f, *a, **k)
+    monkeypatch.setattr(wired.json, "dump", slow_dump)
+    ta = threading.Thread(target=lambda: wired.claim(owner, "A", True), name="A")
+    ta.start()
+    assert a_created.wait(5)
+    try:
+        with pytest.raises(wired.CableBusy):
+            wired.claim(owner, "B", True, wait=0.2)
+        assert wired.live_owner(owner) is not None  # A, mid-claim
+    finally:
+        b_done.set()
+        ta.join()
+    assert wired.read_owner(owner)["who"] == "A"
+    wired.unclaim(owner)
+
+
+def test_two_starters_after_a_crash(tmp_path, monkeypatch):
+    """Review R2b: a crash left owner.json; B looks, is descheduled, A claims; B must not delete
+    A's fresh claim and take over."""
+    owner = str(tmp_path / "run/owner.json")
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    write_owner(owner, dead.pid, "1", who="crashed")
+    real_lock = wired._try_lock
+    b_looked, a_done = threading.Event(), threading.Event()
+
+    def try_lock(path):
+        if threading.current_thread().name == "B" and not b_looked.is_set():
+            b_looked.set()
+            a_done.wait(5)  # B is descheduled here
+        return real_lock(path)
+    monkeypatch.setattr(wired, "_try_lock", try_lock)
+    errors = []
+
+    def b():
+        try:
+            wired.claim(owner, "B", True, wait=0.2)
+        except wired.CableBusy as e:
+            errors.append(e)
+    tb = threading.Thread(target=b, name="B")
+    tb.start()
+    assert b_looked.wait(5)
+    wired.claim(owner, "A", True, wait=0)
+    a_done.set()
+    tb.join()
+    assert errors, "B claimed too"
+    assert wired.read_owner(owner)["who"] == "A"
+    wired.unclaim(owner)
+
+
+def test_second_stack_doesnt_touch_the_first(stack_env, tmp_path):
     fs, _, run, nm_dir, make, tmp_path = stack_env
-    first, _ = make()
-    first.start()
-    log_len, calls = len(fs.log), list(run.calls)
-    # the live owner is another process (as with the plugin and the CLI at the same time)
-    with open(first.owner_file) as f:
-        info = json.load(f)
-    info.update(pid=other_process.pid, start=wired._start_time(other_process.pid))
-    with open(first.owner_file, "w") as f:
-        json.dump(info, f)
-    second, _ = make()
-    with pytest.raises(wired.CableBusy):
-        second.start()
-    second.stop()  # and stopping the refused one undoes nothing of the first's
-    assert len(fs.log) == log_len and run.calls == calls
-    assert os.listdir(fs.gadgets) == ["deckwire"]
-    assert os.path.exists(os.path.join(nm_dir, net.NM_CONF_NAME))
-    assert os.path.exists(tmp_path / "run/link.json")
+    owner = str(tmp_path / "run/owner.json")
+    with OtherOwner(owner, "deckwire-gadget") as other:
+        log_len, calls = len(fs.log), list(run.calls)
+        second, _ = make()
+        second.owner_file = owner
+        with pytest.raises(wired.CableBusy):
+            second.start()
+        second.stop()  # and stopping the refused one undoes nothing
+        assert len(fs.log) == log_len and run.calls == calls
+        assert wired.read_owner(owner)["pid"] == other.pid
 
 
-def test_restore_leaves_a_live_owner_alone(stack_env, other_process):
+def test_restore_leaves_a_live_owner_alone(stack_env):
     fs, sysfs, run, nm_dir, make, tmp_path = stack_env
     stack, _ = make()
     stack.start()
-    write_owner(stack.owner_file, other_process.pid, wired._start_time(other_process.pid))
-    gadget = stack.gadget
+    owner = stack.owner_file
+    # hand the cable over to another process, as if it were the CLI's `up`
+    wired.unclaim(owner)
+    stack.claimed = False
     usbnet = net.UsbNet("", run=run, sysfs=sysfs, nm_conf_dir=nm_dir)
-    assert wired.restore(str(tmp_path / "run/link.json"), stack.owner_file, gadget, usbnet) is False
-    assert os.listdir(fs.gadgets) == ["deckwire"]
-    assert os.path.exists(os.path.join(nm_dir, net.NM_CONF_NAME))
+    rebinds = []
+    with OtherOwner(owner, "deckwire-gadget", controller=True):
+        assert wired.restore(str(tmp_path / "run/link.json"), owner, stack.gadget, usbnet,
+                             rebind=lambda: rebinds.append(1)) is False
+        assert os.listdir(fs.gadgets) == ["deckwire"]
+        assert os.path.exists(os.path.join(nm_dir, net.NM_CONF_NAME))
+        assert rebinds == []  # that owner holds the controller
     # once that owner is gone, restore cleans up what it left
-    other_process.kill()
-    other_process.wait()
-    assert wired.restore(str(tmp_path / "run/link.json"), stack.owner_file, gadget, usbnet) is True
+    assert wired.restore(str(tmp_path / "run/link.json"), owner, stack.gadget, usbnet,
+                         rebind=lambda: rebinds.append(1)) is True
+    assert rebinds == [1]
     assert os.listdir(fs.gadgets) == []
     assert not os.path.exists(os.path.join(nm_dir, net.NM_CONF_NAME))
-    assert not os.path.exists(stack.owner_file)
+    assert not os.path.exists(owner)
+
+
+def test_restore_rebinds_while_an_owner_without_the_controller_runs(tmp_path):
+    owner = str(tmp_path / "run/owner.json")
+    usbnet = net.UsbNet("", run=lambda *a: (0, ""), nm_conf_dir=str(tmp_path / "nm"))
+    rebinds = []
+    with OtherOwner(owner, "deckwire-gadget", controller=False):
+        assert wired.restore(str(tmp_path / "s.json"), owner, NoGadget(), usbnet,
+                             rebind=lambda: rebinds.append(1)) is False
+    assert rebinds == [1]
+
+
+class NoGadget:
+    def teardown(self):
+        return False
+
+
+def test_restore_never_removes_a_new_owners_claim(tmp_path):
+    """Review R3: `down && up` while the plugin's post-exit --restore runs. restore holds the
+    cable while it cleans, so the new owner waits for it instead of losing its files."""
+    owner = str(tmp_path / "run/owner.json")
+    usbnet = net.UsbNet("", run=lambda *a: (0, ""), nm_conf_dir=str(tmp_path / "nm"))
+    refused = []
+
+    class Gadget:
+        def teardown(self):
+            try:  # the new `up` tries to claim half way through the clean-up
+                wired.claim(owner, "deckwire-gadget", False, wait=0)
+            except wired.CableBusy:
+                refused.append(1)
+            return False
+    assert wired.restore(str(tmp_path / "s.json"), owner, Gadget(), usbnet) is True
+    assert refused == [1]
+    wired.claim(owner, "deckwire-gadget", False, wait=0)  # and right after, it can
+    assert wired.read_owner(owner)["who"] == "deckwire-gadget"
+    wired.unclaim(owner)
+
+
+def test_claim_waits_for_a_short_clean_up(tmp_path):
+    owner = str(tmp_path / "run/owner.json")
+    fd = wired._try_lock(owner)  # a restore() in progress
+    t = threading.Timer(0.3, os.close, (fd,))
+    t.start()
+    wired.claim(owner, "me", False, wait=3)
+    t.join()
+    wired.unclaim(owner)
 
 
 def test_stop_removes_the_gadget_before_releasing_networkmanager(stack_env):

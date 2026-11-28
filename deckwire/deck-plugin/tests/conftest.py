@@ -11,13 +11,16 @@ TEST_TIME_LIMIT = 30  # seconds; the whole suite takes a few
 
 
 @pytest.fixture(autouse=True)
-def _time_limit():
+def _time_limit(request):
     """Every test is bounded: a hang (a thread waiting forever, a busy loop) fails the test
-    with a traceback instead of blocking the suite."""
+    with a traceback instead of blocking the suite. @pytest.mark.time_limit(s) changes it."""
+    marker = request.node.get_closest_marker("time_limit")
+    limit = marker.args[0] if marker else TEST_TIME_LIMIT
+
     def expired(signum, frame):
-        raise TimeoutError(f"test ran over {TEST_TIME_LIMIT} s")
+        raise TimeoutError(f"test ran over {limit} s")
     previous = signal.signal(signal.SIGALRM, expired)
-    signal.alarm(TEST_TIME_LIMIT)
+    signal.alarm(limit)
     yield
     signal.alarm(0)
     signal.signal(signal.SIGALRM, previous)

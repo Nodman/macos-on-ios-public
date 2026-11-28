@@ -11,6 +11,7 @@ import threading
 
 import pytest
 
+from fakes import OtherOwner
 from rig import Rig, wait_for
 from sdcd import wired
 
@@ -121,17 +122,9 @@ def test_up_failed_build_leaves_nothing(cli, tmp_path, monkeypatch, capsys):
 
 
 def test_up_refuses_while_another_owner_is_alive(cli, tmp_path, monkeypatch, capsys):
-    other = subprocess.Popen(["sleep", "30"])
-    try:
-        os.makedirs(os.path.dirname(wired.OWNER_FILE))
-        with open(wired.OWNER_FILE, "w") as f:
-            json.dump({"pid": other.pid, "start": wired._start_time(other.pid),
-                       "who": "the deckwire plugin", "controller": True}, f)
+    with OtherOwner(wired.OWNER_FILE, "the deckwire plugin", controller=True):
         assert cli.main(["up", "--no-net"]) == 1
         assert "in use by the deckwire plugin" in capsys.readouterr().err
-    finally:
-        other.kill()
-        other.wait()
 
 
 # ---- real signals, in a separate process -----------------------------------------------------
