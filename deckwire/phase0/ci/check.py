@@ -334,7 +334,7 @@ def cmd_same_blocks(a):
         os.path.basename(a.a), os.path.basename(a.b), len(fa), same_bytes, diff_blocks, total))
     if diff_blocks:
         fail("the two streams code different blocks")
-    print("OK: same coded blocks in every frame (block order aside)")
+    print("OK: same coded blocks in every frame (undefined padding bits aside)")
 
 
 # --------------------------------------------------------------------------- lid script

@@ -1,7 +1,7 @@
 #!/bin/bash
 # mac_usb_check.sh - deckwire Phase 0, test 3: record what macOS sees of the Deck's USB gadget.
 #
-# NOT RUN BY ITS AUTHOR (written without a Mac). Expect first-run fixes.
+# Built and run on a hosted macOS 26 VM by CI (deckwire-mac-tools workflow); not yet run on real hardware.
 # Read-only: changes nothing on the Mac. Written for the bash 3.2 that macOS ships.
 #
 # Usage: mac_usb_check.sh LABEL [--deck-ip ADDR] [--vid 0x054c] [--out DIR]
