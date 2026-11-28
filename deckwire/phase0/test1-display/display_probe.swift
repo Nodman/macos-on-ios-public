@@ -4,7 +4,8 @@
 // NOT RUN BY ITS AUTHOR (written in a Linux container without a Mac). Expect first-run fixes.
 //
 // Build:  swiftc -O -target arm64-apple-macos14 display_probe.swift -o display_probe
-// Or run: swift display_probe.swift list                      (slower start, same result)
+//         Build it this way only: script mode (`swift display_probe.swift`) uses an older
+//         deployment target and fails on macOS 14 APIs. Do not add -swift-version 6.
 //
 // Subcommands
 //   list                         online displays: id, name, built-in, Punktfunk virtual
@@ -235,7 +236,10 @@ final class Animator {
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
                          backing: .buffered, defer: false)
         w.setFrameOrigin(origin)            // global coordinates: centre of the target screen
-        w.level = .floating
+        // Show on every Space, including over a full-screen game in its own Space; otherwise
+        // capture would count the game's frames instead of this window's.
+        w.level = .statusBar
+        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         w.ignoresMouseEvents = true
         w.isReleasedWhenClosed = false
         let v = NSView(frame: NSRect(origin: .zero, size: size))
@@ -408,7 +412,9 @@ final class CaptureProbe: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        lock.lock()
         stopError = error.localizedDescription
+        lock.unlock()
     }
 }
 
@@ -488,7 +494,10 @@ func runCapture(id: CGDirectDisplayID, seconds: Double, opt: Options, done: @esc
                             r["status_counts"] = counts
                             r["complete_fps"] = Double(probe.complete.count) / seconds
                             r["capture_size"] = "\(pw)x\(ph)"
-                            if let e = probe.stopError { r["stream_error"] = e }
+                            probe.lock.lock()
+                            let stopErr = probe.stopError
+                            probe.lock.unlock()
+                            if let e = stopErr { r["stream_error"] = e }
                             print("[\(id)] capture: \(String(format: "%.1f", r["complete_fps"] as! Double)) complete frames/s; \(statLine(r))")
                             print("    frame status counts: \(counts)")
                             if driver == nil {
@@ -507,6 +516,9 @@ func runCapture(id: CGDirectDisplayID, seconds: Double, opt: Options, done: @esc
 
 let opt = parseOptions()
 let app = NSApplication.shared
+// No App Nap or timer throttling while measuring, even when the terminal is hidden or occluded.
+let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical],
+                                                     reason: "display_probe measurement")
 app.setActivationPolicy(.accessory)
 
 var results: [String: Any] = [
@@ -515,10 +527,28 @@ var results: [String: Any] = [
     "date": ISO8601DateFormatter().string(from: Date()),
 ]
 
+func sanitizeForJSON(_ v: Any) -> Any {
+    switch v {
+    case let d as Double: return d.isFinite ? d : NSNull()
+    case let f as Float: return f.isFinite ? Double(f) : NSNull()
+    case let dict as [String: Any]: return dict.mapValues { sanitizeForJSON($0) }
+    case let arr as [Any]: return arr.map { sanitizeForJSON($0) }
+    default: return v
+    }
+}
+
 func finish() {
+    ProcessInfo.processInfo.endActivity(activity)
     if let path = opt.json {
         do {
-            let data = try JSONSerialization.data(withJSONObject: results, options: [.prettyPrinted, .sortedKeys])
+            // JSONSerialization raises an Objective-C exception (which `try` cannot catch) on NaN
+            // or infinity, so replace non-finite numbers first and check before writing.
+            let clean = sanitizeForJSON(results)
+            guard JSONSerialization.isValidJSONObject(clean) else {
+                print("could not write \(path): results are not valid JSON")
+                exit(0)
+            }
+            let data = try JSONSerialization.data(withJSONObject: clean, options: [.prettyPrinted, .sortedKeys])
             try data.write(to: URL(fileURLWithPath: path))
             print("wrote \(path)")
         } catch {

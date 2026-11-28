@@ -2,7 +2,8 @@
 //
 // NOT RUN BY ITS AUTHOR (written in a Linux container without a Mac). Expect first-run fixes.
 //
-// Build:  swiftc -O -target arm64-apple-macos14 gc_list.swift -o gc_list
+// Build:  swiftc -O -target arm64-apple-macos14 gc_list.swift -o gc_list   (not script mode;
+//         do not add -swift-version 6)
 // Run:    ./gc_list [--seconds 4] [--json FILE]
 //
 // Lists every GCController (vendor name, product category, DualSense or not, extended
@@ -37,7 +38,11 @@ while !argv.isEmpty {
     }
 }
 
-_ = NSApplication.shared          // connect to the window server like an app would
+// A launched (if windowless) app: GameController may not deliver connect events to a process
+// whose NSApplication never finished launching.
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+app.finishLaunching()
 GCController.shouldMonitorBackgroundEvents = true
 
 let center = NotificationCenter.default

@@ -2,6 +2,8 @@
 test1-display/display_probe
 test3-gadget/gc_list
 test4-pyrowave/mac/pw_metal_bench
+test4-pyrowave/mac/pw_metal_bench_unpatched
+test4-pyrowave/mac/build/
 test4-pyrowave/mac/pw_metal_bench.dSYM/
 *.dSYM/
 *.y4m

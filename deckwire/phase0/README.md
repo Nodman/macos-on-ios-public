@@ -13,14 +13,14 @@ the container is listed per file below and in "What was verified before shipping
 | Path | Runs on | What | Checked so far |
 |---|---|---|---|
 | `test1-display/display_probe.swift` | Mac | Lists displays; measures real vsync rate (CADisplayLink and CVDisplayLink) and ScreenCaptureKit frame delivery | Not run, not compiled. **Expect first-run fixes** |
-| `test2-lid/lid_closed_test.sh` | Mac | Applies `pmset -a disablesleep 1` after you type yes, logs 15 min with the lid closed, always restores | Not run on a Mac. shellcheck clean; apply/restore/Ctrl-C/decline paths run against stub `pmset`/`ioreg` in Linux |
+| `test2-lid/lid_closed_test.sh` | Mac | Applies `pmset -a disablesleep 1` after you type yes, logs from lid close to lid open (at least 15 min), tracks the Punktfunk virtual display, always restores | Not run on a Mac. shellcheck clean; full run, lid-open detection, Ctrl-C/TERM/decline paths run against stub `pmset`/`ioreg` (realistic `ioreg` lines) in Linux |
 | `test3-gadget/mac_usb_check.sh` | Mac | Records what macOS sees of the gadget: USB link speed, HID interfaces, network service and address, GameController | Not run on a Mac. shellcheck clean; summary parser run on synthetic macOS data |
 | `test3-gadget/gc_list.swift` | Mac | Lists GameController controllers and mice | Not run, not compiled. **Expect first-run fixes** |
 | `test3-gadget/nettest.py` | Mac + Deck | TCP and UDP throughput, loss and jitter, each direction separately. Python 3.7+, no dependencies | Run here over loopback (`test3-gadget/reference/loopback_sanity.json`) |
 | `test3-gadget/deck_snapshot.sh` | Deck | Records the gadget, UDC speed, network and kernel log on the Deck | shellcheck clean; run in Linux without a UDC |
 | `test3-gadget/deck_power_log.sh` | Deck | Logs battery and USB power supply for 15 min; charge or drain | Run here against a fake `/sys/class/power_supply` |
 | `test4-pyrowave/gen_frames.py` | Mac + Deck | Deterministic 1280x800 4:2:0 test clip (y4m) | Run here; output hash below |
-| `test4-pyrowave/mac/pw_metal_bench.mm`, `build.sh` | Mac | PyroWave Metal encode from NV12 IOSurfaces: PWV1 files, Mac self-decode PSNR, per-frame timing | Not run, not compiled against the real SDK. Syntax/ARC-checked with clang against stub headers. **Expect first-run fixes** |
+| `test4-pyrowave/mac/pw_metal_bench.mm`, `build.sh`, `patch_metal.py` | Mac | PyroWave Metal encode from NV12 IOSurfaces: PWV1 files, Mac self-decode PSNR, budget-overshoot check, per-frame and GPU timing. `build.sh` builds the encoder **with the Mac host's rate-control clamp** (mac-host patch 0002); `UNPATCHED=1` builds stock upstream | Not run, not compiled against the real SDK. Syntax/ARC-checked with clang against stub headers. `patch_metal.py` run here: output identical to patch 0002. **Expect first-run fixes** |
 | `test4-pyrowave/deck/build_pyrowave.sh` | Deck (distrobox) | Builds upstream `pyrowave-encode/decode/bench` at the pinned commit | Run here from scratch in Ubuntu 24.04: builds |
 | `test4-pyrowave/pwv1_tool.py` | Mac + Deck | PWV1 structure check, PSNR, PNG snapshot, and the Deck-side Metal vs Vulkan comparison | Run here on real Vulkan-encoded files |
 | `test4-pyrowave/reference/lavapipe_vulkan_encode.json` | - | Reference frame sizes from the upstream Vulkan encoder (lavapipe) for the default clip | Measured here |
@@ -75,7 +75,9 @@ phase0/test4-pyrowave/mac/build.sh
 mkdir -p ~/deckwire-phase0/test1 ~/deckwire-phase0/test2 ~/deckwire-phase0/test3 ~/deckwire-phase0/test4
 ```
 
-If a build fails, copy the full error into a note; that is the expected first-run fix.
+Build exactly this way: `swiftc` with `-target arm64-apple-macos14` (script mode, `swift file.swift`,
+uses an older deployment target and fails), and do not add `-swift-version 6`. If a build fails,
+copy the full error into a note; that is the expected first-run fix.
 
 ---
 
@@ -90,9 +92,11 @@ If a build fails, copy the full error into a note; that is the expected first-ru
 - `list`: every online display, whether it is the built-in panel or Punktfunk's virtual display
   (Punktfunk names it "Punktfunk", vendor 0x7fff, product 0x5046), its mode, the refresh rate the
   mode claims, the maximum fps macOS reports, and the rates offered at that size.
-- `vsync`: the real rate of vsync callbacks per display over 10 s, from two APIs (CADisplayLink,
-  and the older CVDisplayLink as a second opinion), with mean Hz, interval spread and late frames.
-  A small animated window is opened in the middle of each measured display.
+- `vsync`: the real rate of vsync callbacks per display over 10 s from CADisplayLink, with mean
+  Hz, interval spread and late frames. CVDisplayLink is also reported, for information only: on
+  Apple Silicon it is a software timer and can tick at the nominal rate whatever the display does.
+  A small animated window is opened in the middle of each measured display, on every Space
+  (also over a full-screen game).
 - `capture`: ScreenCaptureKit, the API Punktfunk uses, counting how many **complete** (changed)
   frames per second it delivers from one display while that window animates on it.
 - `all`: all three, every display.
@@ -102,6 +106,11 @@ first use; allow it in System Settings > Privacy & Security > Screen & System Au
 then quit and reopen the terminal. `list` and `vsync` need no permission.
 
 ### Steps
+
+Run the probe on a display with nothing else animating on it first (step 1, and step 4 before
+WoW draws anything busy, e.g. at the character screen or with WoW paused in a menu): ScreenCaptureKit
+counts every changed frame on the display, so a game drawing faster than the probe's window would
+inflate or confuse the capture count.
 
 1. Lid open, no stream running:
    `phase0/test1-display/display_probe all --json ~/deckwire-phase0/test1/t1-baseline.json`
@@ -117,7 +126,7 @@ then quit and reopen the terminal. `list` and `vsync` need no permission.
 4. On the Mac, with the stream still running:
    `phase0/test1-display/display_probe all --json ~/deckwire-phase0/test1/t1-stream-90.json | tee ~/deckwire-phase0/test1/t1-stream-90.txt`
    Find the display marked "Punktfunk virtual display". Write down: nominal Hz, NSScreen max fps,
-   CADisplayLink Hz, CVDisplayLink Hz (and its "actual"), capture complete frames/s.
+   CADisplayLink Hz, capture complete frames/s, and (for information) CVDisplayLink Hz.
 5. **120 Hz:** in the Punktfunk client's settings, set the refresh rate to 120 if it offers it,
    reconnect, and repeat steps 3 and 4 into `t1-stream-120.*`. The Deck panel still shows at most
    90, so read **received** fps (what the Mac sent), not presented. If the client will not ask for
@@ -127,7 +136,7 @@ then quit and reopen the terminal. `list` and `vsync` need no permission.
 
 | Result | Condition (all at 1280x800@90 with WoW running) |
 |---|---|
-| **PASS** | Virtual display: CADisplayLink or CVDisplayLink mean at least 89 Hz, capture at least 88 complete frames/s, and Deck **received** at least 88 fps for a minute |
+| **PASS** | Virtual display: CADisplayLink mean at least 89 Hz, capture at least 88 complete frames/s, and Deck **received** at least 88 fps for a minute. (CVDisplayLink is not used for the verdict) |
 | **PARTIAL** | vsync about 90 but capture or received fps clearly lower (75 to 87): the display is fine, the capture or encode path is not; note which |
 | **FAIL** | Any of the three sits near 60 (or below 75) |
 
@@ -154,39 +163,55 @@ attached (Apple's clamshell mode). A virtual display may not count.
 
 **Tool:** `test2-lid/lid_closed_test.sh` (run with sudo). It records the power settings first,
 prints exactly what it will change, applies `pmset -a disablesleep 1` **only after you type
-`yes`**, logs every 10 s (lid state, power source, battery, thermal pressure level, CPU speed limit,
-sleep-preventing assertions, display count) plus `powermetrics` (thermal pressure, CPU/GPU power),
-and puts the original setting back on any exit it can catch, including Ctrl-C. Fan speed and
-temperatures are not readable on Apple Silicon without third-party tools; the thermal pressure
-level is the built-in signal (0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping).
+`yes`**, logs every 10 s (lid state, power source, battery, thermal pressure level,
+sleep-preventing assertions, and whether **Punktfunk's virtual display** is still online) plus
+`powermetrics` (thermal pressure, CPU/GPU power), and puts the original setting back on any exit it
+can catch, including Ctrl-C. The measurement window runs from the lid closing until the lid opens
+again. Build `display_probe` (test 1) first: the script uses it to see the virtual display. Fan
+speed, temperatures and a CPU speed limit are not readable on Apple Silicon without third-party
+tools (`pmset -g therm` reports nothing useful there); the thermal pressure level is the built-in
+signal (0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping).
 
-If the script is ever killed hard (or the Mac crashes), restore by hand:
-`sudo pmset -a disablesleep 0` (the exact command, with your original value, is printed at the
-start and saved as `RESTORE_COMMANDS.txt`). Check with `pmset -g | grep SleepDisabled`.
+**The setting may survive a reboot.** After every run, check `pmset -g | grep SleepDisabled`
+shows your original value (usually 0, or the line is absent). If the script was ever killed hard,
+or the Mac crashed during the test, restore by hand:
+
+```sh
+sudo pmset -a disablesleep 0
+```
+
+(the exact command with your original value is printed at the start and saved as
+`RESTORE_COMMANDS.txt` in the results folder).
 
 ### Safety
 
 - MacBook on its charger, on a hard flat surface, vents clear. Never in a bag or on a bed.
 - Stay nearby for the 15 minutes. If it gets very hot, open the lid and press Ctrl-C.
+- Have paper and a pen: with the lid closed the keyboard is under it.
 
 ### Steps
 
 1. Stream running as in test 1 (HEVC, 1280x800@90), WoW in the game world, overlay on Detailed.
    No external display or dummy plug attached.
 2. On the Mac: `sudo phase0/test2-lid/lid_closed_test.sh`
-   Read the plan it prints, type `yes`. Write down the overlay line 1 and 2 (lid open).
+   Read the plan it prints, type `yes`. Write down on paper the overlay lines 1 and 2 (lid open).
 3. Press Enter, close the lid within 60 s. Leave it closed for 15 minutes. Watch the Deck.
-4. When it beeps (time over), read the Deck overlay and answer the prompts **before** opening the
-   lid. Then open the lid and press Enter. The script restores the setting and prints a summary.
+4. When it beeps (time over), with the lid **still closed**, write on paper what the Deck overlay
+   shows (line 1, received / decoded / presented fps, lost) and whether the picture kept updating.
+   Then open the lid: that ends the measurement window. Type your notes into the prompts. The
+   script restores the setting and prints a summary.
 5. Evidence: `~/deckwire-phase0/test2/<time>-disablesleep/` (`summary.txt` first).
 
 ### Pass / fail
 
 | Result | Condition over the 15 minutes with the lid closed |
 |---|---|
-| **PASS** | No Sleep or DarkWake lines in the window, the picture kept updating, received fps within 3 fps of the lid-open reading, thermal pressure never above 1 (moderate) |
-| **PASS with heat** | As PASS, but pressure reached 2 (heavy) or the CPU speed limit dropped: works, note it for Phase 3 |
-| **FAIL** | The Mac slept, the stream froze or dropped, the virtual display disappeared (display count fell), or fps collapsed |
+| **PASS** | No Sleep or DarkWake lines in the window, the Punktfunk virtual display online in every lid-closed sample, the picture kept updating, received fps within 3 fps of the lid-open reading, thermal pressure never above 1 (moderate) |
+| **PASS with heat** | As PASS, but thermal pressure reached 2 (heavy) or more: works, note it for Phase 3 |
+| **FAIL** | The Mac slept, the stream froze or dropped, the **virtual display** went offline, or fps collapsed |
+
+The total number of displays drops when the lid closes (the built-in panel goes offline). That is
+expected and is not a fail.
 
 ### Fallback: dummy-plug variant
 
@@ -214,7 +239,10 @@ sudo deck-plugin/bin/deckwire-gadget down
 ```
 
 `up` stays in the foreground until Ctrl-C: run it in one Konsole tab and everything else in a
-second tab. With `--net` (the default) the Deck takes **10.77.90.1** and serves DHCP, and the Mac
+second tab. Closing that Konsole tab also stops it cleanly. `up` refuses (exit 1) while the
+deckwire Decky plugin or another `up` owns the cable: turn the plugin's cable/controller use off
+(or run `down`) first; `status --json` shows the current `owner`. If `down` cannot stop the owner
+within 10 s it exits 1 and leaves the gadget alone. With `--net` (the default) the Deck takes **10.77.90.1** and serves DHCP, and the Mac
 should get **10.77.90.2**. The neutral identity is USB id `1d6b:0104`. Without `--grab` the Deck's
 controls are not taken, which is right for enumeration and speed tests.
 
@@ -236,13 +264,19 @@ About 4 minutes per run. If macOS asks whether Python may accept incoming connec
 
 0. Cable unplugged, on the Mac: `phase0/test3-gadget/mac_usb_check.sh baseline`
 1. Plug the USB 3 cable in. If macOS asks "Allow accessory to connect?", click **Allow** (note that
-   it asked).
+   it asked). macOS may ask **again for every new identity or function set** (each row below);
+   unanswered, the device never enumerates, so watch for the prompt on every row. When the
+   keyboard function first appears, macOS will probably open **Keyboard Setup Assistant**: close it
+   (or follow it; either is fine) and note that it appeared.
 2. For each row of the matrix below, in order:
    - Deck tab 1: `sudo deck-plugin/bin/deckwire-gadget up <flags>`
    - Deck tab 2: `sudo deck-plugin/bin/deckwire-gadget status` and
      `sudo phase0/test3-gadget/deck_snapshot.sh <label>`
    - Mac: `phase0/test3-gadget/mac_usb_check.sh <label> --deck-ip 10.77.90.1`
-     (add `--vid 0x1d6b` for neutral rows)
+     (add `--vid 0x1d6b` for neutral rows). It waits up to 20 s for DHCP. If the summary says an
+     interface has only a 169.254 address, DHCP has not finished: wait 10 s and run it again before
+     calling the network missing. If `gc_list` shows no controller, check the HID section of the
+     summary for a gamepad interface and run it again before calling the controller missing.
    - Rows with `ncm`: Deck tab 2: `python3 phase0/test3-gadget/nettest.py server`;
      Mac: `python3 phase0/test3-gadget/nettest.py client 10.77.90.1 --client-name mac --server-name deck --label <label> --json ~/deckwire-phase0/test3/nettest-<label>.json`
    - Write down: speed from `status`, USBSpeed from the Mac summary, controller seen (yes/no,
@@ -262,7 +296,8 @@ About 4 minutes per run. If macOS asks whether Python may accept incoming connec
 
 Finish with one run of the full set with `--grab` (`up --functions ncm,dualsense,mousekbd --speed
 <best> --grab`) and check on the Mac that buttons and sticks work (e.g. a game, or the Steam
-controller test) and the trackpad moves the pointer in mouse mode. Hold ⋯ for 2 s to stop.
+controller test) and the trackpad moves the pointer in mouse mode (in mouse mode the back paddles
+stay controller buttons by default). Hold ⋯ for 2 s to stop.
 
 3. **Power** (during row 6, or while a Punktfunk stream runs over the cable): on the Deck,
    `phase0/test3-gadget/deck_power_log.sh --label all-best` for 15 minutes. It logs
@@ -301,22 +336,32 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
    Optional real content: record WoW with macOS screen recording, then
    `ffmpeg -i capture.mov -an -frames:v 180 -vf "scale=1280:800:flags=lanczos:out_range=full,format=yuv420p" -color_range pc -f yuv4mpegpipe wow.y4m`
    (ffmpeg from Homebrew or elsewhere; any 8-bit 4:2:0 y4m works).
-2. Build: `phase0/test4-pyrowave/mac/build.sh` (clang++ only; compiles the upstream
-   `metal/` sources from `deckwire/.upstream/pyrowave` in place).
+2. Build: `phase0/test4-pyrowave/mac/build.sh` (clang++ only). It copies upstream `metal/` from
+   `deckwire/.upstream/pyrowave` into `mac/build/`, applies the rate-control clamp the Mac host
+   ships (`deckwire/mac-host/patches/0002`: without it the encoder can overshoot the byte budget
+   and its GPU packer can write past its buffer), and builds `pw_metal_bench`. The bench prints
+   and records which encoder it runs (`encoder_variant` in `manifest.json` / `summary.json`).
 3. **GPU idle run.** Quit WoW and other GPU-heavy apps, then:
    `phase0/test4-pyrowave/mac/pw_metal_bench ~/deckwire-phase0/test4/clip.y4m --out ~/deckwire-phase0/test4/metal-idle --label idle`
    About 2 minutes. For each bitrate it (a) encodes every clip frame from an NV12 full-range
    IOSurface (the format ScreenCaptureKit delivers), writes `metal_<N>mbps.pwv1`, decodes each frame
    back on the Mac with the Metal decoder and prints a PSNR (a self-check only), then (b) times 900
-   frames after 60 warm-up frames, paced at 90 fps and back to back. It prints the GPU
-   utilisation it saw before starting (if macOS reports it).
+   frames after 60 warm-up frames, paced at 90 fps and back to back, with each frame's GPU time.
+   Every frame's size is read from the encoder before packetizing: frames over budget are counted,
+   and a frame that ran past the GPU buffer stops the run with an "encoder overshoot" error (that
+   is a FAIL result, not a broken kit). At the end it runs one separate short pass with per-pass
+   GPU timestamps (`--no-pass-report` skips it). It prints the GPU utilisation it saw before
+   starting (if macOS reports it).
 4. **Contended run.** WoW in the game world (frame limit 90), then the same command with
    `--out ~/deckwire-phase0/test4/metal-wow --label wow-running`.
 5. Structure check, on the Mac:
    `python3 phase0/test4-pyrowave/pwv1_tool.py inspect ~/deckwire-phase0/test4/metal-idle/metal_150mbps.pwv1 --budget 208332 --deep`
    must end `RESULT OK`.
-6. Write down from the final table: median, p99 and max per bitrate and mode, the GPU ms, the
-   self-check PSNR, and whether any frame went over budget.
+6. Write down from the final table: for each bitrate and mode the `total ms` median, p99 and max,
+   the GPU ms, and the `over budget` count; and the self-check PSNR.
+7. Optional, to see the bug the clamp fixes: `UNPATCHED=1 phase0/test4-pyrowave/mac/build.sh`, then
+   run `phase0/test4-pyrowave/mac/pw_metal_bench_unpatched` with `--out ~/deckwire-phase0/test4/metal-unpatched --label unpatched`.
+   Over-budget frames or an overshoot stop there are evidence for the patch, not a test-4 fail.
 
 ### Deck half
 
@@ -349,7 +394,9 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
    `pyrowave-decode`, encodes the same clip at the same budget with upstream `pyrowave-encode` (the
    Vulkan reference), decodes that, computes PSNR (Y, Cb, Cr and 6:1:1 weighted) of both against
    the source, and prints a verdict table. Logs, decoded y4m files and `compare.json` go to
-   `compare-idle/`.
+   `compare-idle/`. It also prints a structure check of the Vulkan reference stream: stock upstream
+   Vulkan has the same rate-control overshoot the Mac clamp fixes, so a reference frame over budget
+   is worth noting but does not fail the Metal stream.
 5. Look at the pictures:
    `python3 phase0/test4-pyrowave/pwv1_tool.py snapshot ~/deckwire-phase0/test4/compare-idle/metal_150mbps_decoded.y4m --frame 45 -o ~/deckwire-phase0/test4/metal150.png`
    and the same for `vulkan_150mbps_decoded.y4m` and `clip.y4m`; open them in Gwenview. Check text
@@ -359,7 +406,7 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
 
 | Result | Condition |
 |---|---|
-| **PASS** | On the Deck, at every bitrate: decodes without error, right frame count, looks right, weighted PSNR no more than **0.5 dB** below the Vulkan reference (and worst frame no more than 1.0 dB below); on the Mac: no frame over budget, and at 150 Mbit/s **paced p99 at most 3 ms idle and at most 5 ms with WoW running** (a 90 Hz frame is 11.1 ms) |
+| **PASS** | On the Deck, at every bitrate: decodes without error, right frame count, looks right, weighted PSNR no more than **0.5 dB** below the Vulkan reference (and worst frame no more than 1.0 dB below); on the Mac (patched build): no frame over budget and no overshoot stop, and in the final table's **`total ms` p99 column, `paced` row, 150 Mbit/s**: at most 3 ms idle and at most 5 ms with WoW running (a 90 Hz frame is 11.1 ms) |
 | **FAIL (interop)** | Decode errors, wrong frames, visible corruption, or PSNR clearly below the reference |
 | **FAIL (speed)** | Correct output, but the timing limits above are exceeded |
 
@@ -394,10 +441,10 @@ Copy into `../STATUS.md` ("Phase 0 results"). Result is one of pass, partial, fa
 ```
 | Test | Result | Date | Notes |
 |---|---|---|---|
-| 1. Virtual display at 90 Hz | | | vsync CA/CV __/__ Hz, capture __ fps, Deck received/presented __/__; 120: __; 1b: __; 1c: __ |
-| 2. Lid closed | | | disablesleep: slept? __, fps open/closed __/__, max thermal pressure __; dummy variant: __ |
+| 1. Virtual display at 90 Hz | | | CADisplayLink __ Hz (CVDisplayLink __, info), capture __ fps, Deck received/presented __/__; 120: __; 1b: __; 1c: __ |
+| 2. Lid closed | | | disablesleep: slept? __, virtual display stayed online __, fps open/closed __/__, max thermal pressure __; SleepDisabled restored __; dummy variant: __ |
 | 3. Network + controller on one gadget, link speed | | | identity __, controller seen __, Mac got 10.77.90.2 __, link __ (USBSpeed __); Mac->Deck UDP frames clean to __, TCP __/__ Mbit/s (Mac->Deck/Deck->Mac); power: __ |
-| 4. PyroWave Metal round trip and timing | | | decodes __, PSNR W Metal/Vulkan at 150: __/__ dB; paced p99 at 150: idle __ ms, WoW __ ms; self-check Y __ dB |
+| 4. PyroWave Metal round trip and timing | | | encoder patched (0002); decodes __, PSNR W Metal/Vulkan at 150: __/__ dB; total ms p99 paced at 150: idle __, WoW __; GPU ms __; over budget __; self-check Y __ dB |
 ```
 
 Keep the evidence folders: `~/deckwire-phase0/test1..4` from both machines.
@@ -421,7 +468,13 @@ Keep the evidence folders: `~/deckwire-phase0/test1..4` from both machines.
   PNG output against ffmpeg's rendering.
 - The ffmpeg conversion command above, with ffmpeg 6.1.
 - Shell scripts: `bash -n` and shellcheck clean. The macOS scripts target bash 3.2 by review
-  only (no bash 3.2 was available).
+  only (no bash 3.2 was available). The lid script was run end to end against stub macOS
+  commands, with `ioreg` output in its real tree-drawing format; the lid parser was checked on
+  lines with and without the `|` prefix.
+- `mac/patch_metal.py`: the patched `pyrowave_msl.h` differs from upstream by exactly the lines in
+  `mac-host/patches/0002`; it refuses a missing, repeated or already-applied anchor; the stock
+  copy is byte-identical to upstream.
 - Swift files: **not compiled or even parsed** (no Swift toolchain was usable). Objective-C++
-  harness: parsed and type-checked with clang against hand-written stub headers, which checks the
-  harness's own code but not that the Apple API calls match the real SDK.
+  harness: parsed and type-checked with clang (both with and without the bench hook) against
+  hand-written stub headers, which checks the harness's own code but not that the Apple API calls
+  match the real SDK.

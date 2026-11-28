@@ -288,7 +288,8 @@ class Y4M(object):
                 self.chroma = p[1:]
             elif p == "XCOLORRANGE=FULL":
                 self.full_range = True
-        if not self.chroma.startswith("420") or self.chroma.startswith("420p"):
+        high_depth = self.chroma.startswith("420p") and self.chroma[4:5].isdigit()  # 420p10 etc.; 420paldv is 8-bit
+        if not self.chroma.startswith("420") or high_depth:
             raise ValueError("%s: only 8-bit 4:2:0 y4m is supported (got C%s)" % (path, self.chroma))
         self.ysize = self.width * self.height
         self.csize = (self.width // 2) * (self.height // 2)
@@ -486,6 +487,12 @@ def cmd_compare(args):
         vk_file = os.path.join(out_dir, "vulkan_%s.pwv1" % tag)
         rc, _ = run([enc, src, vk_file, str(budget)], os.path.join(out_dir, "vulkan_%s_encode.log" % tag))
         r["vulkan_encode_rc"] = rc
+        if rc == 0:
+            # Stock upstream Vulkan has the same rate-control overshoot as stock Metal
+            # (deckwire mac-host patch 0002). Informational: it does not fail the Metal stream.
+            ns = argparse.Namespace(file=vk_file, budget=budget, deep=False, json=None)
+            print("Vulkan reference stream:")
+            r["vulkan_inspect_ok"] = cmd_inspect(ns) == 0
         vk_dec = os.path.join(out_dir, "vulkan_%s_decoded.y4m" % tag)
         rc, _ = run([dec, vk_file, vk_dec], os.path.join(out_dir, "vulkan_%s_decode.log" % tag))
         r["vulkan_decode_rc"] = rc

@@ -10,11 +10,17 @@
 //      the source (PSNR). That is a self-check only: the real test is the Deck decode.
 //   2. Timing runs: encodes N frames (cycling through the source) after a warm-up, both
 //      "paced" (one frame per 1/fps, like a real stream) and "burst" (back to back), and
-//      reports per-frame latency: min / median / p95 / p99 / max.
+//      reports per-frame latency: min / median / p95 / p99 / max, plus the GPU time of each
+//      encode from upstream's bench hook. Per-pass GPU timestamps stay OFF during these runs;
+//      they are collected in one separate run at the very end (--no-pass-report skips it).
+//   Every frame's size is read from the encoder's block metadata BEFORE packetize(), so a
+//   budget overshoot is counted, and one that ran past the GPU buffer stops the run instead
+//   of packetizing out-of-bounds memory.
 //
-// Build: ./build.sh  (clang++ from the Xcode Command Line Tools; compiles upstream metal/
-// sources from deckwire/.upstream/pyrowave, commit a32b05e, MIT, Copyright (c) 2026
-// Hans-Kristian Arntzen). Run ./pw_metal_bench --help.
+// Build: ./build.sh  (clang++ from the Xcode Command Line Tools). It copies upstream metal/
+// (deckwire/.upstream/pyrowave, commit a32b05e, MIT, Copyright (c) 2026 Hans-Kristian
+// Arntzen) into build/, applies the same RDO-saving clamp the Mac host ships (mac-host patch
+// 0002) unless UNPATCHED=1, and records which variant was built. Run ./pw_metal_bench --help.
 //
 // API usage notes, checked against metal/pyrowave_metal.h and metal/pyrowave_encoder.mm:
 //   - Metal objects cross the C ABI as void *; under ARC we pass (__bridge void *).

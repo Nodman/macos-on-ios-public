@@ -76,6 +76,17 @@ ioreg -a -r -c IOHIDDevice -l > "$dir/ioreg_hid.plist" 2>/dev/null
 run hidutil.txt hidutil list
 
 # --- Network -----------------------------------------------------------------
+if [ -n "$deck_ip" ]; then
+	# DHCP from the Deck can take a few seconds after the gadget appears; until then macOS
+	# shows a 169.254 link-local address. Wait up to 20 s for an address in the Deck's subnet.
+	prefix="${deck_ip%.*}."
+	waited=0
+	while [ "$waited" -lt 20 ] && ! ifconfig | grep -qF "inet $prefix"; do
+		[ "$waited" -eq 0 ] && echo "waiting up to 20 s for a DHCP address in ${prefix}0/24 ..."
+		sleep 1
+		waited=$((waited + 1))
+	done
+fi
 run net_hardwareports.txt networksetup -listallhardwareports
 run net_serviceorder.txt networksetup -listnetworkserviceorder
 run net_ifconfig.txt ifconfig -a
@@ -93,7 +104,7 @@ for i in $(ifconfig -l); do
 	esac
 done
 if [ -n "$deck_ip" ]; then
-	run net_ping.txt ping -c 10 -i 0.2 "$deck_ip"
+	run net_ping.txt ping -c 10 -i 1 "$deck_ip"
 	run net_route_to_deck.txt route -n get "$deck_ip"
 fi
 baseline=""
@@ -218,6 +229,15 @@ if baseline and os.path.isdir(baseline) and os.path.realpath(baseline) != os.pat
         print("  (baseline has no interface list)")
 else:
     print("  no baseline run found (run with LABEL=baseline, cable unplugged, first)")
+ifc = open(os.path.join(d, "net_ifconfig.txt")).read()
+cur = None
+for line in ifc.splitlines():
+    m = re.match(r"^(\w+): flags", line)
+    if m:
+        cur = m.group(1)
+    elif cur and re.search(r"inet 169\.254\.", line):
+        print("  %s has only a link-local 169.254 address: DHCP has not finished (or failed)."
+              " Wait 10 s and run this again before calling the network missing." % cur)
 dhcp = open(os.path.join(d, "net_dhcp.txt")).read()
 for block in dhcp.split("== ")[1:]:
     lines = block.splitlines()
@@ -243,9 +263,10 @@ if os.path.exists(gcj):
         print("  controller: %s [%s] DualSense profile: %s" % (c.get("vendor_name"), c.get("product_category"),
                                                                c.get("dualsense")))
     if not g.get("controllers"):
-        print("  no game controllers")
-    print("  mice: %s" % ", ".join("%s [%s]" % (m.get("vendor_name"), m.get("product_category"))
-                                  for m in g.get("mice", [])) or "  mice: none")
+        print("  no game controllers. Before concluding 'controller missing', check the HID section")
+        print("  above for a gamepad interface and run gc_list again: discovery can be slow.")
+    mice = ", ".join("%s [%s]" % (m.get("vendor_name"), m.get("product_category")) for m in g.get("mice", []))
+    print("  mice: %s" % (mice or "none"))
 else:
     print("  " + open(os.path.join(d, "gc_list.txt")).read().strip())
 PY

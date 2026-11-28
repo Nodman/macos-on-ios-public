@@ -8,7 +8,7 @@ Nothing below is device-verified unless it says so.
 
 | Component | Level | Notes |
 |---|---|---|
-| Phase 0 test kit | written | Python tools, Deck scripts and the upstream Vulkan build ran in a Linux container. Vulkan encode works on a software GPU; decode crashes there, so no round trip was measured. macOS tools not compiled or run. |
+| Phase 0 test kit | written | Python tools, Deck scripts and the upstream Vulkan build ran in a Linux container. Vulkan encode works on a software GPU; decode crashes there, so no round trip was measured. macOS tools not compiled or run; an independent read-through found 16 defects (wrong measurements, false passes and fails), all fixed. |
 | Deck plugin: composite gadget | unit-tested | Network + DualSense + mouse/keyboard on one gadget; build and teardown tested against a fake configfs. Start, stop, crash and signal paths tested after an independent review found nine defects, all fixed. USB 3 speed in device mode and macOS acceptance not run. |
 | Deck plugin: trackpad mouse | unit-tested | Pure logic and the daemon loop tested with stubs; feel not tried on a device. |
 | Deck plugin: USB network bring-up | unit-tested | DHCP exchange tested, socket path tested on loopback; NetworkManager and macOS DHCP not run. |

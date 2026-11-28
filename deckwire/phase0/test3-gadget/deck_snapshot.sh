@@ -11,6 +11,7 @@
 #
 # Records into OUT/<time>-<LABEL>-deck/:
 #   gadget_status.txt   deckwire-gadget status (negotiated speed, addresses)
+#   gadget_status.json  deckwire-gadget status --json (includes the owner)
 #   udc.txt             /sys/class/udc/*: state, current_speed, maximum_speed, ...
 #   configfs.txt        the gadget as configured in /sys/kernel/config/usb_gadget
 #   net.txt             ip addr / link statistics / routes
@@ -42,6 +43,8 @@ mkdir -p "$dir" || exit 1
 gadget="${DECKWIRE_GADGET:-$here/../../deck-plugin/bin/deckwire-gadget}"
 if [ -x "$gadget" ]; then
 	{ echo "\$ $gadget status"; "$gadget" status 2>&1; echo "(exit $?)"; } > "$dir/gadget_status.txt"
+	# --json includes the "owner" field (which process holds the cable: the plugin or an `up`)
+	"$gadget" status --json > "$dir/gadget_status.json" 2>&1
 else
 	echo "deckwire-gadget not found at $gadget (set DECKWIRE_GADGET)" > "$dir/gadget_status.txt"
 fi
