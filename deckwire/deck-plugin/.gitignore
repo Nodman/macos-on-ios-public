@@ -1,0 +1,7 @@
+__pycache__/
+node_modules/
+dist/
+out/
+.DS_Store
+BACKLOG.md
+.pytest_cache/

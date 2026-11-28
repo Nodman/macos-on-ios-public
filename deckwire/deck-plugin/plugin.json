@@ -1,0 +1,17 @@
+{
+  "name": "deckwire",
+  "author": "deckwire contributors; based on Deck as Controller by jmedina21",
+  "flags": [
+    "root"
+  ],
+  "api_version": 1,
+  "publish": {
+    "tags": [
+      "controller",
+      "usb",
+      "root"
+    ],
+    "description": "Use your Steam Deck as a wired controller, mouse and network link for a Mac over one USB-C cable.",
+    "image": ""
+  }
+}

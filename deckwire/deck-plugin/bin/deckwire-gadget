@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""deckwire-gadget: the deckwire USB gadget from a root shell, without Decky (Desktop Mode).
+
+  deckwire-gadget up [--functions ncm,dualsense,mousekbd] [--speed super-speed-plus]
+                     [--identity sony|neutral] [--net | --no-net] [--grab] [--pad-mode MODE]
+  deckwire-gadget down
+  deckwire-gadget status [--json]
+
+`up` builds and binds the gadget (and with --net, the default, gives the USB network
+interface its address and serves DHCP to the Mac), then stays in the foreground until
+Ctrl-C, SIGTERM or `deckwire-gadget down`, and removes everything when it ends. It never
+takes the Deck's controller unless --grab is given, so gadget-only runs (enumeration and
+link-speed tests) leave the Deck's controls alone. With --grab it runs the full daemon:
+the Deck controller drives the DualSense and mouse functions while a computer is attached
+(hold ⋯ for 2 seconds to stop, as in the plugin).
+
+`down` stops a running `up` and removes whatever is left (gadget, network config), and
+gives the controller back to Steam. `status` prints the link state.
+
+Exit codes: 0 ok, 1 failed, 2 bad arguments.
+"""
+import argparse
+import json
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "py_modules"))
+
+from sdcd import gadget as gadget_mod  # noqa: E402
+from sdcd import wired  # noqa: E402
+from sdcd.options import DEFAULT_OPTIONS  # noqa: E402
+from sdcd.pointer import MODES  # noqa: E402
+from sdcd.profiles import get_profile, profile_list  # noqa: E402
+
+PID_FILE = os.path.join(wired.STATE_DIR, "gadget.pid")
+SETTINGS_DIR = os.path.join(wired.STATE_DIR, "settings")
+log = logging.getLogger("deckwire-gadget")
+
+
+def _functions(value: str) -> str:
+    try:
+        return ",".join(gadget_mod.parse_functions(value))
+    except gadget_mod.GadgetError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(prog="deckwire-gadget", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="command", required=True)
+    up = sub.add_parser("up", help="build the gadget and serve it until stopped")
+    up.add_argument("--functions", type=_functions, default=DEFAULT_OPTIONS["usb_functions"],
+                    help="any of ncm,dualsense,mousekbd (default: all three)")
+    up.add_argument("--speed", choices=tuple(gadget_mod.SPEEDS), default=gadget_mod.DEFAULT_SPEED,
+                    help="max_speed of the gadget (default: %(default)s; SuperSpeed on the Deck is unverified)")
+    up.add_argument("--identity", choices=gadget_mod.IDENTITIES, default=gadget_mod.DEFAULT_IDENTITY,
+                    help="sony: the DualSense's VID/PID (as Deck as Controller); "
+                         "neutral: 1d6b:0104 (default: %(default)s)")
+    up.add_argument("--net", dest="net", action="store_true", default=True,
+                    help="configure the USB network interface and serve DHCP to the Mac (default)")
+    up.add_argument("--no-net", dest="net", action="store_false",
+                    help="leave the network interface unconfigured")
+    up.add_argument("--grab", action="store_true",
+                    help="take the Deck controller while a computer is attached")
+    up.add_argument("--pad-mode", choices=MODES, default=DEFAULT_OPTIONS["pad_mode"],
+                    help="with --grab: trackpads as the DualSense touchpad or as a mouse")
+    up.add_argument("--profile", choices=[x["id"] for x in profile_list() if x["usb"]],
+                    default=DEFAULT_OPTIONS["profile"], help="DualSense type (default: %(default)s)")
+    sub.add_parser("down", help="stop `up` and remove the gadget and its network setup")
+    st = sub.add_parser("status", help="show the gadget and link state")
+    st.add_argument("--json", action="store_true", help="print JSON")
+    return p.parse_args(argv)
+
+
+def _alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _running_pid() -> int | None:
+    try:
+        with open(PID_FILE) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    return pid if _alive(pid) else None
+
+
+def _write_pid():
+    os.makedirs(os.path.dirname(PID_FILE), exist_ok=True)
+    with open(PID_FILE, "w") as f:
+        f.write(str(os.getpid()))
+
+
+def _remove_pid():
+    try:
+        os.remove(PID_FILE)
+    except OSError:
+        pass
+
+
+def _bt_mac() -> bytes:
+    try:
+        with open("/sys/class/bluetooth/hci0/address") as f:
+            return bytes.fromhex(f.read().strip().replace(":", ""))
+    except (OSError, ValueError):
+        return bytes(6)
+
+
+def cmd_up(args) -> int:
+    if os.geteuid() != 0:
+        print("deckwire-gadget: run as root (sudo)", file=sys.stderr)
+        return 1
+    pid = _running_pid()
+    if pid:
+        print(f"deckwire-gadget: already up (pid {pid}); run `deckwire-gadget down` first",
+              file=sys.stderr)
+        return 1
+    options = {**DEFAULT_OPTIONS, "connection": "usb", "profile": args.profile,
+               "usb_functions": args.functions, "usb_speed": args.speed,
+               "usb_identity": args.identity, "usb_net": args.net, "pad_mode": args.pad_mode}
+    _write_pid()
+    try:
+        if args.grab:
+            return _up_with_controller(options)
+        return _up_gadget_only(options)
+    finally:
+        _remove_pid()
+
+
+def _up_gadget_only(options: dict) -> int:
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    try:
+        spec = wired.spec_from_options(options, get_profile(options["profile"]), _bt_mac())
+    except gadget_mod.GadgetError as e:
+        print(f"deckwire-gadget: {e}", file=sys.stderr)
+        return 2
+    stack = wired.WiredStack(spec, net=options["usb_net"])
+    try:
+        stack.start()
+    except (RuntimeError, OSError) as e:
+        print(f"deckwire-gadget: {e}", file=sys.stderr)
+        return 1
+    try:
+        print(json.dumps(stack.status()), flush=True)
+        log.info("up; Ctrl-C or `deckwire-gadget down` to stop")
+        last = None
+        while not stop.wait(0.5):
+            stack.poll()
+            if not stack.gadget.exists():
+                log.info("the gadget was removed")
+                break
+            status = stack.status()
+            if status != last:
+                stack.write_state()
+                if last is not None:
+                    print(json.dumps(status), flush=True)
+                last = status
+    finally:
+        stack.stop()
+    return 0
+
+
+def _up_with_controller(options: dict) -> int:
+    try:
+        from sdcd.daemon import Daemon
+    except ModuleNotFoundError as e:
+        print(f"deckwire-gadget: --grab needs the system Python's {e.name!r} module", file=sys.stderr)
+        return 1
+    daemon = Daemon(SETTINGS_DIR, options, commands=False, grab=True)
+    daemon.run()  # prints state events as JSON lines; returns when stopped
+    return 1 if daemon.stop_reason.startswith("error") else 0
+
+
+def cmd_down(_args) -> int:
+    if os.geteuid() != 0:
+        print("deckwire-gadget: run as root (sudo)", file=sys.stderr)
+        return 1
+    pid = _running_pid()
+    if pid is None:
+        state = wired.read_state() or {}
+        if _alive(state.get("pid")):
+            pid = int(state["pid"])  # the Decky plugin's daemon
+    if pid:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+        else:
+            print(f"deckwire-gadget: pid {pid} didn't stop", file=sys.stderr)
+    from sdcd import deck
+    deck.rebind_all()
+    wired.restore()
+    _remove_pid()
+    return 0
+
+
+def link_status() -> dict:
+    """What sysfs says now, plus what the running owner last wrote (the DHCP lease)."""
+    g = gadget_mod.Gadget()
+    udc = g.bound_udc() if g.exists() else ""
+    state = wired.read_state() or {}
+    owner = state.get("pid")
+    alive = _alive(owner)
+    net = state.get("net") if alive else None
+    if net and net.get("ifname"):
+        try:
+            with open(f"/sys/class/net/{net['ifname']}/carrier") as f:
+                net = {**net, "up": f.read().strip() == "1"}
+        except OSError:
+            net = {**net, "up": False}
+    return {"gadget": g.exists(), "functions": g.linked_functions(), "udc": udc or None,
+            "udc_state": gadget_mod.udc_attr(udc, "state"),
+            "speed": gadget_mod.udc_attr(udc, "current_speed"),
+            "max_speed": _read(os.path.join(g.root, "max_speed")) if g.exists() else None,
+            "udc_max_speed": gadget_mod.udc_attr(gadget_mod.udc_name(), "maximum_speed"),
+            "ncm_ifname": g.ncm_ifname() if g.exists() else None,
+            "net": net, "owner_pid": owner if alive else None,
+            "usb_mode": gadget_mod.udc_name() is not None}
+
+
+def _read(path: str) -> str | None:
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def cmd_status(args) -> int:
+    s = link_status()
+    if args.json:
+        print(json.dumps(s, indent=2))
+        return 0
+    if not s["usb_mode"]:
+        print("USB mode: off (no USB device controller; set USB Dual Role Device to DRD)")
+    if not s["gadget"]:
+        print("gadget: not present")
+        return 0
+    print(f"gadget: {', '.join(s['functions']) or 'no functions'}; bound to {s['udc'] or 'nothing'}")
+    print(f"host: {s['udc_state'] or 'unknown'}")
+    print(f"speed: {s['speed'] or 'unknown'} (asked for {s['max_speed']}, "
+          f"controller can do {s['udc_max_speed'] or 'unknown'})")
+    net = s["net"]
+    if net:
+        print(f"network: {net.get('ifname')} {'up' if net.get('up') else 'down'}; "
+              f"Deck {net.get('deck_ip')}, Mac {net.get('mac_ip')} "
+              f"({'leased to ' + net['client_mac'] if net.get('leased') else 'not leased yet'})")
+    elif s["ncm_ifname"]:
+        print(f"network: {s['ncm_ifname']} (not configured by deckwire)")
+    return 0
+
+
+def main(argv=None) -> int:
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(name)s: %(message)s")
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    return {"up": cmd_up, "down": cmd_down, "status": cmd_status}[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

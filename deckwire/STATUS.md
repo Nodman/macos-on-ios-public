@@ -9,9 +9,10 @@ Nothing below is device-verified unless it says so.
 | Component | Level | Notes |
 |---|---|---|
 | Phase 0 test kit | — | |
-| Deck plugin: composite gadget | — | |
-| Deck plugin: trackpad mouse | — | |
-| Deck plugin: USB network bring-up | — | |
+| Deck plugin: composite gadget | unit-tested | Network + DualSense + mouse/keyboard on one gadget; build and teardown tested against a fake configfs. USB 3 speed in device mode and macOS acceptance not run. |
+| Deck plugin: trackpad mouse | unit-tested | Pure logic and the daemon loop tested with stubs; feel not tried on a device. |
+| Deck plugin: USB network bring-up | unit-tested | DHCP exchange tested, socket path tested on loopback; NetworkManager and macOS DHCP not run. |
+| Deck plugin: panel | type-checked | `tsc --skipLibCheck` and the rollup build pass. |
 | Mac host: PyroWave Metal encoder backend | — | |
 
 ## Phase 0 results (fill in from the real hardware)
