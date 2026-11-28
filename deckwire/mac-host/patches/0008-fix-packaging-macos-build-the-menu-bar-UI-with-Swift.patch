@@ -1,33 +1,29 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: deckwire <deckwire@localhost>
-Date: Sat, 28 Nov 2026 17:18:26 +0000
+Date: Sat, 28 Nov 2026 17:24:39 +0000
 Subject: [PATCH 8/9] fix(packaging/macos): build the menu bar UI with Swift
  6.3
 
 Xcode 26.6 (Swift 6.3.3) stops the HostUI build in Reopen.afterExit:
-the `+` concatenation of the reopen script reads as a value of type
-`(Bool) -> String`, so the argv array no longer type-checks and
-bundle.sh fails. Joining the two parts as an array of strings builds
-the same script with no operator to resolve.
+in the untyped argv literal, `app.path` resolves to the method
+`path(percentEncoded:)` instead of the String property, and bundle.sh
+fails. Typing the argument array as [String] picks the property.
 ---
- .../macos/HostUI/Sources/PunktfunkHostUI/System.swift      | 7 +++++--
- 1 file changed, 5 insertions(+), 2 deletions(-)
+ packaging/macos/HostUI/Sources/PunktfunkHostUI/System.swift | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/packaging/macos/HostUI/Sources/PunktfunkHostUI/System.swift b/packaging/macos/HostUI/Sources/PunktfunkHostUI/System.swift
-index 33291d3..a02e6f3 100644
+index 33291d3..9e06201 100644
 --- a/packaging/macos/HostUI/Sources/PunktfunkHostUI/System.swift
 +++ b/packaging/macos/HostUI/Sources/PunktfunkHostUI/System.swift
-@@ -114,8 +114,11 @@ enum Reopen {
-     static func afterExit(_ app: URL) {
-         // Its own session: a launchd bootout ends the job's process group, and this outlives it.
-         let pid = getpid()
--        let script = "i=0; while kill -0 \(pid) 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; "
--            + "kill -0 \(pid) 2>/dev/null || exec /usr/bin/open \"$0\""
-+        // Joined, not `+`: Swift 6.3 (Xcode 26.6) read the `+` form as `(Bool) -> String`.
-+        let script: String = [
-+            "i=0; while kill -0 \(pid) 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; ",
-+            "kill -0 \(pid) 2>/dev/null || exec /usr/bin/open \"$0\"",
-+        ].joined()
-         var attr: posix_spawnattr_t?
+@@ -120,7 +120,9 @@ enum Reopen {
          posix_spawnattr_init(&attr)
          defer { posix_spawnattr_destroy(&attr) }
+         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
+-        let argv = ["/bin/sh", "-c", script, app.path].map { strdup($0) } + [nil]
++        // Typed: untyped, Swift 6.3 resolves `app.path` to `path(percentEncoded:)` and fails.
++        let args: [String] = ["/bin/sh", "-c", script, app.path]
++        let argv = args.map { strdup($0) } + [nil]
+         defer { argv.forEach { free($0) } }
+         var child: pid_t = 0
+         posix_spawn(&child, "/bin/sh", nil, &attr, argv, environ)
