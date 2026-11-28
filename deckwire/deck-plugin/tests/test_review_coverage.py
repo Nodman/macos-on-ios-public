@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from fakes import OtherOwner, raw_report
+from fakes import OtherOwner
 from rig import Rig, wait_for
 from sdcd import mousekbd, usb, wired
 from sdcd.mousekbd import MouseKeyboard

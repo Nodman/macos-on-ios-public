@@ -147,6 +147,49 @@ def test_stack_start_order_and_status(stack_env):
     assert changes
 
 
+def test_stack_preloads_get_report_answers_right_after_binding(stack_env):
+    """Hosts read the DualSense's feature reports while enumerating; f_hid answers zeros after
+    2.5 s unless they were loaded (Linux's hid-playstation then rejects the controller: seen
+    with dummy_hcd). Loaded by the stack itself, so `deckwire-gadget up` does it too."""
+    fs, _, _, _, make, _ = stack_env
+    order = []
+    stack, _ = make()
+    real_preload = stack.preload
+    stack.preload = lambda fd, reports: (order.append(("preload", len(fs.log))),
+                                         real_preload(fd, reports))
+    stack.start()
+    ds = os.path.basename(stack.gadget.hidg_path("dualsense"))
+    mk = os.path.basename(stack.gadget.hidg_path("mousekbd"))
+    assert fs.preloaded[ds] == {rid: EDGE.feature_report(rid, bytes(6)) for rid in (0x05, 0x09, 0x20)}
+    assert fs.preloaded[mk] == {0x10: bytes([0x10]) + bytes(9), 0x11: bytes([0x11]) + bytes(8)}
+    bind = next(i for i, e in enumerate(fs.log) if e[:2] == ("write", "deckwire/UDC"))
+    assert order and all(at > bind for _, at in order)
+
+
+def test_stack_refuses_a_kernel_without_get_report_preloading(stack_env):
+    fs, _, _, nm_dir, make, _ = stack_env
+    stack, _ = make()
+
+    def enotty(fd, reports):
+        raise OSError(25, "Inappropriate ioctl for device")
+    stack.preload = enotty
+    with pytest.raises(RuntimeError, match="Linux 6.12"):
+        stack.start()
+    assert os.listdir(fs.gadgets) == []
+    assert not os.path.exists(os.path.join(nm_dir, net.NM_CONF_NAME))
+
+
+def test_state_file_not_rewritten_after_stop(stack_env):
+    """Review: write_state() from another thread (USB loop, DHCP server) must not recreate
+    link.json after stop() removed it."""
+    fs, _, _, _, make, tmp_path = stack_env
+    stack, _ = make()
+    stack.start()
+    stack.stop()
+    stack.write_state()
+    assert not os.path.exists(tmp_path / "run/link.json")
+
+
 def test_stack_link_up_down_resets_lease(stack_env):
     _, sysfs, _, _, make, _ = stack_env
     stack, changes = make()

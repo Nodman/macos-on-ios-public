@@ -14,7 +14,7 @@ import time
 import pytest
 
 import kit
-from fakedeck import FakeDeckController
+from fakedeck import AT_REST, FakeDeckController
 from sdcd import deck as deck_mod
 
 GRAB = os.path.join(kit.HERE, "grab_driver.py")
@@ -45,12 +45,12 @@ def pad_input(dev, identity):
 
 
 def test_grab_feeds_the_dualsense_and_gives_the_controller_back(fake_deck):
-    assert fake_deck.drivers() == ["usbhid", "usbhid", "usbhid"]
+    assert fake_deck.drivers() == AT_REST
     with grab_up(fake_deck, "--functions", "dualsense,mousekbd", "--identity", "sony", "--no-net") as up:
         dev = kit.host_device(*SONY)
         assert dev, up.stderr()
-        # the plugin took the controller: usbhid is off all three interfaces
-        assert kit.wait_for(lambda: fake_deck.drivers() == [None, None, "usbfs"], 15), \
+        # the plugin took the controller: usbhid is off the gamepad interface, usbfs holds it
+        assert kit.wait_for(lambda: fake_deck.drivers() == AT_REST[:2] + ["usbfs"], 15), \
             (fake_deck.drivers(), up.stderr())
         # usbhid can't take an interface the plugin holds through usbfs
         iface = f"{os.path.basename(fake_deck.dev)}:1.2"
@@ -71,7 +71,7 @@ def test_grab_feeds_the_dualsense_and_gives_the_controller_back(fake_deck):
             assert (kit.EV_KEY, kit.BTN_SOUTH, 0) in got
         assert up.stop(signal.SIGTERM) == 0
     # the controller is back with usbhid, the gadget is gone
-    assert kit.wait_for(lambda: fake_deck.drivers() == ["usbhid", "usbhid", "usbhid"], 10), \
+    assert kit.wait_for(lambda: fake_deck.drivers() == AT_REST, 10), \
         fake_deck.drivers()
     kit.assert_clean()
 
@@ -107,7 +107,7 @@ def test_trackpad_mouse_mode_moves_the_pointer(fake_deck):
             got = ev.events(3, until=lambda e: (kit.EV_KEY, kit.BTN_LEFT, 0) in e)
             assert (kit.EV_KEY, kit.BTN_LEFT, 0) in got
         assert up.stop(signal.SIGHUP) == 0  # Konsole closed
-    assert kit.wait_for(lambda: fake_deck.drivers() == ["usbhid", "usbhid", "usbhid"], 10)
+    assert kit.wait_for(lambda: fake_deck.drivers() == AT_REST, 10)
     kit.assert_clean()
 
 
@@ -117,7 +117,7 @@ def test_hold_menu_button_stops_the_cli(fake_deck):
         assert kit.wait_for(lambda: "usbfs" in fake_deck.drivers(), 15), up.stderr()
         fake_deck.set(qam=True)
         assert up.proc.wait(20) == 0, up.stderr()
-    assert kit.wait_for(lambda: fake_deck.drivers() == ["usbhid", "usbhid", "usbhid"], 10)
+    assert kit.wait_for(lambda: fake_deck.drivers() == AT_REST, 10)
     kit.assert_clean()
 
 
@@ -131,10 +131,10 @@ def test_sigkill_leaves_the_controller_detached_until_down(fake_deck):
         up.proc.wait()
         time.sleep(0.5)
         # the usbfs claim died with the process, but nothing rebinds usbhid by itself
-        assert "usbhid" not in fake_deck.drivers()[1:], fake_deck.drivers()
+        assert fake_deck.drivers()[2] is None, fake_deck.drivers()
         assert os.path.exists(os.path.join(kit.CONFIGFS, "deckwire"))
         assert kit.status()["owner"] is None  # the kernel dropped the lock with the process
         r = kit.cli("down")
         assert r.returncode == 0, r.stdout
-    assert kit.wait_for(lambda: fake_deck.drivers() == ["usbhid", "usbhid", "usbhid"], 10)
+    assert kit.wait_for(lambda: fake_deck.drivers() == AT_REST, 10)
     kit.assert_clean()
