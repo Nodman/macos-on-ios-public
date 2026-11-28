@@ -99,12 +99,15 @@ snapshot() { # snapshot FILE
 sleep_disabled() { pmset -g | awk '$1 == "SleepDisabled" {print $NF; found=1} END {if (!found) print 0}'; }
 # ioreg prints the property with a tree-drawing prefix, e.g. '    |   "AppleClamshellState" = Yes',
 # so the value is the LAST field, not a fixed one.
-lid_closed() { ioreg -r -k AppleClamshellState -d 4 | awk '/"AppleClamshellState"/ {print ($NF == "Yes") ? 1 : 0; exit}'; }
+# Prints ? when the key is absent (no lid, e.g. a desktop Mac or a VM).
+lid_closed() { ioreg -r -k AppleClamshellState -d 4 | awk '/"AppleClamshellState"/ {v = ($NF == "Yes") ? 1 : 0; exit} END {print (v == "") ? "?" : v}'; }
 # 1 if Punktfunk's virtual display is online, 0 if not, ? if it cannot be told.
 virtual_online() {
 	if [ -x "$probe" ] && [ "$real_user" != "root" ]; then
-		local tmp="$dir/.probe.json"
-		if sudo -u "$real_user" "$probe" list --json "$tmp" >/dev/null 2>&1; then
+		# The probe runs as you (it needs your window server session), so it cannot write into
+		# the root-owned results folder: give it a file of its own.
+		local tmp="$probe_json"
+		if [ -n "$tmp" ] && sudo -u "$real_user" "$probe" list --json "$tmp" >/dev/null 2>&1; then
 			python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(1 if any(x.get("punktfunk_virtual") for x in d.get("displays", [])) else 0)' "$tmp" 2>/dev/null && return
 		fi
 	fi
@@ -112,6 +115,10 @@ virtual_online() {
 }
 
 # --- Record the starting state -------------------------------------------------
+probe_json=""
+if [ "$real_user" != "root" ]; then
+	probe_json="$(mktemp /tmp/deckwire-probe.XXXXXX)" && chown "$real_user" "$probe_json" || probe_json=""
+fi
 orig="$(sleep_disabled)"
 snapshot "$dir/pmset_before.txt"
 system_profiler SPDisplaysDataType > "$dir/displays_start.txt" 2>&1
@@ -175,7 +182,7 @@ cleanup() {
 		fi
 		snapshot "$dir/pmset_after.txt"
 	fi
-	rm -f "$dir/.probe.json"
+	[ -z "$probe_json" ] || rm -f "$probe_json"
 	chown -R "$real_user" "$out_root" 2>/dev/null
 }
 trap 'cleanup' EXIT

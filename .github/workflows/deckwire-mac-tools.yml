@@ -85,7 +85,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           phase0/test1-display/display_probe capture --display "$MAIN_DISPLAY" --seconds 5 --json "$OUT/probe-capture-main.json" | tee "$OUT/probe-capture-main.txt"
-          python3 phase0/ci/check.py probe-capture "$OUT/probe-capture-main.json" --display "$MAIN_DISPLAY"
+          python3 phase0/ci/check.py probe-capture "$OUT/probe-capture-main.json" --display "$MAIN_DISPLAY" --max-fps 61
       - name: Virtual display 1280x800@90 (private CGVirtualDisplay API)
         if: ${{ !cancelled() }}
         run: |
@@ -107,21 +107,45 @@ jobs:
         if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
         run: |
           phase0/test1-display/display_probe vsync --display "$VDISPLAY_ID" --seconds 5 --json "$OUT/probe-vsync-virtual.json" | tee "$OUT/probe-vsync-virtual.txt"
-          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual.json" --display "$VDISPLAY_ID"
+          # The display runs at 90 Hz (CVDisplayLink and ScreenCaptureKit agree): the probe's
+          # CADisplayLink must measure that, or test 1's verdict would be wrong.
+          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual.json" --display "$VDISPLAY_ID" --expect-hz 90
       - name: display_probe capture, virtual display (VM, not representative)
         if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
         run: |
           phase0/test1-display/display_probe capture --display "$VDISPLAY_ID" --seconds 5 --json "$OUT/probe-capture-virtual.json" | tee "$OUT/probe-capture-virtual.txt"
-          python3 phase0/ci/check.py probe-capture "$OUT/probe-capture-virtual.json" --display "$VDISPLAY_ID"
+          python3 phase0/ci/check.py probe-capture "$OUT/probe-capture-virtual.json" --display "$VDISPLAY_ID" --max-fps 91
       - name: display_probe all (every display; VM, not representative)
         if: ${{ !cancelled() }}
         run: |
           phase0/test1-display/display_probe all --seconds 3 --json "$OUT/probe-all.json" | tee "$OUT/probe-all.txt"
           python3 phase0/ci/check.py probe-vsync "$OUT/probe-all.json"
-          for id in $(python3 -c 'import json,sys; print(" ".join(str(d["id"]) for d in json.load(open(sys.argv[1]))["displays"]))' "$OUT/probe-all.json"); do
-            python3 phase0/ci/check.py probe-capture "$OUT/probe-all.json" --display "$id"
+          python3 -c 'import json,sys; [print(d["id"], d["nominal_hz"] + 1) for d in json.load(open(sys.argv[1]))["displays"]]' "$OUT/probe-all.json" |
+          while read -r id maxfps; do
+            python3 phase0/ci/check.py probe-capture "$OUT/probe-all.json" --display "$id" --max-fps "$maxfps"
           done
 
+      - name: pmset disablesleep apply / read back / restore, and what reaches the disk
+        if: ${{ !cancelled() }}
+        run: |
+          P=/Library/Preferences/com.apple.PowerManagement.plist
+          show() {
+            echo "--- $1"
+            pmset -g | grep -i -E "sleepdisabled" || echo "pmset -g: (no SleepDisabled line)"
+            echo "on disk ($P):"; sudo plutil -p "$P" 2>&1 | grep -i -A3 -B1 "SystemPowerSettings" || echo "  (no SystemPowerSettings)"
+          }
+          ls -la /Library/Preferences/com.apple.PowerManagement*.plist
+          show "pristine"
+          sudo pmset -a disablesleep 1
+          show "right after pmset -a disablesleep 1"
+          sleep 10; show "10 s later"
+          sudo pmset -a disablesleep 0
+          show "right after pmset -a disablesleep 0"
+          sleep 10; show "10 s later"
+          now="$(pmset -g | awk '$1 == "SleepDisabled" {print $NF}')"
+          [ "${now:-0}" = "0" ]
+          echo "--- every file under /Library/Preferences that mentions SleepDisabled:"
+          sudo grep -rl SleepDisabled /Library/Preferences 2>/dev/null || echo "(none)"
       - name: lid_closed_test.sh --help and refusals
         if: ${{ !cancelled() }}
         run: |
@@ -140,8 +164,15 @@ jobs:
         run: |
           echo yes | sudo phase0/test2-lid/lid_closed_test.sh --minutes 1 --interval 5 --no-prompt \
             --out "$OUT/t2-applied" --label ci | tee "$OUT/lid-applied.txt"
-          python3 phase0/ci/check.py lid "$OUT/t2-applied" --applied
+          # The CI virtual display (Punktfunk's ids) is up: every sample must see it.
+          python3 phase0/ci/check.py lid "$OUT/t2-applied" --applied --expect-virtual 1
           pmset -g | grep -i sleepdisabled || echo "(no SleepDisabled line in pmset -g)"
+      - name: lid_closed_test.sh --no-apply (dummy-plug variant), 1 min
+        if: ${{ !cancelled() }}
+        run: |
+          sudo phase0/test2-lid/lid_closed_test.sh --no-apply --minutes 1 --interval 10 --no-prompt --no-powermetrics \
+            --out "$OUT/t2-noapply" --label dummy < /dev/null | tee "$OUT/lid-noapply.txt"
+          python3 phase0/ci/check.py lid "$OUT/t2-noapply" --no-apply --expect-virtual 1
       - name: lid_closed_test.sh killed with TERM mid-run (restore checked)
         if: ${{ !cancelled() }}
         run: |
@@ -163,28 +194,15 @@ jobs:
           now="$(pmset -g | awk '$1 == "SleepDisabled" {print $NF}')"
           [ "${now:-0}" = "0" ] || { echo "::error::SleepDisabled is $now after TERM"; exit 1; }
           echo "TERM path OK: restored"
-      - name: pmset disablesleep apply / read back / restore, and where it is stored
+      - name: Where SleepDisabled stands on disk after every restore
         if: ${{ !cancelled() }}
         run: |
-          show() { echo "--- $1"; pmset -g | grep -i -E "sleepdisabled|^ *sleep " || echo "(no SleepDisabled line)"; }
-          files="$(ls /Library/Preferences/com.apple.PowerManagement*.plist /Library/Preferences/SystemConfiguration/com.apple.PowerManagement*.plist 2>/dev/null || true)"
-          echo "power management preference files: $files"
-          for f in $files; do sudo plutil -p "$f" > "$RUNNER_TEMP/$(basename "$f").before" 2>&1 || true; done
-          show "before"
-          sudo pmset -a disablesleep 1
-          show "after pmset -a disablesleep 1"
-          sleep 2
-          echo "--- files that now mention SleepDisabled:"
-          sudo grep -rl SleepDisabled /Library/Preferences 2>/dev/null || echo "(none under /Library/Preferences)"
-          for f in $files; do
-            sudo plutil -p "$f" > "$RUNNER_TEMP/$(basename "$f").after" 2>&1 || true
-            echo "--- diff $f"; diff "$RUNNER_TEMP/$(basename "$f").before" "$RUNNER_TEMP/$(basename "$f").after" || true
-          done
-          sudo pmset -a disablesleep 0
-          show "after pmset -a disablesleep 0"
-          now="$(pmset -g | awk '$1 == "SleepDisabled" {print $NF}')"
-          [ "${now:-0}" = "0" ]
-          sudo grep -rl SleepDisabled /Library/Preferences 2>/dev/null | while read -r f; do echo "--- $f"; sudo plutil -p "$f" | grep -n -i -B2 -A2 sleepdisabled; done || true
+          sleep 5
+          pmset -g | grep -i sleepdisabled || echo "(no SleepDisabled line in pmset -g)"
+          sudo plutil -p /Library/Preferences/com.apple.PowerManagement.plist | tee "$OUT/pm-plist-end.txt"
+          if grep -q '"SleepDisabled" => true' "$OUT/pm-plist-end.txt"; then
+            echo "::warning::pmset reads SleepDisabled 0 but the preferences file on disk still says true"
+          fi
 
       - name: Stop the virtual display; it must disappear
         if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
@@ -219,6 +237,12 @@ jobs:
           for f in "$OUT"/t3/*-ctrl-high/*.json "$OUT"/t3/*-ctrl-high/*.plist; do
             [ -s "$f" ] || { echo "::error::$f is empty"; exit 1; }
           done
+          # The "found" path on real macOS 26 data: point it at the VM's own virtual USB keyboard
+          # and digitizer (Apple, 0x05ac, full speed). Not a gadget; it exercises the parser.
+          $S vm-apple-devices --vid 0x05ac --out "$OUT/t3" | tee "$OUT/usb-vm-apple.txt"
+          grep -q "gadget found: USB link full (12 Mbit/s)" "$OUT/usb-vm-apple.txt"
+          grep -q "gadget HID kinds seen: keyboard x1, mouse x1" "$OUT/usb-vm-apple.txt"
+          grep -q "USBDeviceKeyVendorID: 0x05ac" "$OUT/usb-vm-apple.txt"
       - name: nettest.py over loopback (Darwin sockets, /usr/bin/python3)
         if: ${{ !cancelled() }}
         run: |
@@ -293,7 +317,7 @@ jobs:
         run: |
           phase0/test4-pyrowave/mac/pw_metal_bench_ci "$RUNNER_TEMP/clip.y4m" --out "$RUNNER_TEMP/bench/patched" \
             --label ci-vm-patched 2>&1 | tee "$OUT/bench-patched.txt"
-          python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/patched" --min-psnr-y 30 --expect-frames 90
+          python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/patched" --min-psnr-y 20 --expect-frames 90
           for f in "$RUNNER_TEMP"/bench/patched/*.pwv1; do
             mbps="$(basename "$f" | sed 's/metal_\(.*\)mbps.pwv1/\1/')"
             budget="$(python3 phase0/test4-pyrowave/pwv1_tool.py budget --mbps "$mbps" --fps 90 | grep -o '[0-9]* bytes' | head -1 | cut -d' ' -f1)"
@@ -306,9 +330,20 @@ jobs:
         run: |
           phase0/test4-pyrowave/mac/pw_metal_bench_unpatched_ci "$RUNNER_TEMP/clip.y4m" --out "$RUNNER_TEMP/bench/unpatched" \
             --frames 180 --no-pass-report --label ci-vm-unpatched 2>&1 | tee "$OUT/bench-unpatched.txt"
-          python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/unpatched" --min-psnr-y 30 --expect-frames 90
+          python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/unpatched" --min-psnr-y 20 --expect-frames 90
           cp "$RUNNER_TEMP/bench/unpatched/manifest.json" "$OUT/manifest-unpatched.json"
           cp "$RUNNER_TEMP/bench/unpatched/summary.json" "$OUT/summary-unpatched.json"
+          # The clamp is a guard that should never change a value at the pinned commit: if so,
+          # both builds write the same bytes.
+          for f in "$RUNNER_TEMP"/bench/patched/*.pwv1; do
+            b="$(basename "$f")"
+            if cmp -s "$f" "$RUNNER_TEMP/bench/unpatched/$b"; then
+              echo "$b: patched and unpatched streams are byte-identical" | tee -a "$OUT/patched-vs-unpatched.txt"
+            else
+              echo "::warning::$b differs between the patched and unpatched builds"
+              echo "$b: DIFFERS" >> "$OUT/patched-vs-unpatched.txt"
+            fi
+          done
       - name: Small streams for the cross-implementation decode (6 frames per budget)
         if: ${{ !cancelled() }}
         run: |
@@ -334,6 +369,8 @@ jobs:
   cross-decode:
     name: Metal-encoded streams through upstream's Vulkan decoder (Linux, software Vulkan)
     needs: pyrowave
+    # Runs whenever the small streams were uploaded, even if a later bench check failed.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:

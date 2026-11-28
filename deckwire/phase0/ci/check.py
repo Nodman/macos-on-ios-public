@@ -125,11 +125,14 @@ def cmd_probe_vsync(a):
         stat_ok(r.get("cadisplaylink"), "display %s CADisplayLink" % r.get("id"))
         stat_ok(r.get("cvdisplaylink"), "display %s CVDisplayLink" % r.get("id"))
         ca, cv = r["cadisplaylink"], r["cvdisplaylink"]
-        print("display %s: CADisplayLink %.2f Hz (%d callbacks, median %.3f ms, %d late); "
-              "CVDisplayLink %.2f Hz (nominal %s, actual %s) %s" % (
+        print("display %s: CADisplayLink %.2f Hz (%d callbacks, median %.3f ms, %d late; asked %s Hz, link frame "
+              "%s ms); CVDisplayLink %.2f Hz (nominal %s, actual %s) %s" % (
                   r["id"], ca["mean_hz"], ca["count"], ca["interval_median_ms"],
-                  ca["intervals_over_1_5x_median"], cv["mean_hz"], cv.get("cv_nominal_hz"),
-                  cv.get("cv_actual_hz"), VM))
+                  ca["intervals_over_1_5x_median"], ca.get("requested_hz"), ca.get("link_frame_duration_median_ms"),
+                  cv["mean_hz"], cv.get("cv_nominal_hz"), cv.get("cv_actual_hz"), VM))
+        if a.expect_hz and a.display is not None and abs(ca["mean_hz"] - a.expect_hz) > a.tolerance:
+            fail("display %s: CADisplayLink measured %.2f Hz on a display running at %.0f Hz: the probe's "
+                 "vsync measurement is wrong" % (r["id"], ca["mean_hz"], a.expect_hz))
     if a.display is not None and not any(r.get("id") == a.display for r in vs):
         fail("no vsync result for display %d" % a.display)
     print("OK: vsync measured")
@@ -151,8 +154,11 @@ def cmd_probe_capture(a):
     fps = r.get("complete_fps")
     if not finite(fps) or fps <= 0:
         fail("no complete frames captured (status counts %s)" % r.get("status_counts"))
-    print("display %d: %.1f complete frames/s at %s, status counts %s %s" % (
-        a.display, fps, r.get("capture_size"), r.get("status_counts"), VM))
+    print("display %d: %.1f complete frames/s at %s over %.2f s, status counts %s %s" % (
+        a.display, fps, r.get("capture_size"), r.get("window_seconds") or 0, r.get("status_counts"), VM))
+    if a.max_fps and fps > a.max_fps:
+        fail("%.1f complete frames/s is more than the display's %.0f Hz can deliver: the count is wrong"
+             % (fps, a.max_fps))
     print("OK: ScreenCaptureKit delivered complete frames")
 
 
@@ -230,6 +236,13 @@ def cmd_bench(a):
         if a.min_psnr_y and (p["y"] < a.min_psnr_y or p["min_y"] < a.min_psnr_y - 3):
             fail("%s: self-decode PSNR Y %.2f (worst %.2f) below %.1f dB" % (e["file"], p["y"], p["min_y"],
                                                                              a.min_psnr_y))
+    # More bits must never give a worse picture: a decode or rate-control fault shows up here
+    # before any absolute threshold would catch it.
+    by_rate = sorted(encs, key=lambda e: e["mbps"])
+    for lo, hi in zip(by_rate, by_rate[1:]):
+        if hi["metal_selfcheck_psnr"]["y"] + 0.05 < lo["metal_selfcheck_psnr"]["y"]:
+            fail("self-decode PSNR Y falls from %.2f dB at %g Mbit/s to %.2f dB at %g Mbit/s" % (
+                lo["metal_selfcheck_psnr"]["y"], lo["mbps"], hi["metal_selfcheck_psnr"]["y"], hi["mbps"]))
     runs = summ.get("runs", [])
     for r in runs:
         t, g = r["total_ms"], r["gpu_ms"]
@@ -272,8 +285,13 @@ def cmd_lid(a):
                    "sleep_assertions,virtual_display_online"):
         fail("samples.csv header changed: %s" % rows[0])
     for r in rows[1:]:
-        if len(r.split(",")) != 8:
+        f = r.split(",")
+        if len(f) != 8:
             fail("malformed sample row: %s" % r)
+        if f[2] not in ("0", "1", "?"):
+            fail("lid_closed column is %r, expected 0, 1 or ?" % f[2])
+        if a.expect_virtual and f[7] != a.expect_virtual:
+            fail("virtual_display_online is %r in row %s, expected %s" % (f[7], r, a.expect_virtual))
     if a.applied:
         if "applied: pmset -a disablesleep 1 -> SleepDisabled = 1" not in log:
             fail("run.log does not show the setting applied and read back as 1")
@@ -323,9 +341,12 @@ def main():
     p = sub.add_parser("probe-vsync")
     p.add_argument("file")
     p.add_argument("--display", type=int)
+    p.add_argument("--expect-hz", type=float, help="with --display: CADisplayLink must measure this rate")
+    p.add_argument("--tolerance", type=float, default=3.0)
     p = sub.add_parser("probe-capture")
     p.add_argument("file")
     p.add_argument("--display", type=int, required=True)
+    p.add_argument("--max-fps", type=float, help="fail above this rate (the display's refresh, plus slack)")
     p = sub.add_parser("gc")
     p.add_argument("file")
     p = sub.add_parser("nettest")
@@ -339,6 +360,7 @@ def main():
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--applied", action="store_true")
     g.add_argument("--no-apply", action="store_true")
+    p.add_argument("--expect-virtual", help="value every sample's virtual_display_online must have")
     p = sub.add_parser("compare")
     p.add_argument("file")
     a = ap.parse_args()
