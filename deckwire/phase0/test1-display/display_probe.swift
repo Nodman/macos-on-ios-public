@@ -129,7 +129,7 @@ func describe(_ id: CGDirectDisplayID) -> [String: Any] {
     d["active"] = CGDisplayIsActive(id) != 0
     d["asleep"] = CGDisplayIsAsleep(id) != 0
     let mirrorOf = CGDisplayMirrorsDisplay(id)
-    d["mirrors_display"] = mirrorOf == kCGNullDirectDisplay ? 0 : Int(mirrorOf)
+    d["mirrors_display"] = Int(mirrorOf)   // 0 (kCGNullDirectDisplay) when not mirroring
     d["vendor"] = String(format: "0x%04x", vendor)
     d["model"] = String(format: "0x%04x", model)
     d["serial"] = Int(CGDisplaySerialNumber(id))
@@ -213,7 +213,7 @@ func intervalStats(_ t: [Double]) -> [String: Any] {
 
 func statLine(_ s: [String: Any]) -> String {
     guard let mhz = s["mean_hz"] as? Double else { return "n/a (\(s["error"] ?? "no data"))" }
-    return String(format: "%.2f Hz mean over %d callbacks; interval median %.3f ms, sd %.3f ms, p1 %.3f, p99 %.3f, max %.3f; %d late (>1.5x median)",
+    return String(format: "%.2f Hz mean over %ld callbacks; interval median %.3f ms, sd %.3f ms, p1 %.3f, p99 %.3f, max %.3f; %ld late (>1.5x median)",
                   mhz, s["count"] as! Int, s["interval_median_ms"] as! Double, s["interval_sd_ms"] as! Double,
                   s["interval_p1_ms"] as! Double, s["interval_p99_ms"] as! Double, s["interval_max_ms"] as! Double,
                   s["intervals_over_1_5x_median"] as! Int)
@@ -377,7 +377,7 @@ final class CaptureProbe: NSObject, SCStreamOutput, SCStreamDelegate {
     let lock = NSLock()
     var complete: [Double] = []
     var statusCounts: [String: Int] = [:]
-    var stream: SCStream?
+    var scStream: SCStream?   // keeps the stream alive while capturing
     let queue = DispatchQueue(label: "capture-probe")
     var stopError: String?
 
@@ -457,7 +457,7 @@ func runCapture(id: CGDirectDisplayID, seconds: Double, opt: Options, done: @esc
             cfg.showsCursor = false
             let probe = CaptureProbe()
             let stream = SCStream(filter: filter, configuration: cfg, delegate: probe)
-            probe.stream = stream
+            probe.scStream = stream
             do {
                 try stream.addStreamOutput(probe, type: .screen, sampleHandlerQueue: probe.queue)
             } catch {

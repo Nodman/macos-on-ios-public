@@ -84,8 +84,13 @@ let keyboard = GCKeyboard.coalesced
 
 print("\nGame controllers: \(controllers.count)")
 for d in controllers {
-    print("  - \(d["vendor_name"]!) | category \(d["product_category"]!) | DualSense profile: \(d["dualsense"]!) | " +
-          "extended gamepad: \(d["extended_gamepad"]!) | battery: \(d["battery_level"].map { "\($0)" } ?? "n/a")")
+    let battery = (d["battery_level"] as? Float).map { String(format: "%.2f", $0) } ?? "n/a"
+    let vendor = d["vendor_name"] as? String ?? "?"
+    let category = d["product_category"] as? String ?? "?"
+    let ds = (d["dualsense"] as? Bool) == true ? "yes" : "no"
+    let ext = (d["extended_gamepad"] as? Bool) == true ? "yes" : "no"
+    print("  - " + vendor + " | category " + category + " | DualSense profile: " + ds +
+          " | extended gamepad: " + ext + " | battery: " + battery)
 }
 print("Mice (GCMouse): \(mice.count)")
 for m in mice { print("  - \(m["vendor_name"]!) | category \(m["product_category"]!)") }
