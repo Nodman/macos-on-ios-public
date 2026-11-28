@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds pw_metal_bench on the Mac with clang++ from the Xcode Command Line Tools.
-# NOT RUN BY ITS AUTHOR (written without a Mac). Expect first-run fixes.
+# Built and run on a hosted macOS 26 VM by CI (deckwire-mac-tools workflow); not yet run on real hardware.
 #
 # Copies upstream PyroWave metal/ (MIT, Copyright (c) 2026 Hans-Kristian Arntzen) from the
 # pinned read-only checkout into build/, applies the RDO-saving clamp guard that the Mac host

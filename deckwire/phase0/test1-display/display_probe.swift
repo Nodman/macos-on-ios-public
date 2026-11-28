@@ -1,7 +1,7 @@
 // display_probe.swift - deckwire Phase 0, test 1: does a macOS virtual display really run
 // at 90 Hz (and 120)? Measures instead of trusting settings.
 //
-// NOT RUN BY ITS AUTHOR (written in a Linux container without a Mac). Expect first-run fixes.
+// Built and run on a hosted macOS 26 VM by CI (deckwire-mac-tools workflow); not yet run on real hardware.
 //
 // Build:  swiftc -O -target arm64-apple-macos14 display_probe.swift -o display_probe
 //         Build it this way only: script mode (`swift display_probe.swift`) uses an older

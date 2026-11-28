@@ -1,6 +1,6 @@
 // pw_metal_bench.mm - deckwire Phase 0, test 4: PyroWave Metal encoder round trip and timing.
 //
-// NOT RUN BY ITS AUTHOR (written in a Linux container without a Mac). Expect first-run fixes.
+// Built and run on a hosted macOS 26 VM by CI (deckwire-mac-tools workflow); not yet run on real hardware.
 //
 // What it does, per bitrate (default 100,150,200,300,400 Mbit/s at 90 fps):
 //   1. Write pass: encodes every source frame once from an NV12 full-range IOSurface with
