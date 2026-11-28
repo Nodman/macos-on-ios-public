@@ -142,6 +142,13 @@ jobs:
           let id = CGDirectDisplayID(CommandLine.arguments[1])!
           var cfg: CGDisplayConfigRef?
           CGBeginDisplayConfiguration(&cfg)
+          // The main display is the one at (0, 0): put this one there and the others to its left.
+          var n: UInt32 = 0
+          var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+          CGGetOnlineDisplayList(16, &ids, &n)
+          for other in ids.prefix(Int(n)) where other != id {
+            CGConfigureDisplayOrigin(cfg, other, -Int32(CGDisplayPixelsWide(other)), 0)
+          }
           CGConfigureDisplayOrigin(cfg, id, 0, 0)
           print("configure:", CGCompleteDisplayConfiguration(cfg, .forSession).rawValue, "main is now", CGMainDisplayID())
           SWIFT

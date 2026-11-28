@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: deckwire <deckwire@localhost>
 Date: Sat, 28 Nov 2026 12:37:16 +0000
-Subject: [PATCH 5/7] refactor(host/encode): packetize Vulkan PyroWave via
+Subject: [PATCH 5/9] refactor(host/encode): packetize Vulkan PyroWave via
  packetize_frame
 
 pyrowave_ffi carried its own copy of the packetize step. It now answers

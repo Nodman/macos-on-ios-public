@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: deckwire <deckwire@localhost>
 Date: Sat, 28 Nov 2026 12:39:36 +0000
-Subject: [PATCH 6/7] feat(host/encode): encode PyroWave on macOS with the
+Subject: [PATCH 6/9] feat(host/encode): encode PyroWave on macOS with the
  Metal port
 
 A session that negotiates PyroWave on a Mac now opens upstream's Metal

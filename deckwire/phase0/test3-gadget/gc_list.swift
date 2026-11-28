@@ -1,6 +1,6 @@
 // gc_list.swift - deckwire Phase 0, test 3: what does the GameController framework see?
 //
-// NOT RUN BY ITS AUTHOR (written in a Linux container without a Mac). Expect first-run fixes.
+// Built and run on a hosted macOS 26 VM by CI (deckwire-mac-tools workflow); not yet run on real hardware.
 //
 // Build:  swiftc -O -target arm64-apple-macos14 gc_list.swift -o gc_list   (not script mode;
 //         do not add -swift-version 6)

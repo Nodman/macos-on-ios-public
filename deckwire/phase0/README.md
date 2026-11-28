@@ -4,26 +4,32 @@ Four tests that decide whether the deckwire plan holds (see `docs/plan.md`, "Pha
 tests" and "Problems, ranked"). Each test records evidence to files and ends in pass or fail, with
 the fallback to take on a fail.
 
-**Nothing here has been run on a Mac or a Steam Deck.** The kit was written in a Linux container.
-Every macOS tool is marked **not run by its author: expect first-run fixes**. What was checked in
-the container is listed per file below and in "What was verified before shipping" at the end.
+**Nothing here has been run on the owner's Mac or on a Steam Deck.** The kit was written in a Linux
+container. Since then every macOS tool has been **compiled and run on a hosted macOS 26 VM** (GitHub
+Actions, Apple M1 VM with a paravirtual GPU, `.github/workflows/deckwire-mac-tools.yml`), which found
+and fixed the first-run failures listed in "First-run fixes already made" at the end. A VM cannot
+answer the Phase 0 questions: its refresh rates, capture rates and encoder timings are not
+representative, and it has no lid, no gadget and no real GPU. What each file has been through is in
+the "Checked so far" column; what still needs the real Mac is listed at the end.
 
 ## Files
 
 | Path | Runs on | What | Checked so far |
 |---|---|---|---|
-| `test1-display/display_probe.swift` | Mac | Lists displays; measures real vsync rate (CADisplayLink and CVDisplayLink) and ScreenCaptureKit frame delivery | Not run, not compiled. **Expect first-run fixes** |
-| `test2-lid/lid_closed_test.sh` | Mac | Applies `pmset -a disablesleep 1` after you type yes, logs from lid close to lid open (at least 15 min), tracks the Punktfunk virtual display, always restores | Not run on a Mac. shellcheck clean; full run, lid-open detection, Ctrl-C/TERM/decline paths run against stub `pmset`/`ioreg` (realistic `ioreg` lines) in Linux |
-| `test3-gadget/mac_usb_check.sh` | Mac | Records what macOS sees of the gadget: USB link speed, HID interfaces, network service and address, GameController | Not run on a Mac. shellcheck clean; summary parser run on synthetic macOS data |
-| `test3-gadget/gc_list.swift` | Mac | Lists GameController controllers and mice | Not run, not compiled. **Expect first-run fixes** |
-| `test3-gadget/nettest.py` | Mac + Deck | TCP and UDP throughput, loss and jitter, each direction separately. Python 3.7+, no dependencies | Run here over loopback (`test3-gadget/reference/loopback_sanity.json`) |
+| `test1-display/display_probe.swift` | Mac | Lists displays; measures real vsync rate (CADisplayLink and CVDisplayLink) and ScreenCaptureKit frame delivery | macOS 26 VM: builds with the run-book command (Xcode 26.6 and the Command Line Tools alone), no warnings; `list`, `vsync`, `capture` and `all` run on the VM's display and on a 1280x800@90 virtual display (detected as Punktfunk's); capture works with the runner's pre-granted Screen Recording. Three measurement bugs fixed (see the end). Not run on real hardware |
+| `test1-display/ci_virtual_display.m` | Mac | Helper: makes one virtual display (private `CGVirtualDisplay` API, Punktfunk's vendor/product ids by default) so the probe can be exercised without Punktfunk. Not part of any verdict | macOS 26 VM: builds with `-Wall -Wextra -Werror`, brings a 1280x800@90 display online and removes it on SIGTERM |
+| `test2-lid/lid_closed_test.sh` | Mac | Applies `pmset -a disablesleep 1` after you type yes, logs from lid close to lid open (at least 15 min), tracks the Punktfunk virtual display, always restores | macOS 26 VM, `/bin/bash` 3.2, real `pmset`/`ioreg`/`powermetrics`: `--help`, non-root refusal, decline, a full 1-minute applied run, a `--no-apply` run and a TERM mid-run, each restoring `SleepDisabled` (also on disk). The VM has no lid (clamshell key absent: logged as `?`). Two bugs fixed. The lid itself is untested |
+| `test3-gadget/mac_usb_check.sh` | Mac | Records what macOS sees of the gadget: USB link speed, HID interfaces, network service and address, GameController | macOS 26 VM, `/bin/bash` 3.2: every `system_profiler` (`SPUSBHostDataType` on macOS 26), `ioreg`, `hidutil`, `networksetup`, `ipconfig`, `ping` call runs; ends "GADGET NOT FOUND" with no gadget; the found path parsed the VM's own USB keyboard and digitizer (speed, HID kinds). No gadget attached |
+| `test3-gadget/gc_list.swift` | Mac | Lists GameController controllers and mice | macOS 26 VM: builds clean; reports 0 controllers, the VM's virtual mouse and keyboard, JSON as documented |
+| `test3-gadget/nettest.py` | Mac + Deck | TCP and UDP throughput, loss and jitter, each direction separately. Python 3.7+, no dependencies | Linux and macOS 26 VM (`/usr/bin/python3` 3.9.6) over loopback, all 18 tests, both directions (`test3-gadget/reference/loopback_sanity.json` is the Linux run) |
 | `test3-gadget/deck_snapshot.sh` | Deck | Records the gadget, UDC speed, network and kernel log on the Deck | shellcheck clean; run in Linux without a UDC |
 | `test3-gadget/deck_power_log.sh` | Deck | Logs battery and USB power supply for 15 min; charge or drain | Run here against a fake `/sys/class/power_supply` |
-| `test4-pyrowave/gen_frames.py` | Mac + Deck | Deterministic 1280x800 4:2:0 test clip (y4m) | Run here; output hash below |
-| `test4-pyrowave/mac/pw_metal_bench.mm`, `build.sh`, `patch_metal.py` | Mac | PyroWave Metal encode from NV12 IOSurfaces: PWV1 files, Mac self-decode PSNR, budget-overshoot check, per-frame and GPU timing. `build.sh` builds the encoder **with the Mac host's RDO-saving clamp guard** (mac-host series patch 2; at the pinned commit it never changes a value); `UNPATCHED=1` builds stock upstream for comparison | Not run, not compiled against the real SDK. Syntax/ARC-checked with clang against stub headers. `patch_metal.py` run here: output identical to patch 0002. **Expect first-run fixes** |
-| `test4-pyrowave/deck/build_pyrowave.sh` | Deck (distrobox) | Builds upstream `pyrowave-encode/decode/bench` at the pinned commit | Run here from scratch in Ubuntu 24.04: builds |
-| `test4-pyrowave/pwv1_tool.py` | Mac + Deck | PWV1 structure check, PSNR, PNG snapshot, and the Deck-side Metal vs Vulkan comparison | Run here on real Vulkan-encoded files |
+| `test4-pyrowave/gen_frames.py` | Mac + Deck | Deterministic 1280x800 4:2:0 test clip (y4m) | Linux and macOS 26 VM (Python 3.9.6): same hash as below |
+| `test4-pyrowave/mac/pw_metal_bench.mm`, `build.sh`, `patch_metal.py` | Mac | PyroWave Metal encode from NV12 IOSurfaces: PWV1 files, Mac self-decode PSNR, budget-overshoot check, per-frame and GPU timing. `build.sh` builds the encoder **with the Mac host's RDO-saving clamp guard** (mac-host series patch 2; at the pinned commit it never changes a value); `UNPATCHED=1` builds stock upstream for comparison | macOS 26 VM: both variants build clean with the run-book command (Xcode and the Command Line Tools); upstream's MSL compiles at run time and the encoder runs on the paravirtual GPU (which needs a CI-only relaxation of the Apple7 check, `CI_RELAX_GPU_FAMILY=1`; the run-book binary refuses that GPU with a clear message); full sweep: every frame within budget, `pwv1_tool.py inspect --deep` OK; patched and unpatched code the same blocks. `patch_metal.py` output equals mac-host patch 2 byte for byte |
+| `test4-pyrowave/deck/build_pyrowave.sh` | Deck (distrobox) | Builds upstream `pyrowave-encode/decode/bench` at the pinned commit | Linux container and the hosted Ubuntu 24.04 runner: builds from scratch |
+| `test4-pyrowave/pwv1_tool.py` | Mac + Deck | PWV1 structure check, PSNR, PNG snapshot, and the Deck-side Metal vs Vulkan comparison | Linux on Vulkan-encoded files; macOS 26 VM (`inspect --deep` on every Metal file); `compare` run end to end on the hosted Ubuntu runner with Metal streams from the VM (see the end). One bug fixed |
 | `test4-pyrowave/reference/lavapipe_vulkan_encode.json` | - | Reference frame sizes from the upstream Vulkan encoder (lavapipe) for the default clip | Measured here |
+| `ci/check.py` | CI | Assertions on the tools' output for the hosted-runner workflow (Python 3.9, stdlib) | Used by the workflow |
 
 ## Before you start
 
@@ -43,7 +49,10 @@ the container is listed per file below and in "What was verified before shipping
 **Software on the Mac**
 
 - Xcode Command Line Tools: `xcode-select --install`. This provides `swiftc`, `clang++`, `git` and
-  `python3` (3.9). Nothing else is installed by this kit.
+  `python3` (3.9). Nothing else is installed by this kit. Full Xcode is **not** needed: the Swift
+  tools and the Metal bench were built and run on a macOS 26 VM with the Command Line Tools alone
+  (the Metal shaders are compiled at run time, so no `metal` toolchain is involved). Full Xcode also
+  works.
 - Punktfunk host (as you use it today), World of Warcraft.
 - This repository. `deckwire/` exists only on the project branch, so clone that branch, then fetch
   the pinned upstreams (test 4 compiles `.upstream/pyrowave/metal` from there):
@@ -84,8 +93,9 @@ mkdir -p ~/deckwire-phase0/test1 ~/deckwire-phase0/test2 ~/deckwire-phase0/test3
 ```
 
 Build exactly this way: `swiftc` with `-target arm64-apple-macos14` (script mode, `swift file.swift`,
-uses an older deployment target and fails), and do not add `-swift-version 6`. If a build fails,
-copy the full error into a note; that is the expected first-run fix.
+uses an older deployment target and fails), and do not add `-swift-version 6`. These commands build
+without a warning on macOS 26 (Swift 6.3.3, Apple clang 21), checked on every change by the hosted
+runner. If a build still fails on your Mac, copy the full error into a note.
 
 ---
 
@@ -102,12 +112,14 @@ Deck, see "Before you start") and
   (Punktfunk names it "Punktfunk", vendor 0x7fff, product 0x5046), its mode, the refresh rate the
   mode claims, the maximum fps macOS reports, and the rates offered at that size.
 - `vsync`: the real rate of vsync callbacks per display over 10 s from CADisplayLink, with mean
-  Hz, interval spread and late frames. CVDisplayLink is also reported, for information only: on
-  Apple Silicon it is a software timer and can tick at the nominal rate whatever the display does.
-  A small animated window is opened in the middle of each measured display, on every Space
-  (also over a full-screen game).
+  Hz, interval spread and late frames, plus the **link rate** (the rate of the vsync grid the link
+  is locked to; see "Reading CADisplayLink" below). CVDisplayLink is also reported, for information
+  only: on Apple Silicon it is a software timer and can tick at the nominal rate whatever the
+  display does. A small animated window is opened in the middle of each measured display, on
+  every Space (also over a full-screen game).
 - `capture`: ScreenCaptureKit, the API Punktfunk uses, counting how many **complete** (changed)
-  frames per second it delivers from one display while that window animates on it.
+  frames per second it delivers from one display while that window animates on it, over a timed
+  window (frames delivered after the window closes are not counted).
 - `all`: all three, every display.
 
 **Permission:** `capture` and `all` need **Screen Recording** for your terminal app. macOS asks on
@@ -135,7 +147,9 @@ inflate or confuse the capture count.
 4. On the Mac, with the stream still running:
    `phase0/test1-display/display_probe all --json ~/deckwire-phase0/test1/t1-stream-90.json | tee ~/deckwire-phase0/test1/t1-stream-90.txt`
    Find the display marked "Punktfunk virtual display". Write down: nominal Hz, NSScreen max fps,
-   CADisplayLink Hz, capture complete frames/s, and (for information) CVDisplayLink Hz.
+   CADisplayLink Hz and link rate, capture complete frames/s, and (for information) CVDisplayLink
+   Hz. If the probe prints a NOTE that callbacks arrived slower than the link rate, write that down
+   too.
 5. **120 Hz:** in the Punktfunk client's settings, set the refresh rate to 120 if it offers it,
    reconnect, and repeat steps 3 and 4 into `t1-stream-120.*`. The Deck panel still shows at most
    90, so read **received** fps (what the Mac sent), not presented. If the client will not ask for
@@ -150,6 +164,26 @@ inflate or confuse the capture count.
 | **FAIL** | Any of the three sits near 60 (or below 75) |
 
 For 120: the same with 119 / 118 / 118.
+
+**Reading CADisplayLink.** The probe reports two CADisplayLink numbers: the **callback rate** (`Hz
+mean`, how often macOS woke the probe) and the **link rate** (from the link's own frame duration;
+its timestamps fall on the same grid). Normally they agree. On the hosted macOS 26 VM they did not:
+on a 90 Hz virtual display beside a 60 Hz main display, the link rate was 90 Hz and the timestamps
+sat on an 11.1 ms grid, CVDisplayLink and ScreenCaptureKit both saw 90 Hz, but the callbacks came
+at the main display's 60 Hz (intervals of 11 and 22 ms), with or without the animated window; made
+the main display itself, the same 90 Hz display got about 82 callbacks per second. Because the
+main display seems to set the pace, the probe also puts its animated window on the main display
+(stepped by that display's own link) whenever the main display is not one being measured: a
+ProMotion panel then stays at 120 Hz instead of idling down. If the probe prints its NOTE on your
+Mac, the callback rate says how the probe was scheduled, not
+how fast the display runs: take the **link rate** as the CADisplayLink number for the verdict, keep
+the capture and Deck criteria as they are, and write both numbers down. Whether this happens on real
+hardware is unknown.
+
+**A hosted VM also showed** ScreenCaptureKit marking every refresh of the virtual display
+"complete" (90 per second) while the probe's window changed only about 60 times per second (with
+the virtual display as the main display it did report idle frames). If your Mac does the same, the capture rate measures the display's refresh, not changed frames; the
+Deck's **received** fps remains the end-to-end check.
 
 ### If it fails: the fallbacks (optional sub-tests)
 
@@ -181,16 +215,21 @@ speed, temperatures and a CPU speed limit are not readable on Apple Silicon with
 tools (`pmset -g therm` reports nothing useful there); the thermal pressure level is the built-in
 signal (0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping).
 
-**The setting may survive a reboot.** After every run, check `pmset -g | grep SleepDisabled`
-shows your original value (usually 0, or the line is absent). If the script was ever killed hard,
-or the Mac crashed during the test, restore by hand:
+**The setting survives a reboot.** `pmset -a disablesleep` stores it as
+`SystemPowerSettings.SleepDisabled` in `/Library/Preferences/com.apple.PowerManagement.plist`, and
+macOS writes that file a few seconds after the change (6 to 10 s on a macOS 26 VM). The script
+restores the running value and then waits until the stored value matches too, and logs it
+(`on disk: SleepDisabled = ...` in `run.log`). After every run, check `pmset -g | grep
+SleepDisabled` shows your original value (usually 0, or the line is absent). If the script was ever
+killed hard, or the Mac crashed during the test, restore by hand:
 
 ```sh
 sudo pmset -a disablesleep 0
 ```
 
 (the exact command with your original value is printed at the start and saved as
-`RESTORE_COMMANDS.txt` in the results folder).
+`RESTORE_COMMANDS.txt` in the results folder, with the `plutil` command that shows the stored
+value).
 
 ### Safety
 
@@ -352,6 +391,8 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
    at the pinned PyroWave commit it never changes a value (`mac-host/README.md`, "Patch 2 is a
    guard, not a fix"). The bench prints and records which encoder it runs (`encoder_variant` in
    `manifest.json` / `summary.json`).
+   If the bench stops with "pyrowave_device_is_supported() says no", the GPU is not Apple7 or
+   newer. Every Apple Silicon Mac is; this was seen only on the hosted VM's paravirtual GPU.
 3. **GPU idle run.** Quit WoW and other GPU-heavy apps, then:
    `phase0/test4-pyrowave/mac/pw_metal_bench ~/deckwire-phase0/test4/clip.y4m --out ~/deckwire-phase0/test4/metal-idle --label idle`
    About 2 minutes. For each bitrate it (a) encodes every clip frame from an NV12 full-range
@@ -411,6 +452,11 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
    `compare-idle/`. It also prints a structure check of the Vulkan reference stream (stock upstream,
    without Punktfunk's twin of the clamp guard): a reference frame over budget is worth noting but
    does not fail the Metal stream.
+   The same comparison already ran on the hosted Ubuntu runner, with Metal streams encoded on the
+   macOS VM (6 frames per budget) and upstream's Vulkan tools on lavapipe from Mesa 26.3: PASS at
+   all five budgets, same PSNR as upstream's Vulkan encode (details at the end). That shows the
+   bitstreams are compatible; the Deck run checks it on RADV, the decoder that matters, with the
+   full clip.
 5. Look at the pictures:
    `python3 phase0/test4-pyrowave/pwv1_tool.py snapshot ~/deckwire-phase0/test4/compare-idle/metal_150mbps_decoded.y4m --frame 45 -o ~/deckwire-phase0/test4/metal150.png`
    and the same for `vulkan_150mbps_decoded.y4m` and `clip.y4m`; open them in Gwenview. Check text
@@ -455,7 +501,7 @@ Copy into `STATUS.md` ("Phase 0 results"). Result is one of pass, partial, fail,
 ```
 | Test | Result | Date | Notes |
 |---|---|---|---|
-| 1. Virtual display at 90 Hz | | | CADisplayLink __ Hz (CVDisplayLink __, info), capture __ fps, Deck received/presented __/__; 120: __; 1b: __; 1c: __ |
+| 1. Virtual display at 90 Hz | | | CADisplayLink __ Hz, link rate __ Hz (CVDisplayLink __, info), capture __ fps, Deck received/presented __/__; 120: __; 1b: __; 1c: __ |
 | 2. Lid closed | | | disablesleep: slept? __, virtual display stayed online __, fps open/closed __/__, max thermal pressure __; SleepDisabled restored __; dummy variant: __ |
 | 3. Network + controller on one gadget, link speed | | | identity __, controller seen __, Mac got 10.77.90.2 __, link __ (USBSpeed __); Mac->Deck UDP frames clean to __, TCP __/__ Mbit/s (Mac->Deck/Deck->Mac); power: __ |
 | 4. PyroWave Metal round trip and timing | | | encoder patched (clamp guard, mac-host series patch 2); decodes __, PSNR W Metal/Vulkan at 150: __/__ dB; total ms p99 paced at 150: idle __, WoW __; GPU ms __; over budget __; self-check Y __ dB |
@@ -463,7 +509,100 @@ Copy into `STATUS.md` ("Phase 0 results"). Result is one of pass, partial, fail,
 
 Keep the evidence folders: `~/deckwire-phase0/test1..4` from both machines.
 
-## What was verified before shipping (Linux container, 28 Nov 2026)
+## Verified on a hosted macOS 26 VM (GitHub Actions, 28 Nov 2026)
+
+Workflow `.github/workflows/deckwire-mac-tools.yml`, runs on every change to `deckwire/phase0/`.
+Runner: macOS 26.7.2, "Apple M1 (Virtual)", 3 cores, Xcode 26.6, Swift 6.3.3, Apple clang 21,
+`/bin/bash` 3.2.57, `/usr/bin/python3` 3.9.6 (the scripts run with that Python first on `PATH`),
+SIP disabled, Screen Recording pre-granted to the runner agent, Metal "Apple Paravirtual device"
+(Mac2 family, not Apple7; SIMD width 32). **Every number below is a VM number, not a Phase 0
+result.**
+
+- **Builds.** The run-book commands build `display_probe`, `gc_list` and both `pw_metal_bench`
+  variants without a warning, with full Xcode and again with the Command Line Tools alone.
+  `gen_frames.py` gives the run book's hash. All Python tools compile under 3.9.
+- **display_probe.** `list` finds the VM's display ("Apple Virtual", 60 Hz) and, while
+  `ci_virtual_display` runs, a 1280x800 display at 90 Hz nominal identified as "Punktfunk virtual
+  display" (vendor 0x7fff, product 0x5046); it disappears from `list` when the helper exits.
+  `vsync` and `all` run on both displays. `capture` works on both (Screen Recording is pre-granted
+  on the runner, so the permission prompt itself is untested): 59 complete frames/s on the 60 Hz
+  display, 88 to 90 on the 90 Hz one. CADisplayLink on the 90 Hz display: link rate 90 Hz,
+  callbacks 60 per second (see "Reading CADisplayLink" in test 1).
+- **lid_closed_test.sh.** Refuses without root, declines without changing anything, runs a full
+  applied 1-minute window, a `--no-apply` run and a run killed with TERM; every applied run puts
+  `SleepDisabled` back, in `pmset -g` and in the stored preferences. `pmset -g therm`, assertions,
+  `notifyutil` thermal pressure (0) and `powermetrics` (thermal, CPU and GPU power) all work. The
+  VM has no clamshell key and no battery; `system_profiler SPDisplaysDataType` prints nothing for
+  the paravirtual display, so the script's display counts read 0 there.
+- **pmset.** `sudo pmset -a disablesleep 1` / `0` change `pmset -g` at once; the stored value in
+  `/Library/Preferences/com.apple.PowerManagement.plist` (`SystemPowerSettings.SleepDisabled`)
+  follows within about 10 s. The key does not exist until the first change. So the setting
+  survives a reboot unless restored, and a crash within seconds of the restore could leave it on.
+- **gc_list.** 0 controllers; lists the VM's virtual mouse and keyboard.
+- **mac_usb_check.sh.** All commands run on macOS 26 (whose USB data type is
+  `SPUSBHostDataType`); with no gadget it ends "GADGET NOT FOUND", lists no new interface since the
+  baseline and records a failed ping; pointed at the VM's own Apple USB devices it reports them
+  found, at full speed, with keyboard and mouse HID interfaces.
+- **nettest.py** over loopback with `/usr/bin/python3`: all 18 tests, TCP about 35 Gbit/s, UDP
+  clean to 1000 Mbit/s in both patterns and directions.
+- **PyroWave Metal encoder.** First time this project compiled and ran it. The run-book binary
+  refuses the paravirtual GPU (not Apple7) with a clear message. With the CI-only relaxation of
+  that family check (`CI_RELAX_GPU_FAMILY=1`; the 32-wide SIMD checks stay), upstream's MSL
+  compiles at run time (about 0.5 to 1.5 s for device, encoder and decoder) and the full sweep
+  runs: 90 frames per budget, none over budget, every file `inspect --deep` OK. Self-decode PSNR
+  (Metal decoder, Y / Cb / Cr dB): 100 Mbit/s 27.05 / 34.9 / 34.8; 150: 30.04 / 39.0 / 39.3; 200:
+  32.10 / 40.6 / 40.7; 300: 35.90 / 45.3 / 46.0; 400: 40.20 / 48.9 / 49.2 (the clip is hard on
+  purpose: per-frame noise and 1-pixel text). Timings, **M1 VM, paravirtual GPU, not
+  representative**: median about 3 to 4 ms per frame from submit to packetized, GPU about 3 ms,
+  p99 up to 27 ms (paced) on the shared VM; per-pass GPU timestamps are not supported there; the
+  "GPU busy" reading from `ioreg` is not available there.
+- **The clamp guard never fired.** The patched and unpatched encoders code exactly the same blocks
+  in all 450 frames of the sweep. Byte for byte the streams differ, and so do two runs of the same
+  binary: the encoder leaves the unused high bits of each block's last sign byte undefined (no
+  decoder reads them). `ci/check.py same-blocks` compares with those bits cleared.
+- **Cross decode: Metal encoder, Vulkan decoder.** Six frames per budget, encoded on the VM, decoded
+  on the hosted Ubuntu 24.04 runner by upstream's `pyrowave-decode` (built with
+  `deck/build_pyrowave.sh`) on lavapipe from Mesa 26.3.1 (kisak-mesa PPA), through
+  `pwv1_tool.py compare`: **PASS at all five budgets**, 6 frames each, and the Metal stream's PSNR
+  equals that of upstream's Vulkan encode of the same frames to 0.01 dB (weighted 29.05, 32.34,
+  34.26, 38.35, 42.67 dB from 100 to 400 Mbit/s); the two encoders code the same number of
+  blocks per frame and their frame sizes agree within a few dozen bytes. Ubuntu's own Mesa 25.2.8 lavapipe still crashes in the decoder.
+
+## First-run fixes already made
+
+Found by running on macOS 26 and fixed, so they will not bite on the real Mac:
+
+1. `display_probe`: the capture rate counted every frame delivered until the stream had actually
+   stopped and divided by the nominal seconds (99 fps from a 90 Hz display). It now counts inside
+   a timed window and divides by its real length.
+2. `display_probe`: CADisplayLink callbacks can lag the display (see "Reading CADisplayLink"); the
+   probe now reports the link rate next to the callback rate and flags the gap, instead of
+   reporting a 90 Hz display as 60 Hz. It also asks for at most the screen's own maximum rate,
+   and keeps an animated window on the main display while it measures another one.
+3. `display_probe`: a capture that measured nothing, or a JSON file it could not write, exited 0.
+   Both now exit 1 with a message.
+4. `lid_closed_test.sh`: the virtual-display check ran the probe as you but told it to write into
+   the root-owned results folder, so every sample said "?" (unknown). It now works.
+5. `lid_closed_test.sh`: the restore did not wait for the stored setting (see pmset above); it now
+   waits up to 60 s and logs the stored value. A second Ctrl-C or TERM during the restore can no
+   longer cut it short. The lid column reads "?" instead of empty when there is no lid key.
+6. `pwv1_tool.py compare`: a decoder crash that left an empty output file stopped the whole
+   comparison; it is now recorded as a failed decode for that bitrate.
+7. `mac_usb_check.sh` ends with a one-line result (gadget found, link speed, HID kinds, or "GADGET
+   NOT FOUND").
+
+## Still needs the real Mac (and Deck)
+
+- Everything Phase 0 actually asks: a virtual display at 90 Hz on the M5 with Punktfunk and WoW,
+  ScreenCaptureKit rates on real hardware (and whether it counts only changed frames there), the
+  Screen Recording prompt, the lid, the gadget (USB speed, HID, network, DHCP), power, and every
+  timing of the Metal encoder on the M5's GPU with and without WoW.
+- Whether CADisplayLink callbacks lag the display on real hardware.
+- The Metal encoder on an Apple7+ GPU without the CI relaxation (the run-book binary has only been
+  seen to refuse the VM's GPU), and the per-pass GPU timestamps and `ioreg` GPU-busy reading.
+- The Deck half of test 4 on RADV with the full clip, and the PNG check by eye.
+
+## What was verified in the Linux container (28 Nov 2026)
 
 - `nettest.py`: full default run over loopback, both directions, all rates and patterns
   (`test3-gadget/reference/loopback_sanity.json`: TCP about 19-20 Gbit/s, UDP clean to 1000 Mbit/s).
@@ -474,21 +613,17 @@ Keep the evidence folders: `~/deckwire-phase0/test1..4` from both machines.
 - Upstream `pyrowave-encode` on lavapipe (Mesa 25.2.8, with `LP_NATIVE_VECTOR_WIDTH=512` for
   16-wide subgroups): all five budgets encode the default clip; every frame passes
   `pwv1_tool.py inspect --deep`, sizes within budget (`test4-pyrowave/reference/lavapipe_vulkan_encode.json`).
-- Upstream `pyrowave-decode` **crashed on lavapipe** (segfault inside llvmpipe's compiled shader
-  code, at every subgroup width and precision tried). So no PSNR round trip was possible here;
-  the decode half is first validated on the Deck. The comparison script's logic was exercised
-  with a stand-in decoder, for both the pass and the fail path.
+- Upstream `pyrowave-decode` **crashed on lavapipe** from Mesa 25.2.8 (segfault inside llvmpipe's
+  compiled shader code, at every subgroup width and precision tried). It still does on the hosted
+  Ubuntu runner, which has the same Mesa; with Mesa 26.3 it decodes (next section).
 - `pwv1_tool.py psnr` checked against itself with and without numpy (identical results), and its
   PNG output against ffmpeg's rendering.
 - The ffmpeg conversion command above, with ffmpeg 6.1.
-- Shell scripts: `bash -n` and shellcheck clean. The macOS scripts target bash 3.2 by review
-  only (no bash 3.2 was available). The lid script was run end to end against stub macOS
+- Shell scripts: `bash -n` and shellcheck clean. The lid script was run end to end against stub macOS
   commands, with `ioreg` output in its real tree-drawing format; the lid parser was checked on
   lines with and without the `|` prefix.
-- `mac/patch_metal.py`: the patched `pyrowave_msl.h` differs from upstream by exactly the lines in
-  `mac-host/patches/0002`; it refuses a missing, repeated or already-applied anchor; the stock
-  copy is byte-identical to upstream.
-- Swift files: **not compiled or even parsed** (no Swift toolchain was usable). Objective-C++
-  harness: parsed and type-checked with clang (both with and without the bench hook) against
-  hand-written stub headers, which checks the harness's own code but not that the Apple API calls
-  match the real SDK.
+- `mac/patch_metal.py`: its patched `pyrowave_msl.h` is byte-identical to upstream's with mac-host
+  series patch 2 applied (the three comment lines and the clamp); it refuses a missing, repeated or
+  already-applied anchor; the stock copy is byte-identical to upstream.
+- Swift files: not compiled there (no Swift toolchain). Objective-C++ harness: type-checked
+  against stub headers only. Both are now built against the real SDK (next section).

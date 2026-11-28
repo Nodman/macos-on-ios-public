@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: deckwire <deckwire@localhost>
 Date: Sat, 28 Nov 2026 12:21:46 +0000
-Subject: [PATCH 1/7] feat(codec): vendor the upstream PyroWave Metal encoder
+Subject: [PATCH 1/9] feat(codec): vendor the upstream PyroWave Metal encoder
 
 The macOS host has no PyroWave encoder. Upstream PyroWave ships a native
 Metal port in metal/ at the same commit pyrowave-sys vendors (a32b05e),

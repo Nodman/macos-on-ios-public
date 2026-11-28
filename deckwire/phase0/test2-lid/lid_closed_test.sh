@@ -2,7 +2,7 @@
 # lid_closed_test.sh - deckwire Phase 0, test 2: does the Mac keep streaming with the lid
 # closed when the only other display is virtual?
 #
-# NOT RUN BY ITS AUTHOR (written without a Mac). Expect first-run fixes.
+# Built and run on a hosted macOS 26 VM by CI (deckwire-mac-tools workflow); not yet run on real hardware.
 # Written for the bash 3.2 that macOS ships.
 #
 # Usage:

@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deckwire <deckwire@localhost>
+Date: Sat, 28 Nov 2026 17:24:39 +0000
+Subject: [PATCH 8/9] fix(packaging/macos): build the menu bar UI with Swift
+ 6.3
+
+Xcode 26.6 (Swift 6.3.3) stops the HostUI build in Reopen.afterExit:
+in the untyped argv literal, `app.path` resolves to the method
+`path(percentEncoded:)` instead of the String property, and bundle.sh
+fails. Typing the argument array as [String] picks the property.
+---
+ packaging/macos/HostUI/Sources/PunktfunkHostUI/System.swift | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/packaging/macos/HostUI/Sources/PunktfunkHostUI/System.swift b/packaging/macos/HostUI/Sources/PunktfunkHostUI/System.swift
+index 33291d3..9e06201 100644
+--- a/packaging/macos/HostUI/Sources/PunktfunkHostUI/System.swift
++++ b/packaging/macos/HostUI/Sources/PunktfunkHostUI/System.swift
+@@ -120,7 +120,9 @@ enum Reopen {
+         posix_spawnattr_init(&attr)
+         defer { posix_spawnattr_destroy(&attr) }
+         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
+-        let argv = ["/bin/sh", "-c", script, app.path].map { strdup($0) } + [nil]
++        // Typed: untyped, Swift 6.3 resolves `app.path` to `path(percentEncoded:)` and fails.
++        let args: [String] = ["/bin/sh", "-c", script, app.path]
++        let argv = args.map { strdup($0) } + [nil]
+         defer { argv.forEach { free($0) } }
+         var child: pid_t = 0
+         posix_spawn(&child, "/bin/sh", nil, &attr, argv, environ)
