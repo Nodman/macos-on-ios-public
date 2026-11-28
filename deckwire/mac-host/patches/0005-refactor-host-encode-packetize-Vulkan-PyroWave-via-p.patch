@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deckwire <deckwire@localhost>
+Date: Sat, 28 Nov 2026 12:37:16 +0000
+Subject: [PATCH 5/7] refactor(host/encode): packetize Vulkan PyroWave via
+ packetize_frame
+
+pyrowave_ffi carried its own copy of the packetize step. It now answers
+EncodedFrameQuery for a pyrowave-sys encoder and calls packetize_frame,
+so the Vulkan and Metal encoders share one set of checks and the tests
+that pin them. Behaviour is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
+---
+ .../host/pf-encode-core/src/pyrowave_ffi.rs   | 105 ++++++++----------
+ 1 file changed, 47 insertions(+), 58 deletions(-)
+
+diff --git a/crates/host/pf-encode-core/src/pyrowave_ffi.rs b/crates/host/pf-encode-core/src/pyrowave_ffi.rs
+index 5dba932..17c7a47 100644
+--- a/crates/host/pf-encode-core/src/pyrowave_ffi.rs
++++ b/crates/host/pf-encode-core/src/pyrowave_ffi.rs
+@@ -33,7 +33,8 @@ pub unsafe fn packetize(
+ }
+ 
+ /// [`packetize`] into `bitstream`, which the encoder may fill up to `cap` bytes: a caller that
+-/// owns the AU's final buffer packetizes a dense AU straight into it.
++/// owns the AU's final buffer packetizes a dense AU straight into it. The step itself is
++/// [`crate::pyrowave_wire::packetize_frame`], which the Metal encoder shares.
+ ///
+ /// # Safety
+ /// `enc` is a live encoder whose last encode has completed.
+@@ -44,71 +45,59 @@ pub unsafe fn packetize_into(
+     wire_chunk: Option<usize>,
+     pq: bool,
+ ) -> Result<(Vec<(usize, usize)>, usize)> {
+-    if bitstream.len() < cap {
+-        bail!(
+-            "pyrowave: {}-byte output under its {cap}-byte cap",
+-            bitstream.len()
+-        );
+-    }
+-    // A boundary of one byte closes a packet after every block.
+-    let boundary = if wire_chunk.is_some() { 1 } else { cap };
+-    let mut n: usize = 0;
+-    // SAFETY: the caller's contract; `n` outlives the call.
+-    let r = unsafe { pw::pyrowave_encoder_compute_num_packets(enc, boundary, &mut n) };
+-    pw_check(r, "compute_num_packets")?;
+-    if n == 0 || (wire_chunk.is_none() && n != 1) {
+-        bail!("pyrowave: unexpected packet count {n} at boundary {boundary}");
+-    }
+-    // `pyrowave_encoder_packetize` ignores `cap` in release builds (`(void)size`). Dense mode
+-    // is bounded by the check above; a datagram-aligned AU must fit `cap` as one packet too.
+-    if wire_chunk.is_some() {
+-        let mut whole: usize = 0;
+-        // SAFETY: the caller's contract; `whole` outlives the call.
+-        let r = unsafe { pw::pyrowave_encoder_compute_num_packets(enc, cap, &mut whole) };
++    crate::pyrowave_wire::packetize_frame(&mut Completed(enc), bitstream, cap, wire_chunk, pq)
++}
++
++/// An encoder whose last encode has completed, answering for [`packetize_into`]. Built only
++/// there, under its caller's contract.
++struct Completed(pw::pyrowave_encoder);
++
++impl crate::pyrowave_wire::EncodedFrameQuery for Completed {
++    fn count(&mut self, boundary: usize) -> Result<usize> {
++        let mut n: usize = 0;
++        // SAFETY: `packetize_into`'s caller vouches for the encoder; `n` outlives the call.
++        let r = unsafe { pw::pyrowave_encoder_compute_num_packets(self.0, boundary, &mut n) };
+         pw_check(r, "compute_num_packets")?;
+-        if whole != 1 {
+-            bail!("pyrowave: AU exceeds its {cap}-byte buffer ({whole} packets at that boundary)");
+-        }
++        Ok(n)
+     }
+-    let mut packets = vec![pw::pyrowave_packet { offset: 0, size: 0 }; n];
+-    let mut out_n: usize = 0;
+-    // SAFETY: the caller's contract; `packets` holds the `n` entries the encoder asked for and
+-    // `bitstream` the `cap` bytes it is told about.
+-    let r = unsafe {
+-        pw::pyrowave_encoder_packetize(
+-            enc,
+-            packets.as_mut_ptr(),
+-            boundary,
+-            &mut out_n,
+-            bitstream.as_mut_ptr() as *mut std::ffi::c_void,
+-            cap,
+-        )
+-    };
+-    pw_check(r, "packetize")?;
+-    packets.truncate(out_n.max(1));
+-    // Pyrowave's C API signals centred siting; both CSCs emit left-sited codes (BT.2020/PQ when
+-    // `pq`). Stamp them so VUI-honouring clients site chroma right.
+-    if let Some(p) = packets.first() {
+-        crate::pyrowave_wire::stamp_color_bits(bitstream, p.offset, pq);
++
++    fn count_head(&mut self, bands: i32, boundary: usize) -> Result<usize> {
++        let mut n: usize = 0;
++        // SAFETY: as in `count`.
++        let r = unsafe {
++            pw::pyrowave_encoder_compute_num_critical_packets(self.0, bands, boundary, 0, &mut n)
++        };
++        pw_check(r, "compute_num_critical_packets")?;
++        Ok(n)
+     }
+-    let mut head: usize = 1;
+-    if wire_chunk.is_some() {
+-        // SAFETY: the caller's contract; `head` outlives the call.
++
++    fn write(
++        &mut self,
++        packets: &mut [(usize, usize)],
++        boundary: usize,
++        out: &mut [u8],
++    ) -> Result<usize> {
++        let mut raw = vec![pw::pyrowave_packet { offset: 0, size: 0 }; packets.len()];
++        let mut n: usize = 0;
++        // SAFETY: as in `count`; `raw` holds the entries the encoder asked for at this boundary
++        // and `out` the bytes it is told about. `pyrowave_encoder_packetize` ignores the size in
++        // release builds (`(void)size`): `packetize_frame` proves the frame fits it first.
+         let r = unsafe {
+-            pw::pyrowave_encoder_compute_num_critical_packets(
+-                enc,
+-                crate::pyrowave_wire::HEAD_BANDS,
++            pw::pyrowave_encoder_packetize(
++                self.0,
++                raw.as_mut_ptr(),
+                 boundary,
+-                0,
+-                &mut head,
++                &mut n,
++                out.as_mut_ptr() as *mut std::ffi::c_void,
++                out.len(),
+             )
+         };
+-        pw_check(r, "compute_num_critical_packets")?;
++        pw_check(r, "packetize")?;
++        for (to, p) in packets.iter_mut().zip(&raw) {
++            *to = (p.offset, p.size);
++        }
++        Ok(n.min(raw.len()))
+     }
+-    Ok((
+-        packets.iter().map(|p| (p.offset, p.size)).collect(),
+-        head.min(packets.len()),
+-    ))
+ }
+ 
+ /// Upstream's CPU decoder as a test oracle for the encoder backends' GPU tests.

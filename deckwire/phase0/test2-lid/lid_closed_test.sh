@@ -56,7 +56,7 @@ done
 case "$minutes$interval" in *[!0-9]*|"") echo "error: --minutes and --interval take whole numbers" >&2; exit 2 ;; esac
 if [ "$(uname -s)" != "Darwin" ]; then echo "error: run this on the Mac" >&2; exit 1; fi
 if [ "$(id -u)" -ne 0 ]; then
-	echo "error: run with sudo (pmset changes and powermetrics need root): sudo $0 $*" >&2
+	echo "error: run with sudo (pmset changes and powermetrics need root): sudo $0 [options]" >&2
 	exit 1
 fi
 

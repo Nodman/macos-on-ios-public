@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deckwire <deckwire@localhost>
+Date: Sat, 28 Nov 2026 12:40:23 +0000
+Subject: [PATCH 7/7] feat(host/encode): offer PyroWave from a macOS host
+
+wire_caps now ORs CODEC_PYROWAVE onto the VideoToolbox set when the
+Metal encoder is built for Apple silicon, as Linux and Windows do
+whenever their backend could open. resolve_codec still takes it only for
+a client that prefers it, and PUNKTFUNK_ENCODER=pyrowave pins it.
+
+The 10-bit and 4:4:4 answers keep saying no for PyroWave on macOS, so a
+session that negotiates it captures full-range NV12. The test that pinned
+"never offered" now pins the 8-bit 4:2:0 offer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
+---
+ .../src/enc/macos/pyrowave_metal_mode.rs      | 23 +++++++--
+ crates/host/pf-encode/src/resolve/macos.rs    | 48 ++++++++++++++-----
+ 2 files changed, 57 insertions(+), 14 deletions(-)
+
+diff --git a/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs b/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
+index 6276c6f..26501cd 100644
+--- a/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
++++ b/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
+@@ -1,6 +1,6 @@
+-//! What the Metal PyroWave encoder takes: the sessions it opens and the capture buffers it
+-//! encodes. Pure, so its table runs on every target; `pyrowave_metal` is the shell that
+-//! calls it.
++//! What the Metal PyroWave encoder takes: the sessions it opens, the capture buffers it
++//! encodes and the hosts that offer it. Pure, so its table runs on every target that builds
++//! PyroWave; `pyrowave_metal` is the shell that calls it.
+ //!
+ //! The encoder reads ScreenCaptureKit's biplanar surface as it is, with no conversion of its
+ //! own, and the stream's colour comes from that surface: 8-bit 4:2:0 under the BT.709 matrix
+@@ -17,6 +17,13 @@ use pf_frame::PixelFormat;
+ /// plane, full range.
+ pub(crate) const NV12_FULL_RANGE: u32 = u32::from_be_bytes(*b"420f");
+ 
++/// Whether a host offers PyroWave: built with the Metal encoder, on Apple silicon. Every Apple
++/// silicon GPU is Apple7 or later with 32-wide SIMD groups, which the encoder needs; an Intel
++/// Mac has neither. A GPU that still refuses fails the open, not the advertisement.
++pub(crate) fn offered(built: bool, apple_silicon: bool) -> bool {
++    built && apple_silicon
++}
++
+ /// A deterministic refusal: the reset ladder ends the session instead of rebuilding.
+ fn terminal(what: String) -> anyhow::Error {
+     anyhow::Error::new(TerminalEncoderError).context(what)
+@@ -191,4 +198,14 @@ mod tests {
+         }
+         assert_eq!(fourcc_text(0x0000_0020), "????");
+     }
++
++    #[test]
++    fn offered_on_apple_silicon_with_the_encoder_built() {
++        assert!(offered(true, true));
++        assert!(!offered(true, false), "an Intel Mac");
++        assert!(
++            !offered(false, true),
++            "a build without the pyrowave feature"
++        );
++    }
+ }
+diff --git a/crates/host/pf-encode/src/resolve/macos.rs b/crates/host/pf-encode/src/resolve/macos.rs
+index f632ac1..c83faf9 100644
+--- a/crates/host/pf-encode/src/resolve/macos.rs
++++ b/crates/host/pf-encode/src/resolve/macos.rs
+@@ -38,11 +38,25 @@ pub(crate) fn open(
+     Ok((Box::new(VtEncoder::open(p)?), "videotoolbox"))
+ }
+ 
+-/// The codec set VideoToolbox encodes in hardware, else H.264 and HEVC while the list names none.
++/// The codec set VideoToolbox encodes in hardware, else H.264 and HEVC while the list names none,
++/// and PyroWave where the Metal encoder is built for Apple silicon. `resolve_codec` takes
++/// PyroWave only for a client that prefers it.
+ pub(crate) fn wire_caps(r: &Resolved) -> u8 {
+-    r.codecs()
++    let h26x = r
++        .codecs()
+         .and_then(codec_support_wire_mask)
+-        .unwrap_or(punktfunk_core::quic::CODEC_H264 | punktfunk_core::quic::CODEC_HEVC)
++        .unwrap_or(punktfunk_core::quic::CODEC_H264 | punktfunk_core::quic::CODEC_HEVC);
++    h26x | pyrowave_bit(r.inputs.features.pyrowave)
++}
++
++/// The PyroWave bit a build with `pyrowave` set to `built` advertises on this Mac.
++fn pyrowave_bit(built: bool) -> u8 {
++    #[cfg(feature = "pyrowave")]
++    if crate::pyrowave_metal_mode::offered(built, cfg!(target_arch = "aarch64")) {
++        return punktfunk_core::quic::CODEC_PYROWAVE;
++    }
++    let _ = built;
++    0
+ }
+ 
+ pub(crate) fn advertised(r: &Resolved) -> Option<CodecSupport> {
+@@ -112,7 +126,7 @@ impl Resolved {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use punktfunk_core::quic::{CODEC_H264, CODEC_HEVC};
++    use punktfunk_core::quic::{CODEC_AV1, CODEC_H264, CODEC_HEVC, CODEC_PYROWAVE};
+ 
+     fn resolved() -> Resolved {
+         Resolved::new(ResolveInputs {
+@@ -125,8 +139,8 @@ mod tests {
+         })
+     }
+ 
+-    /// The advertisement is the hardware list, and the superset of the two codecs VideoToolbox
+-    /// carries while the list is unanswered.
++    /// The H.26x advertisement is the hardware list, and the superset of the two codecs
++    /// VideoToolbox carries while the list is unanswered.
+     #[test]
+     fn wire_caps_reads_the_hardware_list() {
+         let r = resolved();
+@@ -135,22 +149,34 @@ mod tests {
+             h265: true,
+             av1: false,
+         });
+-        assert_eq!(r.wire_caps(), CODEC_HEVC);
++        assert_eq!(r.wire_caps() & !CODEC_PYROWAVE, CODEC_HEVC);
+         assert_eq!(r.advertised().map(|c| c.h265), Some(true));
+         let none = resolved();
+         let t0 = std::time::Instant::now();
+         assert!(none.probes.codecs.ask_at(t0, || None).is_none());
+-        assert_eq!(none.wire_caps(), CODEC_H264 | CODEC_HEVC);
++        assert_eq!(none.wire_caps() & !CODEC_PYROWAVE, CODEC_H264 | CODEC_HEVC);
+     }
+ 
+-    /// PyroWave and AV1 never resolve here, whatever the cells hold.
++    /// PyroWave is offered by a build with the Metal encoder on Apple silicon, at 8-bit 4:2:0
++    /// only: neither 10-bit nor 4:4:4 resolves for it. AV1 is never offered.
+     #[test]
+-    fn pyrowave_and_av1_are_never_offered() {
++    fn pyrowave_is_offered_at_8_bit_420_only() {
+         let r = resolved();
++        let offered = cfg!(feature = "pyrowave") && cfg!(target_arch = "aarch64");
++        assert_eq!(r.wire_caps() & CODEC_PYROWAVE != 0, offered);
++        assert_eq!(r.wire_caps() & CODEC_AV1, 0);
+         assert!(!r.can_encode_10bit(Codec::PyroWave));
+         assert!(!r.can_encode_10bit(Codec::Av1));
+         assert!(!r.can_encode_444(Codec::PyroWave));
+         assert!(!r.can_encode_444(Codec::H264));
++        let without = Resolved::new(ResolveInputs {
++            features: Features {
++                pyrowave: false,
++                ..Features::BUILT
++            },
++            ..r.inputs.clone()
++        });
++        assert_eq!(without.wire_caps() & CODEC_PYROWAVE, 0);
+     }
+ 
+     /// One resolution asks VideoToolbox and opens the encoder it advertises.
+@@ -158,7 +184,7 @@ mod tests {
+     #[ignore = "needs the media engine"]
+     fn a_resolution_asks_videotoolbox_and_opens_it() {
+         let r = resolved();
+-        assert_eq!(r.wire_caps(), CODEC_H264 | CODEC_HEVC);
++        assert_eq!(r.wire_caps() & !CODEC_PYROWAVE, CODEC_H264 | CODEC_HEVC);
+         let (ten, yuv444) = (
+             r.can_encode_10bit(Codec::H265),
+             r.can_encode_444(Codec::H265),

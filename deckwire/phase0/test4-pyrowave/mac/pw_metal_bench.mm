@@ -343,6 +343,29 @@ static double ms_since(Clock::time_point a, Clock::time_point b)
 	return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
+// GPU busy before the run, from the IOAccelerator's "Device Utilization %" statistic
+// (ioreg, no sudo). Returns -1 when it cannot be read. Unverified on macOS 26.
+static int gpu_utilization_pct()
+{
+	FILE *p = popen("/usr/sbin/ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null", "r");
+	if (!p)
+		return -1;
+	char line[4096];
+	int best = -1;
+	const char *key = "\"Device Utilization %\"=";
+	while (fgets(line, sizeof(line), p))
+	{
+		const char *hit = strstr(line, key);
+		while (hit)
+		{
+			best = std::max(best, atoi(hit + strlen(key)));
+			hit = strstr(hit + 1, key);
+		}
+	}
+	pclose(p);
+	return best;
+}
+
 // ---------------------------------------------------------------------------
 // Options
 
@@ -567,6 +590,17 @@ int main(int argc, char **argv)
 			}
 		}
 
+		int gpu_busy_before = -1;
+		for (int i = 0; i < 3; i++)
+		{
+			gpu_busy_before = std::max(gpu_busy_before, gpu_utilization_pct());
+			std::this_thread::sleep_for(std::chrono::milliseconds(500));
+		}
+		if (gpu_busy_before >= 0)
+			printf("GPU busy before the run (ioreg Device Utilization, max of 3 samples): %d%%\n", gpu_busy_before);
+		else
+			printf("GPU busy before the run: could not read it from ioreg; note it by hand\n");
+
 		const size_t huge_boundary = std::numeric_limits<size_t>::max() / 4;
 		std::vector<pyrowave_packet> packets(64);
 		std::string manifest_entries;
@@ -672,7 +706,7 @@ int main(int argc, char **argv)
 			if (dec)
 				printf("Metal self-decode PSNR: Y %.2f dB (worst frame %.2f), Cb %.2f, Cr %.2f\n",
 				       psnr_sum[0] / nf, psnr_min_y, psnr_sum[1] / nf, psnr_sum[2] / nf);
-			char entry[512];
+			char entry[2048];
 			snprintf(entry, sizeof(entry),
 			         "%s    {\"file\": \"%s\", \"mbps\": %g, \"budget_bytes\": %zu, \"frames\": %zu, "
 			         "\"max_frame_bytes\": %zu, \"over_budget_frames\": %zu, "
@@ -788,13 +822,15 @@ int main(int argc, char **argv)
 		struct utsname un;
 		uname(&un);
 		NSString *os = [[NSProcessInfo processInfo] operatingSystemVersionString];
-		char head[1024];
+		char head[4096];
 		snprintf(head, sizeof(head),
 		         "{\n  \"tool\": \"pw_metal_bench\",\n  \"label\": \"%s\",\n  \"source\": \"%s\",\n"
 		         "  \"width\": %d,\n  \"height\": %d,\n  \"fps\": %d,\n  \"device\": \"%s\",\n"
-		         "  \"os\": \"%s\",\n  \"machine\": \"%s\",\n  \"pyrowave_precision\": \"%s\",\n",
+		         "  \"os\": \"%s\",\n  \"machine\": \"%s\",\n  \"pyrowave_precision\": \"%s\",\n"
+		         "  \"gpu_busy_before_pct\": %d,\n",
 		         jesc(opt.label).c_str(), jesc(opt.input).c_str(), clip.width, clip.height, opt.fps,
-		         jesc(mtl.name.UTF8String).c_str(), jesc(os.UTF8String).c_str(), un.machine, getenv("PYROWAVE_PRECISION") ? getenv("PYROWAVE_PRECISION") : "default");
+		         jesc(mtl.name.UTF8String).c_str(), jesc(os.UTF8String).c_str(), un.machine, getenv("PYROWAVE_PRECISION") ? getenv("PYROWAVE_PRECISION") : "default",
+		         gpu_busy_before);
 		std::string manifest = std::string(head) + "  \"encodes\": [\n" + manifest_entries + "\n  ]\n}\n";
 		std::string mpath = opt.out_dir + "/manifest.json";
 		FILE *mf = fopen(mpath.c_str(), "w");

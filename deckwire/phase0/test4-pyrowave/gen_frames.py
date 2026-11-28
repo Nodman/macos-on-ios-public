@@ -23,8 +23,9 @@ Usage:
 
 To use a real capture instead (e.g. a WoW screen recording), convert it with ffmpeg:
   ffmpeg -i capture.mov -an -frames:v 180 \\
-         -vf "scale=1280:800:flags=lanczos:out_range=full,format=yuvj420p" \\
-         -f yuv4mpegpipe -strict -1 wow.y4m
+         -vf "scale=1280:800:flags=lanczos:out_range=full,format=yuv420p" \\
+         -color_range pc -f yuv4mpegpipe wow.y4m
+  (checked with ffmpeg 6.1: the header gets C420jpeg XCOLORRANGE=FULL)
 """
 
 import argparse

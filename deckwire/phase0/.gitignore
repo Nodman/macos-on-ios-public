@@ -1,0 +1,12 @@
+# Build outputs and test data made while running the kit in place
+test1-display/display_probe
+test3-gadget/gc_list
+test4-pyrowave/mac/pw_metal_bench
+test4-pyrowave/mac/pw_metal_bench.dSYM/
+*.dSYM/
+*.y4m
+*.pwv1
+*.png
+pw-metal-out/
+compare-out/
+results/

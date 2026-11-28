@@ -1,0 +1,81 @@
+{
+  "what": "Upstream PyroWave Vulkan encoder (pyrowave-encode) on the default gen_frames.py clip, run on lavapipe in a Linux container. Structure check only: the upstream Vulkan DECODER crashed on lavapipe (see decode_status), so there are no PSNR numbers here.",
+  "regenerate": [
+    "python3 gen_frames.py -o clip.y4m --sha256",
+    "deck/build_pyrowave.sh WORKDIR",
+    "LP_NATIVE_VECTOR_WIDTH=512 WORKDIR/build/pyrowave-encode clip.y4m vk_150.pwv1 208332",
+    "python3 pwv1_tool.py inspect vk_150.pwv1 --budget 208332 --deep --json inspect.json"
+  ],
+  "clip": {
+    "generator": "gen_frames.py (defaults)",
+    "size": "1280x800",
+    "frames": 90,
+    "fps": 90,
+    "format": "4:2:0 8-bit, BT.709 full range",
+    "sha256": "93f2a025464cd08d656a42bf4ce6419a438312fff4ffbb8e44131a55756a5e5c"
+  },
+  "environment": {
+    "pyrowave": "a32b05e03d70826b19d4d11ff74fe166ed74371b",
+    "granite": "53090429539bf3404250d18fe58db971f0907c04 (from checkout_granite.sh)",
+    "vulkan_driver": "Mesa 25.2.8 llvmpipe (lavapipe), LLVM 20.1.2, Ubuntu 24.04 x86-64",
+    "LP_NATIVE_VECTOR_WIDTH": "512 (gives 16-wide subgroups; the encoder refuses lavapipe's default 8-wide)"
+  },
+  "decode_status": "pyrowave-decode segfaults inside llvmpipe JIT code on the first frame (stack overwritten; tried subgroup widths 4/8/16, PYROWAVE_PRECISION 0/1/2, and the SSBO payload path the Deck's AMD GPU uses via a local patch). Not investigated further (timeboxed). Decoding is to be validated on the Deck with RADV.",
+  "encodes": [
+    {
+      "mbps": 100,
+      "budget_bytes": 138888,
+      "frames": 90,
+      "bytes_min": 138736,
+      "bytes_mean": 138838.0,
+      "bytes_max": 138888,
+      "coded_32x32_blocks_mean": 591.4,
+      "possible_32x32_blocks": 1668,
+      "deep_structure_check": "OK"
+    },
+    {
+      "mbps": 150,
+      "budget_bytes": 208332,
+      "frames": 90,
+      "bytes_min": 208196,
+      "bytes_mean": 208267.1,
+      "bytes_max": 208332,
+      "coded_32x32_blocks_mean": 979.2,
+      "possible_32x32_blocks": 1668,
+      "deep_structure_check": "OK"
+    },
+    {
+      "mbps": 200,
+      "budget_bytes": 277776,
+      "frames": 90,
+      "bytes_min": 277648,
+      "bytes_mean": 277717.8,
+      "bytes_max": 277776,
+      "coded_32x32_blocks_mean": 1051.1,
+      "possible_32x32_blocks": 1668,
+      "deep_structure_check": "OK"
+    },
+    {
+      "mbps": 300,
+      "budget_bytes": 416664,
+      "frames": 90,
+      "bytes_min": 416520,
+      "bytes_mean": 416599.8,
+      "bytes_max": 416664,
+      "coded_32x32_blocks_mean": 1259.1,
+      "possible_32x32_blocks": 1668,
+      "deep_structure_check": "OK"
+    },
+    {
+      "mbps": 400,
+      "budget_bytes": 555552,
+      "frames": 90,
+      "bytes_min": 555384,
+      "bytes_mean": 555473.8,
+      "bytes_max": 555552,
+      "coded_32x32_blocks_mean": 1405.2,
+      "possible_32x32_blocks": 1668,
+      "deep_structure_check": "OK"
+    }
+  ]
+}

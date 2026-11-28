@@ -222,7 +222,8 @@ dhcp = open(os.path.join(d, "net_dhcp.txt")).read()
 for block in dhcp.split("== ")[1:]:
     lines = block.splitlines()
     sid = [l for l in lines if "server_identifier" in l]
-    print("  %s  DHCP server: %s" % (lines[0], sid[0].split("=")[-1].strip() if sid else "none (static or link-local)"))
+    ip = re.search(r"(\d+\.\d+\.\d+\.\d+)", sid[0]) if sid else None
+    print("  %s  DHCP server: %s" % (lines[0], ip.group(1) if ip else "none (static or link-local)"))
 ports = open(os.path.join(d, "net_hardwareports.txt")).read()
 for blk in ports.split("\n\n"):
     if "Hardware Port" in blk and (names_re.search(blk) or "USB" in blk):

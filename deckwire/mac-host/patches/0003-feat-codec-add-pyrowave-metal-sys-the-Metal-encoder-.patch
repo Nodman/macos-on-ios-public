@@ -1,0 +1,439 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deckwire <deckwire@localhost>
+Date: Sat, 28 Nov 2026 12:24:40 +0000
+Subject: [PATCH 3/7] feat(codec): add pyrowave-metal-sys, the Metal encoder
+ crate
+
+Add pyrowave-metal-sys. build.rs compiles the vendored sources as
+Objective-C++ under ARC with the cc crate and links Metal, IOSurface,
+Foundation and the Objective-C runtime, on macOS targets only. On a
+non-macOS host it skips the native build with a warning, so the crate
+still type-checks for aarch64-apple-darwin from Linux.
+
+The bindings are hand-written for the calls the host makes, so no macOS
+SDK is needed to generate them. Tests hold them to the vendored header's
+text and to the C layout, and run on every target.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
+---
+ Cargo.lock                                 |   7 +
+ Cargo.toml                                 |   2 +
+ crates/codec/pyrowave-metal-sys/Cargo.toml |  17 ++
+ crates/codec/pyrowave-metal-sys/build.rs   |  60 +++++
+ crates/codec/pyrowave-metal-sys/src/lib.rs | 284 +++++++++++++++++++++
+ 5 files changed, 370 insertions(+)
+ create mode 100644 crates/codec/pyrowave-metal-sys/Cargo.toml
+ create mode 100644 crates/codec/pyrowave-metal-sys/build.rs
+ create mode 100644 crates/codec/pyrowave-metal-sys/src/lib.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index df1a9c6..185cf21 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4782,6 +4782,13 @@ version = "0.1.30"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+ 
++[[package]]
++name = "pyrowave-metal-sys"
++version = "0.48.0"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "pyrowave-sys"
+ version = "0.48.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 7572bae..e014c64 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,6 +16,8 @@ members = [
+     "crates/codec/pf-v4l2dec",
+     "crates/codec/pf-dxvadec",
+     "crates/codec/pyrowave-sys",
++    # The upstream Metal port of the same codec: the macOS host's PyroWave encoder.
++    "crates/codec/pyrowave-metal-sys",
+     "crates/codec/libvpl-sys",
+     "crates/client/punktfunk-ffi",
+     "crates/client/pf-client-core",
+diff --git a/crates/codec/pyrowave-metal-sys/Cargo.toml b/crates/codec/pyrowave-metal-sys/Cargo.toml
+new file mode 100644
+index 0000000..f15e6aa
+--- /dev/null
++++ b/crates/codec/pyrowave-metal-sys/Cargo.toml
+@@ -0,0 +1,17 @@
++[package]
++name = "pyrowave-metal-sys"
++description = "Vendored PyroWave Metal encoder (upstream metal/, MIT) built from source, with hand-written bindings for the C API calls the macOS host makes. Same upstream pin as pyrowave-sys; vendor/pyrowave-metal/DECKWIRE-VENDOR.txt records it."
++version.workspace = true
++edition.workspace = true
++rust-version.workspace = true
++license.workspace = true
++authors.workspace = true
++repository.workspace = true
++links = "pyrowave_metal"
++
++[build-dependencies]
++# Compiles the Objective-C++ and C++ sources on a macOS host; nothing on other hosts.
++cc = "1"
++
++[lints]
++workspace = true
+diff --git a/crates/codec/pyrowave-metal-sys/build.rs b/crates/codec/pyrowave-metal-sys/build.rs
+new file mode 100644
+index 0000000..36f3ac8
+--- /dev/null
++++ b/crates/codec/pyrowave-metal-sys/build.rs
+@@ -0,0 +1,60 @@
++//! Compile the vendored PyroWave Metal encoder (`vendor/pyrowave-metal`) into a static archive
++//! and link the frameworks it calls.
++//!
++//! macOS targets only: every other target gets the bindings' types and no native code. The
++//! sources are Objective-C++ under ARC plus one C++ file; all three compile as Objective-C++
++//! (`-x objective-c++ -fobjc-arc`), which is a superset of the C++ one, as upstream's CMake
++//! does for the `.mm` files. Release flags whatever the profile, like pyrowave-sys: the hot path
++//! is GPU shaders compiled at runtime, and the CPU side is the packetize copy.
++//!
++//! A macOS target on a non-macOS host is a cross type-check (`cargo check --target
++//! aarch64-apple-darwin` on Linux): there is no SDK to compile against, so the build is skipped
++//! with a warning. Such a build type-checks; it cannot link.
++
++use std::env;
++use std::path::PathBuf;
++
++const SOURCES: [&str; 3] = [
++    "pyrowave_common.mm",
++    "pyrowave_encoder.mm",
++    "pyrowave_bitstream.cpp",
++];
++
++fn main() {
++    println!("cargo:rerun-if-changed=build.rs");
++    println!("cargo:rerun-if-changed=vendor/pyrowave-metal");
++
++    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
++        return;
++    }
++    let host = env::var("HOST").unwrap_or_default();
++    if !host.ends_with("-apple-darwin") {
++        println!(
++            "cargo:warning=pyrowave-metal-sys: host {host} is not macOS, so the Metal encoder \
++             is not compiled. This build type-checks only; linking it fails on the missing \
++             pyrowave_* symbols."
++        );
++        return;
++    }
++
++    let vendor =
++        PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("vendor/pyrowave-metal");
++    cc::Build::new()
++        .cpp(true)
++        .std("c++14")
++        .flag("-x")
++        .flag("objective-c++")
++        .flag("-fobjc-arc")
++        .define("NDEBUG", None)
++        .opt_level(2)
++        .include(&vendor)
++        .files(SOURCES.iter().map(|s| vendor.join(s)))
++        .compile("pyrowave_metal");
++
++    // `id<MTL…>` and MTLCreateSystemDefaultDevice; IOSurfaceGet*; NSString, NSError and the
++    // ARC runtime.
++    println!("cargo:rustc-link-lib=framework=Metal");
++    println!("cargo:rustc-link-lib=framework=IOSurface");
++    println!("cargo:rustc-link-lib=framework=Foundation");
++    println!("cargo:rustc-link-lib=objc");
++}
+diff --git a/crates/codec/pyrowave-metal-sys/src/lib.rs b/crates/codec/pyrowave-metal-sys/src/lib.rs
+new file mode 100644
+index 0000000..bc3142d
+--- /dev/null
++++ b/crates/codec/pyrowave-metal-sys/src/lib.rs
+@@ -0,0 +1,284 @@
++//! Hand-written bindings to the vendored PyroWave Metal C API (`pyrowave_metal.h`), for exactly
++//! the calls the macOS host's encoder makes. No bindgen, so no macOS SDK is needed to produce
++//! them; the tests below hold them to the header's text and to its C layout.
++//!
++//! The types build on every target. The functions are declared on macOS only, where build.rs
++//! compiles the encoder. The safe wrapper lives with its consumer (pf-encode's
++//! `enc/macos/pyrowave_metal.rs`); this crate is bindings only.
++//!
++//! Rules from the header and the `.mm` sources that every caller keeps:
++//! - Objective-C under ARC runs inside these calls and returns autoreleased objects (command
++//!   buffers, encoders, strings). Call them inside an autorelease pool, or the pool of the
++//!   thread keeps every frame's command buffer, and the IOSurfaces it reads, alive.
++//! - A device outlives every encoder made from it. Device creation compiles shaders; share one.
++//! - An encoder is used by one thread at a time; nothing inside it locks.
++//! - `pyrowave_encoder_encode_gpu` returns once the work is committed. The packet queries
++//!   block until it completes (no timeout). The next encode replaces the result.
++#![allow(non_camel_case_types)]
++
++use std::ffi::{c_char, c_int, c_void};
++
++/// `PYROWAVE_API_VERSION_*` of the vendored header.
++pub const PYROWAVE_API_VERSION_MAJOR: u32 = 1;
++pub const PYROWAVE_API_VERSION_MINOR: u32 = 0;
++pub const PYROWAVE_API_VERSION_PATCH: u32 = 0;
++
++/// `enum pyrowave_result`. Its `INT_MAX` sentinel makes it an `int`.
++pub type pyrowave_result = c_int;
++pub const PYROWAVE_SUCCESS: pyrowave_result = 0;
++pub const PYROWAVE_ERROR_GENERIC: pyrowave_result = -1;
++pub const PYROWAVE_ERROR_INVALID_ARGUMENT: pyrowave_result = -2;
++pub const PYROWAVE_ERROR_OUT_OF_HOST_MEMORY: pyrowave_result = -3;
++pub const PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY: pyrowave_result = -4;
++pub const PYROWAVE_ERROR_UNSUPPORTED_DEVICE: pyrowave_result = -5;
++pub const PYROWAVE_ERROR_SHADER_COMPILATION: pyrowave_result = -6;
++pub const PYROWAVE_ERROR_CORRUPT_BITSTREAM: pyrowave_result = -7;
++
++/// `enum pyrowave_chroma_subsampling`, an `int` for the same reason.
++pub type pyrowave_chroma_subsampling = c_int;
++pub const PYROWAVE_CHROMA_SUBSAMPLING_420: pyrowave_chroma_subsampling = 0;
++pub const PYROWAVE_CHROMA_SUBSAMPLING_444: pyrowave_chroma_subsampling = 1;
++
++/// `id<MTLDevice>` crossing as `void *`; NULL asks for the system default device.
++pub type pyrowave_mtl_device = *mut c_void;
++/// `IOSurfaceRef` crossing as `void *`. PyroWave wraps it in textures per encode and does not
++/// keep it past the command buffer that reads it.
++pub type pyrowave_iosurface = *mut c_void;
++
++#[repr(C)]
++pub struct pyrowave_device_opaque {
++    _private: [u8; 0],
++}
++#[repr(C)]
++pub struct pyrowave_encoder_opaque {
++    _private: [u8; 0],
++}
++pub type pyrowave_device = *mut pyrowave_device_opaque;
++pub type pyrowave_encoder = *mut pyrowave_encoder_opaque;
++
++/// `pyrowave_message_cb`: called on the thread inside the PyroWave call that logs. NULL prints
++/// to stderr.
++pub type pyrowave_message_cb =
++    Option<unsafe extern "C" fn(userdata: *mut c_void, msg: *const c_char)>;
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++pub struct pyrowave_device_create_info {
++    pub mtl_device: pyrowave_mtl_device,
++    pub message_callback: pyrowave_message_cb,
++    /// Handed back to `message_callback`; must stay valid for the device's life.
++    pub message_userdata: *mut c_void,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++pub struct pyrowave_encoder_create_info {
++    pub device: pyrowave_device,
++    /// Luma size, 1..=16384 each; even for 4:2:0.
++    pub width: c_int,
++    pub height: c_int,
++    pub chroma: pyrowave_chroma_subsampling,
++}
++
++/// One packet of [`pyrowave_encoder_packetize`]'s output: a byte range of the caller's buffer.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct pyrowave_packet {
++    pub offset: usize,
++    pub size: usize,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++pub struct pyrowave_rate_control {
++    /// The frame's bitstream, sequence header included, stays under this many bytes. Rounded
++    /// down to 4; zero or more than `u32::MAX` is `INVALID_ARGUMENT`.
++    pub maximum_bitstream_size: usize,
++}
++
++/// One biplanar NV12/P010 surface in `planes[0]` with the other two NULL, or three R8 surfaces.
++/// Each plane's size must equal the encoder's exactly.
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++pub struct pyrowave_gpu_input {
++    pub planes: [pyrowave_iosurface; 3],
++}
++
++#[cfg(target_os = "macos")]
++unsafe extern "C" {
++    pub fn pyrowave_get_api_version(major: *mut u32, minor: *mut u32, patch: *mut u32);
++    /// Never NULL; a static string.
++    pub fn pyrowave_result_to_string(result: pyrowave_result) -> *const c_char;
++
++    /// Compiles the decode pipelines (the encode ones follow on the first encoder). Fails with
++    /// `UNSUPPORTED_DEVICE` below the Apple7 family or without a 32-wide SIMD group.
++    pub fn pyrowave_device_create(
++        info: *const pyrowave_device_create_info,
++        device: *mut pyrowave_device,
++    ) -> pyrowave_result;
++    /// Every encoder made from `device` must be destroyed first.
++    pub fn pyrowave_device_destroy(device: pyrowave_device);
++    /// GPU time per pass, then Metal's memory counters, through `cb` (NULL: the device's own).
++    /// The first call turns collection on.
++    pub fn pyrowave_device_report_performance_stats(
++        device: pyrowave_device,
++        cb: pyrowave_message_cb,
++        userdata: *mut c_void,
++        reset: bool,
++    );
++
++    pub fn pyrowave_encoder_create(
++        info: *const pyrowave_encoder_create_info,
++        encoder: *mut pyrowave_encoder,
++    ) -> pyrowave_result;
++    /// Safe with an encode still on the GPU: Metal keeps what it reads alive.
++    pub fn pyrowave_encoder_destroy(encoder: pyrowave_encoder);
++    /// Wraps `input`, records one command buffer on the encoder's own queue and commits it.
++    pub fn pyrowave_encoder_encode_gpu(
++        encoder: pyrowave_encoder,
++        input: *const pyrowave_gpu_input,
++        rate_control: *const pyrowave_rate_control,
++    ) -> pyrowave_result;
++    /// Blocks until the last encode completes; `GENERIC` if it failed or there was none.
++    pub fn pyrowave_encoder_compute_num_packets(
++        encoder: pyrowave_encoder,
++        packet_boundary: usize,
++        num_packets: *mut usize,
++    ) -> pyrowave_result;
++    /// As above, counting only the packets of the first `bands` (0..=4) wavelet bands.
++    pub fn pyrowave_encoder_compute_num_critical_packets(
++        encoder: pyrowave_encoder,
++        bands: c_int,
++        packet_boundary: usize,
++        padding_size: usize,
++        num_packets: *mut usize,
++    ) -> pyrowave_result;
++    /// Blocks like the counts. `packets` has room for the count reported at this boundary;
++    /// `bitstream` has `size` bytes. A frame larger than `size` comes back cut short.
++    pub fn pyrowave_encoder_packetize(
++        encoder: pyrowave_encoder,
++        packets: *mut pyrowave_packet,
++        packet_boundary: usize,
++        out_packets: *mut usize,
++        bitstream: *mut c_void,
++        size: usize,
++    ) -> pyrowave_result;
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::mem::{align_of, offset_of, size_of};
++
++    /// The vendored header, whitespace collapsed, so a re-vendor that changes anything bound
++    /// here fails this test before it reaches a Mac.
++    fn header() -> String {
++        let raw = include_str!("../vendor/pyrowave-metal/pyrowave_metal.h");
++        raw.split_whitespace().collect::<Vec<_>>().join(" ")
++    }
++
++    fn squash(s: &str) -> String {
++        s.split_whitespace().collect::<Vec<_>>().join(" ")
++    }
++
++    #[test]
++    fn the_header_still_declares_what_is_bound() {
++        let h = header();
++        for decl in [
++            "#define PYROWAVE_API_VERSION_MAJOR 1",
++            "#define PYROWAVE_API_VERSION_MINOR 0",
++            "#define PYROWAVE_API_VERSION_PATCH 0",
++            "PYROWAVE_SUCCESS = 0, PYROWAVE_ERROR_GENERIC = -1, PYROWAVE_ERROR_INVALID_ARGUMENT = -2,
++             PYROWAVE_ERROR_OUT_OF_HOST_MEMORY = -3, PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY = -4,
++             PYROWAVE_ERROR_UNSUPPORTED_DEVICE = -5, PYROWAVE_ERROR_SHADER_COMPILATION = -6,
++             PYROWAVE_ERROR_CORRUPT_BITSTREAM = -7, PYROWAVE_ERROR_INT_MAX = 0x7fffffff",
++            "PYROWAVE_CHROMA_SUBSAMPLING_420 = 0, PYROWAVE_CHROMA_SUBSAMPLING_444 = 1,
++             PYROWAVE_CHROMA_SUBSAMPLING_INT_MAX = 0x7fffffff",
++            "typedef void *pyrowave_mtl_device;",
++            "typedef void *pyrowave_iosurface;",
++            "typedef struct pyrowave_device_opaque *pyrowave_device;",
++            "typedef struct pyrowave_encoder_opaque *pyrowave_encoder;",
++            "typedef void (*pyrowave_message_cb)(void *userdata, const char *msg);",
++            "typedef struct pyrowave_device_create_info { // The id<MTLDevice> to decode on, or NULL
++             to use the system default device. pyrowave_mtl_device mtl_device; // Optional message
++             callback, or NULL to print to stderr. pyrowave_message_cb message_callback;
++             void *message_userdata; } pyrowave_device_create_info;",
++            "pyrowave_device device; // Luma dimensions. For 420 subsampling both must be even.
++             // Both must be in the range [1, 16384], as the bitstream encodes them in 14 bits.
++             int width; int height; pyrowave_chroma_subsampling chroma; } pyrowave_encoder_create_info;",
++            "typedef struct pyrowave_packet { size_t offset; size_t size; } pyrowave_packet;",
++            "size_t maximum_bitstream_size; } pyrowave_rate_control;",
++            "typedef struct pyrowave_gpu_input { pyrowave_iosurface planes[3]; } pyrowave_gpu_input;",
++            "pyrowave_get_api_version(uint32_t *major, uint32_t *minor, uint32_t *patch);",
++            "pyrowave_result_to_string(pyrowave_result result);",
++            "pyrowave_device_create(const pyrowave_device_create_info *info, pyrowave_device *device);",
++            "pyrowave_device_destroy(pyrowave_device device);",
++            "pyrowave_device_report_performance_stats(pyrowave_device device, pyrowave_message_cb cb,
++             void *userdata, bool reset);",
++            "pyrowave_encoder_create(const pyrowave_encoder_create_info *info, pyrowave_encoder *encoder);",
++            "pyrowave_encoder_destroy(pyrowave_encoder encoder);",
++            "pyrowave_encoder_encode_gpu(pyrowave_encoder encoder, const pyrowave_gpu_input *input,
++             const pyrowave_rate_control *rate_control);",
++            "pyrowave_encoder_compute_num_packets(pyrowave_encoder encoder, size_t packet_boundary,
++             size_t *num_packets);",
++            "pyrowave_encoder_compute_num_critical_packets( pyrowave_encoder encoder, int bands,
++             size_t packet_boundary, size_t padding_size, size_t *num_packets);",
++            "pyrowave_encoder_packetize(pyrowave_encoder encoder, pyrowave_packet *packets,
++             size_t packet_boundary, size_t *out_packets, void *bitstream, size_t size);",
++        ] {
++            let want = squash(decl);
++            assert!(h.contains(&want), "pyrowave_metal.h no longer declares: {want}");
++        }
++    }
++
++    /// The C layouts on the 64-bit Apple ABI: pointers and `size_t` are 8 bytes, `int` and the
++    /// enums 4, and the create-info pads to its pointer's alignment.
++    #[cfg(target_pointer_width = "64")]
++    #[test]
++    fn structs_have_the_c_layout() {
++        assert_eq!(size_of::<pyrowave_result>(), 4);
++        assert_eq!(size_of::<pyrowave_chroma_subsampling>(), 4);
++        assert_eq!(
++            size_of::<pyrowave_message_cb>(),
++            8,
++            "a nullable function pointer"
++        );
++
++        assert_eq!(size_of::<pyrowave_device_create_info>(), 24);
++        assert_eq!(offset_of!(pyrowave_device_create_info, mtl_device), 0);
++        assert_eq!(offset_of!(pyrowave_device_create_info, message_callback), 8);
++        assert_eq!(
++            offset_of!(pyrowave_device_create_info, message_userdata),
++            16
++        );
++
++        assert_eq!(size_of::<pyrowave_encoder_create_info>(), 24);
++        assert_eq!(align_of::<pyrowave_encoder_create_info>(), 8);
++        assert_eq!(offset_of!(pyrowave_encoder_create_info, device), 0);
++        assert_eq!(offset_of!(pyrowave_encoder_create_info, width), 8);
++        assert_eq!(offset_of!(pyrowave_encoder_create_info, height), 12);
++        assert_eq!(offset_of!(pyrowave_encoder_create_info, chroma), 16);
++
++        assert_eq!(size_of::<pyrowave_packet>(), 16);
++        assert_eq!(offset_of!(pyrowave_packet, size), 8);
++        assert_eq!(size_of::<pyrowave_rate_control>(), 8);
++        assert_eq!(size_of::<pyrowave_gpu_input>(), 24);
++    }
++
++    /// Link check: the archive build.rs compiled resolves, and it is the version bound here.
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn the_archive_reports_the_bound_version() {
++        let (mut major, mut minor, mut patch) = (0u32, 0u32, 0u32);
++        // SAFETY: writes three u32s through live local pointers; touches no device.
++        unsafe { pyrowave_get_api_version(&mut major, &mut minor, &mut patch) };
++        assert_eq!(
++            (major, minor, patch),
++            (
++                PYROWAVE_API_VERSION_MAJOR,
++                PYROWAVE_API_VERSION_MINOR,
++                PYROWAVE_API_VERSION_PATCH
++            )
++        );
++    }
++}

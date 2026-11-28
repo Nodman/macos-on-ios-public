@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deckwire <deckwire@localhost>
+Date: Sat, 28 Nov 2026 12:33:26 +0000
+Subject: [PATCH 4/7] feat(host/encode): build the PyroWave wire framing on
+ macOS
+
+pyrowave_wire is pure Rust, but its gate tied it to Linux and Windows,
+where the pyrowave-sys packetize step lives. A macOS encoder must emit the
+same AU, so the module and pyrowave_mode_fits_rdo now build wherever the
+pyrowave feature is on.
+
+Add packetize_frame: the packetize step over the three calls both C APIs
+share (EncodedFrameQuery), with the checks pyrowave_ffi makes. Tests run
+it against a port of upstream's packetize, dense and chunked, including
+the Metal variant that stops at the buffer's end.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
+---
+ crates/host/pf-encode-core/src/lib.rs         |  13 +-
+ .../host/pf-encode-core/src/pyrowave_wire.rs  | 232 +++++++++++++++++-
+ 2 files changed, 238 insertions(+), 7 deletions(-)
+
+diff --git a/crates/host/pf-encode-core/src/lib.rs b/crates/host/pf-encode-core/src/lib.rs
+index 1829ba9..5fb15d5 100644
+--- a/crates/host/pf-encode-core/src/lib.rs
++++ b/crates/host/pf-encode-core/src/lib.rs
+@@ -1,8 +1,8 @@
+ //! The encode contract every backend implements: the [`Encoder`] trait and
+ //! its codec vocabulary. Plus the pieces the Linux backends in `pf-encode`
+ //! and the Windows ones in `pf-encode-win` share: the NVENC glue and session,
+-//! the slot-RFI policy, the loss-recovery env knobs, and the PyroWave wire
+-//! framing.
++//! the slot-RFI policy and the loss-recovery env knobs. The PyroWave wire
++//! framing serves the macOS backend too.
+ //!
+ //! Speaks `pf-frame` and `pf-driver-proto` only, so the IddCx driver can host it through
+ //! `pf-encode-win` without QUIC or GPU inventory. Backend selection stays in
+@@ -47,8 +47,9 @@ pub mod stall;
+ // Shared loss-recovery env knobs. Defaults and API clamps stay per-backend.
+ #[cfg(any(target_os = "linux", target_os = "windows"))]
+ pub mod policy;
+-// Shared PyroWave AU wire-framing — both platform backends emit this layout.
+-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "pyrowave"))]
++// Shared PyroWave AU wire-framing — every platform backend emits this layout. Pure, so it
++// builds wherever `pyrowave` is on, macOS included.
++#[cfg(feature = "pyrowave")]
+ pub mod pyrowave_wire;
+ // The pyrowave-sys calls both PyroWave backends make the same way, and the tests' decoder.
+ #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "pyrowave"))]
+@@ -56,11 +57,11 @@ pub mod pyrowave_ffi;
+ 
+ /// Whether a PyroWave mode fits the rate controller's packed 16-bit block
+ /// index: false ≈ 8K-class 4:4:4. Negotiator downgrades to 4:2:0; encoders refuse.
+-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "pyrowave"))]
++#[cfg(feature = "pyrowave")]
+ pub fn pyrowave_mode_fits_rdo(width: u32, height: u32, chroma444: bool) -> bool {
+     pyrowave_wire::block_count_32x32(width, height, chroma444) <= u16::MAX as u32
+ }
+-#[cfg(not(all(any(target_os = "linux", target_os = "windows"), feature = "pyrowave")))]
++#[cfg(not(feature = "pyrowave"))]
+ pub fn pyrowave_mode_fits_rdo(_width: u32, _height: u32, _chroma444: bool) -> bool {
+     false
+ }
+diff --git a/crates/host/pf-encode-core/src/pyrowave_wire.rs b/crates/host/pf-encode-core/src/pyrowave_wire.rs
+index 4046c20..c8e32a2 100644
+--- a/crates/host/pf-encode-core/src/pyrowave_wire.rs
++++ b/crates/host/pf-encode-core/src/pyrowave_wire.rs
+@@ -9,7 +9,9 @@
+ //! `used` is zeroed.
+ //!
+ //! No GPU/FFI. Tests below pin the walk. Clients parse this exact layout, so
+-//! both backends emit it from here. See `design/pyrowave-codec-plan.md`.
++//! every backend emits it from here: the Vulkan encoders on Linux and Windows,
++//! and the Metal one on macOS, which packetizes through [`packetize_frame`].
++//! See `design/pyrowave-codec-plan.md`.
+ 
+ pub const WINDOW_PREFIX: usize = 4;
+ const WIN_PACKED: u16 = 0;
+@@ -187,6 +189,74 @@ impl FrameBudget {
+     }
+ }
+ 
++/// The three questions a PyroWave encoder's C API answers about the frame it last encoded.
++/// The Vulkan C API (`pyrowave.h`) and the Metal one (`pyrowave_metal.h`) share them, so
++/// [`packetize_frame`] is one step for any encoder that answers them.
++pub trait EncodedFrameQuery {
++    /// `compute_num_packets`: packets the frame needs when each holds at most `boundary` bytes.
++    fn count(&mut self, boundary: usize) -> anyhow::Result<usize>;
++    /// `compute_num_critical_packets`, no padding: how many of those hold the first `bands`
++    /// wavelet bands.
++    fn count_head(&mut self, bands: i32, boundary: usize) -> anyhow::Result<usize>;
++    /// `packetize`: the frame copied into `out` as packets of at most `boundary` bytes, each
++    /// `(offset, size)` written to `packets`, which holds [`Self::count`]`(boundary)` entries.
++    /// Returns how many it wrote.
++    fn write(
++        &mut self,
++        packets: &mut [(usize, usize)],
++        boundary: usize,
++        out: &mut [u8],
++    ) -> anyhow::Result<usize>;
++}
++
++/// Packetize the frame `frame` last encoded into `bitstream`, which the encoder may fill up to
++/// `cap` bytes, and stamp the colour bits on the first packet: `(offset, size)` per packet, and
++/// how many leading packets are the head ([`HEAD_BANDS`]). Dense mode (`None`) is exactly one
++/// packet; chunked mode is the sequence header, then one packet per block, for [`AuLayout`].
++pub fn packetize_frame(
++    frame: &mut impl EncodedFrameQuery,
++    bitstream: &mut [u8],
++    cap: usize,
++    wire_chunk: Option<usize>,
++    pq: bool,
++) -> anyhow::Result<(Vec<(usize, usize)>, usize)> {
++    use anyhow::bail;
++    if bitstream.len() < cap {
++        bail!(
++            "pyrowave: {}-byte output under its {cap}-byte cap",
++            bitstream.len()
++        );
++    }
++    // A boundary of one byte closes a packet after every block.
++    let boundary = if wire_chunk.is_some() { 1 } else { cap };
++    let n = frame.count(boundary)?;
++    if n == 0 || (wire_chunk.is_none() && n != 1) {
++        bail!("pyrowave: unexpected packet count {n} at boundary {boundary}");
++    }
++    // The Vulkan packetize ignores its size argument and the Metal one stops short at it, so
++    // the frame is proved to fit `cap` first: dense by the count above, chunked by this one.
++    if wire_chunk.is_some() {
++        let whole = frame.count(cap)?;
++        if whole != 1 {
++            bail!("pyrowave: AU exceeds its {cap}-byte buffer ({whole} packets at that boundary)");
++        }
++    }
++    let mut packets = vec![(0, 0); n];
++    let written = frame.write(&mut packets, boundary, &mut bitstream[..cap])?;
++    packets.truncate(written.clamp(1, n));
++    // PyroWave signals centred siting; the hosts' 4:2:0 sources are left-sited (BT.2020/PQ
++    // when `pq`). Stamp it so clients that read the bits site chroma right.
++    if let Some(&(offset, _)) = packets.first() {
++        stamp_color_bits(bitstream, offset, pq);
++    }
++    let head = match wire_chunk {
++        Some(_) => frame.count_head(HEAD_BANDS, boundary)?,
++        None => 1,
++    };
++    let head = head.min(packets.len());
++    Ok((packets, head))
++}
++
+ /// Frame `packets` (offset, size into `bitstream`) into the wire AU: [`AuLayout`] laid into a
+ /// `Vec`. `None` copies the single dense packet.
+ pub fn build_au(
+@@ -1046,6 +1116,166 @@ mod tests {
+         assert!(unwindow(&packed, chunk).is_err(), "non-zero padding");
+     }
+ 
++    /// An encoder as its C API answers after an encode: upstream's `compute_num_critical_packets`
++    /// and `packetize` (`pyrowave_bitstream.cpp`, the Vulkan `Encoder::Impl` twin) over blocks of
++    /// `sizes` bytes, zero for an uncoded block, behind an 8-byte sequence header. The first
++    /// `head_blocks` blocks are the head bands. `size_bound` is the Metal packetize, which stops
++    /// short of `out`'s end instead of writing past it.
++    struct Upstream {
++        sizes: Vec<usize>,
++        head_blocks: usize,
++        size_bound: bool,
++    }
++
++    impl Upstream {
++        fn new(sizes: &[usize], head_blocks: usize) -> Upstream {
++            Upstream {
++                sizes: sizes.to_vec(),
++                head_blocks,
++                size_bound: true,
++            }
++        }
++
++        fn split(&self, blocks: usize, boundary: usize) -> usize {
++            let (mut n, mut in_packet) = (0, 8);
++            for &size in self.sizes[..blocks].iter().filter(|&&s| s != 0) {
++                if in_packet + size > boundary {
++                    in_packet = 0;
++                    n += 1;
++                }
++                in_packet += size;
++            }
++            n + usize::from(in_packet != 0)
++        }
++    }
++
++    impl EncodedFrameQuery for Upstream {
++        fn count(&mut self, boundary: usize) -> anyhow::Result<usize> {
++            Ok(self.split(self.sizes.len(), boundary))
++        }
++
++        fn count_head(&mut self, bands: i32, boundary: usize) -> anyhow::Result<usize> {
++            assert_eq!(bands, HEAD_BANDS);
++            Ok(self.split(self.head_blocks, boundary))
++        }
++
++        fn write(
++            &mut self,
++            packets: &mut [(usize, usize)],
++            boundary: usize,
++            out: &mut [u8],
++        ) -> anyhow::Result<usize> {
++            // Sequence 5, extended; the colour byte is left zero, as PyroWave writes it.
++            out[..8].copy_from_slice(&[0, 0, 0, 0xd0, 0, 0, 0, 0]);
++            let (mut n, mut in_packet, mut start, mut at) = (0, 8, 0, 8);
++            for (i, &size) in self.sizes.iter().enumerate().filter(|(_, s)| **s != 0) {
++                if in_packet + size > boundary {
++                    packets[n] = (start, in_packet);
++                    n += 1;
++                    in_packet = 0;
++                    start = at;
++                }
++                if self.size_bound && at + size > out.len() {
++                    return Ok(n);
++                }
++                out[at..at + size].fill((i % 251) as u8 + 1);
++                at += size;
++                in_packet += size;
++            }
++            if in_packet != 0 {
++                packets[n] = (start, in_packet);
++                n += 1;
++            }
++            Ok(n)
++        }
++    }
++
++    /// Dense mode is one packet holding the header and every coded block, with left siting
++    /// stamped into the header's colour byte; PQ adds BT.2020, PQ and the BT.2020 matrix.
++    #[test]
++    fn a_dense_frame_is_one_stamped_packet() {
++        let sizes = [400, 0, 1200, 36, 0, 8];
++        for (pq, colour) in [(false, 0x80), (true, 0xb8)] {
++            let mut frame = Upstream::new(&sizes, 2);
++            let mut bs = vec![0xeeu8; 4096];
++            let (packets, head) = packetize_frame(&mut frame, &mut bs, 4096, None, pq).unwrap();
++            assert_eq!(packets, vec![(0, 8 + 400 + 1200 + 36 + 8)]);
++            assert_eq!(head, 1);
++            assert_eq!(bs[3], 0xd0, "the sequence is untouched");
++            assert_eq!(bs[7], colour);
++            assert_eq!(bs[8], 1, "block 0 follows the header");
++            assert_eq!(
++                bs[8 + 400],
++                3,
++                "block 1 is not coded, block 2 follows block 0"
++            );
++        }
++    }
++
++    /// Chunked mode is the header alone, then one packet per coded block, and the head counts
++    /// the header plus the head bands' coded blocks.
++    #[test]
++    fn a_chunked_frame_is_one_packet_per_block() {
++        let sizes = [400, 0, 1200, 36, 0, 8];
++        let mut frame = Upstream::new(&sizes, 3);
++        let mut bs = vec![0u8; 4096];
++        let (packets, head) =
++            packetize_frame(&mut frame, &mut bs, 4096, Some(1408), false).unwrap();
++        assert_eq!(
++            packets,
++            vec![(0, 8), (8, 400), (408, 1200), (1608, 36), (1644, 8)]
++        );
++        assert_eq!(head, 3, "header, block 0 and block 2");
++        assert_eq!(bs[7], 0x80);
++        let au = build_au(&packets, &bs, Some(1408), head);
++        assert_eq!(unwindow(&au, 1408).unwrap().len(), 8 + 400 + 1200 + 36 + 8);
++    }
++
++    /// A frame that does not fit the cap is refused in either mode, before the packetize call
++    /// could write past it (Vulkan) or stop short of it (Metal).
++    #[test]
++    fn a_frame_past_its_cap_is_refused() {
++        let sizes = [2000, 2000, 2000];
++        for wire_chunk in [None, Some(1408)] {
++            for size_bound in [false, true] {
++                let mut frame = Upstream {
++                    size_bound,
++                    ..Upstream::new(&sizes, 1)
++                };
++                let mut bs = vec![0u8; 8192];
++                let err = packetize_frame(&mut frame, &mut bs, 4096, wire_chunk, false);
++                assert!(err.is_err(), "{wire_chunk:?} {size_bound}");
++            }
++        }
++        let mut frame = Upstream::new(&sizes, 1);
++        let mut short = vec![0u8; 100];
++        assert!(packetize_frame(&mut frame, &mut short, 4096, None, false).is_err());
++    }
++
++    /// An encoder that answers a dense count other than one is refused, not half-copied.
++    #[test]
++    fn a_dense_count_other_than_one_is_refused() {
++        struct Two;
++        impl EncodedFrameQuery for Two {
++            fn count(&mut self, _: usize) -> anyhow::Result<usize> {
++                Ok(2)
++            }
++            fn count_head(&mut self, _: i32, _: usize) -> anyhow::Result<usize> {
++                unreachable!()
++            }
++            fn write(
++                &mut self,
++                _: &mut [(usize, usize)],
++                _: usize,
++                _: &mut [u8],
++            ) -> anyhow::Result<usize> {
++                panic!("no copy after a bad count")
++            }
++        }
++        let mut bs = vec![0u8; 64];
++        assert!(packetize_frame(&mut Two, &mut bs, 64, None, false).is_err());
++    }
++
+     /// The only floor is 64 KiB a frame: a low rate at a low frame rate is honoured.
+     #[test]
+     fn frame_budget_floors_at_64_kib_a_frame() {

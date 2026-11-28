@@ -1,0 +1,792 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deckwire <deckwire@localhost>
+Date: Sat, 28 Nov 2026 12:39:36 +0000
+Subject: [PATCH 6/7] feat(host/encode): encode PyroWave on macOS with the
+ Metal port
+
+A session that negotiates PyroWave on a Mac now opens upstream's Metal
+encoder on the IOSurface behind each ScreenCaptureKit buffer: no copy,
+no conversion. One encode is in flight; poll packetizes through
+packetize_frame and frames the AU with pyrowave_wire, so clients decode
+it unchanged.
+
+The encoder takes full-range 8-bit 4:2:0 only. 4:4:4, 10-bit, HDR and
+studio range are refused at open, and any other capture buffer at
+submit, as terminal errors: encoding them would give wrong colours.
+Every call into PyroWave runs in an autorelease pool; the encode thread
+has none.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VGr9BKRKaatj2KAGpoFe2j
+---
+ Cargo.lock                                    |   2 +
+ crates/host/pf-encode/Cargo.toml              |  19 +-
+ .../pf-encode/src/enc/macos/pyrowave_metal.rs | 416 ++++++++++++++++++
+ .../src/enc/macos/pyrowave_metal_mode.rs      | 194 ++++++++
+ crates/host/pf-encode/src/lib.rs              |  11 +
+ crates/host/pf-encode/src/resolve/macos.rs    |  21 +-
+ 6 files changed, 656 insertions(+), 7 deletions(-)
+ create mode 100644 crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
+ create mode 100644 crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 185cf21..654f2bd 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3803,6 +3803,7 @@ dependencies = [
+  "libc",
+  "libloading 0.9.0",
+  "nvidia-video-codec-sdk",
++ "objc2",
+  "objc2-core-foundation",
+  "objc2-core-media",
+  "objc2-core-video",
+@@ -3818,6 +3819,7 @@ dependencies = [
+  "pf-vaapi",
+  "pf-zerocopy",
+  "punktfunk-core",
++ "pyrowave-metal-sys",
+  "pyrowave-sys",
+  "rustix",
+  "serde",
+diff --git a/crates/host/pf-encode/Cargo.toml b/crates/host/pf-encode/Cargo.toml
+index 0522695..a0210f7 100644
+--- a/crates/host/pf-encode/Cargo.toml
++++ b/crates/host/pf-encode/Cargo.toml
+@@ -1,5 +1,5 @@
+ # Hardware/software video encode: the per-vendor backends (NVENC, VAAPI, AMF, QSV, Vulkan-Video,
+-# PyroWave, openh264) behind one `Encoder` trait + `open_video` selector. Speaks pf-frame
++# VideoToolbox, PyroWave, openh264) behind one `Encoder` trait + `open_video` selector. Speaks pf-frame
+ # (CapturedFrame/PixelFormat/dxgi identity) and pf-zerocopy (CUDA), never pf-capture — the
+ # capture→encode edge is one-way.
+ [package]
+@@ -8,7 +8,7 @@ version.workspace = true
+ edition.workspace = true
+ rust-version.workspace = true
+ license = "MIT OR Apache-2.0"
+-description = "punktfunk host video encode: NVENC/VAAPI/AMF/QSV/Vulkan-Video/PyroWave/openh264 backends behind one Encoder trait."
++description = "punktfunk host video encode: NVENC/VAAPI/AMF/QSV/Vulkan-Video/VideoToolbox/PyroWave/openh264 backends behind one Encoder trait."
+ publish = false
+ 
+ [dependencies]
+@@ -82,6 +82,10 @@ objc2-core-foundation = { workspace = true }
+ objc2-core-video = { workspace = true }
+ objc2-core-media = { workspace = true }
+ objc2-video-toolbox = { workspace = true }
++# PyroWave on macOS (enc/macos/pyrowave_metal.rs): upstream's Metal encoder, and the autorelease
++# pool every call into it runs in. Only under `pyrowave`.
++pyrowave-metal-sys = { path = "../../codec/pyrowave-metal-sys", optional = true }
++objc2 = { workspace = true, optional = true }
+ 
+ [features]
+ default = []
+@@ -89,8 +93,15 @@ default = []
+ nvenc = ["dep:nvidia-video-codec-sdk", "pf-encode-core/nvenc", "pf-encode-win/nvenc"]
+ # Raw Vulkan-Video HEVC/AV1 encode on Linux (reuses the `ash` bindings; no new dep).
+ vulkan-encode = ["pf-encode-core/vulkan-encode"]
+-# PyroWave — the opt-in wired-LAN intra-only wavelet codec (Linux encode backend).
+-pyrowave = ["dep:pyrowave-sys", "pf-encode-core/pyrowave", "pf-encode-win/pyrowave"]
++# PyroWave — the opt-in wired-LAN intra-only wavelet codec (the Linux, Windows and macOS encode
++# backends; macOS builds upstream's Metal port, which needs Xcode's command line tools).
++pyrowave = [
++    "dep:pyrowave-sys",
++    "dep:pyrowave-metal-sys",
++    "dep:objc2",
++    "pf-encode-core/pyrowave",
++    "pf-encode-win/pyrowave",
++]
+ # Native Intel QSV via the statically linked VPL dispatcher (Windows; runtime GPU
+ # libs come from the Intel driver store; design/native-qsv-encoder.md). ⚠ Like `nvenc`: hand
+ # builds need this feature or an Intel box has no QSV path.
+diff --git a/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs b/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
+new file mode 100644
+index 0000000..2357ddf
+--- /dev/null
++++ b/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
+@@ -0,0 +1,416 @@
++//! PyroWave host encoder on macOS: upstream's Metal port (`pyrowave-metal-sys`) reading the
++//! IOSurface behind each ScreenCaptureKit buffer, with no copy and no conversion. Every frame is
++//! intra, so keyframe requests and reference invalidation do nothing. Opened only for a session
++//! that negotiated `CODEC_PYROWAVE`; [`super::pyrowave_metal_mode`] holds what it accepts.
++//!
++//! One encode is in flight at a time. The encoder object owns one set of scratch buffers and the
++//! next encode overwrites the last one's result, so `submit` first retires the frame before it.
++//! `submit` commits the command buffer on the encoder's own queue and returns; `poll` waits for
++//! it, packetizes, and frames the AU with [`crate::pyrowave_wire`] as the Linux and Windows
++//! hosts do, so clients decode it unchanged. The wire sequence is the encoder object's own
++//! counter, which counts every encode: the object is never rebuilt, so it never restarts.
++//!
++//! Every call into PyroWave runs Objective-C that hands back autoreleased objects, so each sits
++//! in its own autorelease pool: the encode thread has none, and a command buffer left in the
++//! thread's pool keeps the frame's IOSurface out of the capture pool for good.
++//!
++//! The PyroWave device (the Metal device and its compiled pipelines) is created once per process
++//! and shared by every session's encoder. It is never destroyed, so it outlives them all.
++
++use crate::pyrowave_metal_mode::{check_frame, check_open};
++use crate::pyrowave_wire::{build_au, packetize_frame, AuStream, EncodedFrameQuery, FrameBudget};
++use crate::{EncodedFrame, Encoder, EncoderCaps, OpenParams, TerminalEncoderError};
++use anyhow::{anyhow, bail, ensure, Result};
++use objc2::rc::autoreleasepool;
++use objc2_core_foundation::CFRetained;
++use objc2_core_video::{
++    CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetIOSurface,
++    CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
++};
++use pf_frame::{CapturedFrame, FramePayload};
++use pyrowave_metal_sys as pw;
++use std::collections::VecDeque;
++use std::ffi::{c_char, c_void, CStr};
++use std::ptr;
++use std::sync::OnceLock;
++use std::time::{Duration, Instant};
++
++/// Headroom over the per-frame rate budget for the packetize output. The rate controller keeps
++/// the frame under the budget (local patch 0001 keeps it honest).
++const BS_SLACK: usize = 256 * 1024;
++
++/// How often `PUNKTFUNK_PERF` reports PyroWave's GPU pass timings.
++const PERF_EVERY: Duration = Duration::from_secs(2);
++
++fn check(r: pw::pyrowave_result, what: &str) -> Result<()> {
++    if r == pw::PYROWAVE_SUCCESS {
++        return Ok(());
++    }
++    // SAFETY: returns a static NUL-terminated string for any value, never NULL.
++    let text = unsafe { CStr::from_ptr(pw::pyrowave_result_to_string(r)) };
++    bail!("pyrowave-metal {what}: {} ({r})", text.to_string_lossy())
++}
++
++/// PyroWave's own log lines (failed shader compiles, unsupported GPUs, failed command buffers).
++/// Runs on the thread inside the PyroWave call that logs.
++unsafe extern "C" fn log_warning(_: *mut c_void, msg: *const c_char) {
++    if !msg.is_null() {
++        // SAFETY: PyroWave passes a NUL-terminated string that lives for this call.
++        let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
++        tracing::warn!(%msg, "pyrowave-metal");
++    }
++}
++
++/// The `PUNKTFUNK_PERF` report: GPU time per pass, then Metal's memory counters.
++unsafe extern "C" fn log_perf(_: *mut c_void, msg: *const c_char) {
++    if !msg.is_null() {
++        // SAFETY: as in `log_warning`.
++        let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
++        tracing::info!(%msg, "pyrowave-metal GPU timing");
++    }
++}
++
++/// The process's PyroWave device, created on first use and never destroyed.
++struct Device(pw::pyrowave_device);
++
++// SAFETY: after `pyrowave_device_create` the device object is read-only, except the encode
++// pipelines `pyrowave_encoder_create` compiles under the device's own mutex and the timestamp
++// collector, which locks itself. Its Metal objects have no thread affinity.
++unsafe impl Send for Device {}
++// SAFETY: as above.
++unsafe impl Sync for Device {}
++
++/// The shared device. A failure is kept too: no supported GPU, or a shader that does not compile,
++/// is the same answer on every ask.
++fn device() -> Result<pw::pyrowave_device> {
++    static DEVICE: OnceLock<std::result::Result<Device, String>> = OnceLock::new();
++    let made = DEVICE.get_or_init(|| {
++        let info = pw::pyrowave_device_create_info {
++            mtl_device: ptr::null_mut(),
++            message_callback: Some(log_warning),
++            message_userdata: ptr::null_mut(),
++        };
++        let mut dev: pw::pyrowave_device = ptr::null_mut();
++        // SAFETY: a create-info of plain values that outlives the call; NULL picks the system
++        // default device; the callback is a `'static` function that needs no userdata.
++        let r = autoreleasepool(|_| unsafe { pw::pyrowave_device_create(&info, &mut dev) });
++        match check(r, "create the device") {
++            Ok(()) if !dev.is_null() => Ok(Device(dev)),
++            Ok(()) => Err("pyrowave-metal create the device: no device returned".into()),
++            Err(e) => Err(format!("{e:#}")),
++        }
++    });
++    match made {
++        Ok(d) => Ok(d.0),
++        Err(e) => Err(anyhow::Error::new(TerminalEncoderError).context(e.clone())),
++    }
++}
++
++/// The encoder's answers about the frame it last encoded, for [`packetize_frame`]. Each call
++/// blocks until that encode completes.
++struct Query(pw::pyrowave_encoder);
++
++impl EncodedFrameQuery for Query {
++    fn count(&mut self, boundary: usize) -> Result<usize> {
++        let mut n = 0usize;
++        // SAFETY: a live encoder used from this thread only; `n` outlives the call.
++        let r = unsafe { pw::pyrowave_encoder_compute_num_packets(self.0, boundary, &mut n) };
++        check(r, "compute_num_packets")?;
++        Ok(n)
++    }
++
++    fn count_head(&mut self, bands: i32, boundary: usize) -> Result<usize> {
++        let mut n = 0usize;
++        // SAFETY: as in `count`; `bands` is `HEAD_BANDS`, inside the 0..=4 the API takes.
++        let r = unsafe {
++            pw::pyrowave_encoder_compute_num_critical_packets(self.0, bands, boundary, 0, &mut n)
++        };
++        check(r, "compute_num_critical_packets")?;
++        Ok(n)
++    }
++
++    fn write(
++        &mut self,
++        packets: &mut [(usize, usize)],
++        boundary: usize,
++        out: &mut [u8],
++    ) -> Result<usize> {
++        let mut raw = vec![pw::pyrowave_packet::default(); packets.len()];
++        let mut n = 0usize;
++        // SAFETY: `raw` holds the packet count the caller asked for at this boundary, and `out`
++        // is a live buffer of `out.len()` bytes the call writes at most.
++        let r = unsafe {
++            pw::pyrowave_encoder_packetize(
++                self.0,
++                raw.as_mut_ptr(),
++                boundary,
++                &mut n,
++                out.as_mut_ptr().cast(),
++                out.len(),
++            )
++        };
++        check(r, "packetize")?;
++        ensure!(
++            n <= raw.len(),
++            "pyrowave-metal: packetize wrote {n} of {} packets",
++            raw.len()
++        );
++        for (to, p) in packets.iter_mut().zip(&raw[..n]) {
++            ensure!(
++                p.offset
++                    .checked_add(p.size)
++                    .is_some_and(|end| end <= out.len()),
++                "pyrowave-metal: packet {p:?} outside its {}-byte buffer",
++                out.len()
++            );
++            *to = (p.offset, p.size);
++        }
++        Ok(n)
++    }
++}
++
++/// The frame on the GPU, kept until `poll` packetizes it.
++struct InFlight {
++    pts_ns: u64,
++    /// Submit-time cap and chunking; a later retarget cannot change this frame's AU.
++    cap: usize,
++    wire_chunk: Option<usize>,
++    /// Keeps the captured buffer, and the IOSurface the GPU reads, out of the capture pool
++    /// until the encode completes.
++    _buffer: CFRetained<CVPixelBuffer>,
++}
++
++pub(crate) struct PyroWaveMetalEncoder {
++    enc: pw::pyrowave_encoder,
++    dev: pw::pyrowave_device,
++    width: u32,
++    height: u32,
++    fps: u32,
++    budget: FrameBudget,
++    /// Boundary and streamed-AU cursor, as every PyroWave encoder holds.
++    stream: AuStream,
++    bitstream: Vec<u8>,
++    inflight: Option<InFlight>,
++    pending: VecDeque<EncodedFrame>,
++    perf_at: Option<Instant>,
++}
++
++// SAFETY: the encode thread drives the encoder, one call at a time; PyroWave locks nothing and
++// needs nothing more. Its Metal objects have no thread affinity, and the retained buffer is a
++// CF object, which retains and releases atomically.
++unsafe impl Send for PyroWaveMetalEncoder {}
++
++impl PyroWaveMetalEncoder {
++    pub(crate) fn open(p: &OpenParams) -> Result<PyroWaveMetalEncoder> {
++        check_open(p)?;
++        let dev = device()?;
++        let info = pw::pyrowave_encoder_create_info {
++            device: dev,
++            width: p.width as i32,
++            height: p.height as i32,
++            chroma: pw::PYROWAVE_CHROMA_SUBSAMPLING_420,
++        };
++        let mut enc: pw::pyrowave_encoder = ptr::null_mut();
++        // SAFETY: the shared device outlives every encoder; `info` outlives the call. The first
++        // create compiles the encode pipelines under the device's lock.
++        let r = autoreleasepool(|_| unsafe { pw::pyrowave_encoder_create(&info, &mut enc) });
++        check(r, "create the encoder")?;
++        ensure!(
++            !enc.is_null(),
++            "pyrowave-metal create the encoder: none returned"
++        );
++        let fps = p.fps.max(1);
++        let budget = FrameBudget::new(p.bitrate_bps.max(1_000_000), fps);
++        tracing::info!(
++            width = p.width,
++            height = p.height,
++            fps,
++            budget_kib = budget.bytes / 1024,
++            "pyrowave-metal encoder open (8-bit 4:2:0, full range)"
++        );
++        Ok(PyroWaveMetalEncoder {
++            enc,
++            dev,
++            width: p.width,
++            height: p.height,
++            fps,
++            budget,
++            stream: AuStream::default(),
++            bitstream: Vec::new(),
++            inflight: None,
++            pending: VecDeque::new(),
++            perf_at: None,
++        })
++    }
++
++    /// Packetize the in-flight frame into `pending`. The frame is retired even when this fails:
++    /// a failed encode has completed, so nothing of it is left on the GPU.
++    fn retire(&mut self) -> Result<()> {
++        let Some(fr) = self.inflight.take() else {
++            return Ok(());
++        };
++        let mut query = Query(self.enc);
++        self.bitstream.resize(fr.cap, 0);
++        let bitstream = &mut self.bitstream;
++        // No PQ bit: the session is SDR (`check_open`).
++        let (packets, head) = autoreleasepool(|_| {
++            packetize_frame(&mut query, bitstream, fr.cap, fr.wire_chunk, false)
++        })?;
++        let au = build_au(&packets, &self.bitstream, fr.wire_chunk, head);
++        if fr.wire_chunk.is_some() {
++            self.budget.observe(&packets, au.len());
++        }
++        self.pending.push_back(EncodedFrame {
++            data: au,
++            pts_ns: fr.pts_ns,
++            keyframe: true,
++            recovery_anchor: false,
++            recovery_point: false,
++            recovery_close: false,
++            chunk_aligned: fr.wire_chunk.is_some(),
++        });
++        self.report_perf();
++        Ok(())
++    }
++
++    /// `PUNKTFUNK_PERF`: PyroWave's GPU time per pass, every [`PERF_EVERY`]. The first report
++    /// turns its collection on.
++    fn report_perf(&mut self) {
++        if !pf_host_config::config().perf {
++            return;
++        }
++        let now = Instant::now();
++        if self
++            .perf_at
++            .is_some_and(|t| now.duration_since(t) < PERF_EVERY)
++        {
++            return;
++        }
++        self.perf_at = Some(now);
++        // SAFETY: the shared device lives for the process; `log_perf` needs no userdata.
++        autoreleasepool(|_| unsafe {
++            pw::pyrowave_device_report_performance_stats(
++                self.dev,
++                Some(log_perf),
++                ptr::null_mut(),
++                true,
++            )
++        });
++    }
++}
++
++impl Encoder for PyroWaveMetalEncoder {
++    fn submit(&mut self, frame: &CapturedFrame) -> Result<()> {
++        let FramePayload::PixelBuffer(buffer) = &frame.payload else {
++            return Err(anyhow::Error::new(TerminalEncoderError)
++                .context("pyrowave-metal takes ScreenCaptureKit pixel buffers only"));
++        };
++        let buffer = &buffer.0;
++        let size = (
++            CVPixelBufferGetWidth(buffer) as u32,
++            CVPixelBufferGetHeight(buffer) as u32,
++        );
++        check_frame(
++            frame.format,
++            CVPixelBufferGetPixelFormatType(buffer),
++            size,
++            (self.width, self.height),
++        )?;
++        let surface = CVPixelBufferGetIOSurface(Some(buffer))
++            .ok_or_else(|| anyhow!("pyrowave-metal: the capture buffer has no IOSurface"))?;
++        // The next encode overwrites this one's result: packetize it first.
++        self.retire()?;
++        let input = pw::pyrowave_gpu_input {
++            planes: [
++                ptr::from_ref(&*surface).cast_mut().cast(),
++                ptr::null_mut(),
++                ptr::null_mut(),
++            ],
++        };
++        let rc = pw::pyrowave_rate_control {
++            maximum_bitstream_size: self.budget.rate_control(self.stream.wire_chunk.is_some()),
++        };
++        // SAFETY: a live encoder on this thread only. `surface` retains the IOSurface through
++        // the call, which wraps it in textures the committed command buffer retains.
++        let r =
++            autoreleasepool(|_| unsafe { pw::pyrowave_encoder_encode_gpu(self.enc, &input, &rc) });
++        check(r, "encode_gpu")?;
++        self.inflight = Some(InFlight {
++            pts_ns: frame.pts_ns,
++            cap: self.budget.bytes + BS_SLACK,
++            wire_chunk: self.stream.wire_chunk,
++            _buffer: buffer.clone(),
++        });
++        Ok(())
++    }
++
++    fn caps(&self) -> EncoderCaps {
++        // No RFI: every frame is intra. ScreenCaptureKit draws the pointer; this backend never
++        // reads `frame.cursor`, and it encodes the captured size as it is.
++        EncoderCaps::default()
++    }
++
++    fn poll(&mut self) -> Result<Option<EncodedFrame>> {
++        self.stream.check_whole_poll()?;
++        if self.pending.is_empty() {
++            self.retire()?;
++        }
++        Ok(self.pending.pop_front())
++    }
++
++    fn supports_chunked_poll(&self) -> bool {
++        self.stream.supports_chunked_poll()
++    }
++
++    fn poll_chunk(&mut self) -> Result<Option<crate::AuChunk>> {
++        if let Some(chunk) = self.stream.next_open() {
++            return Ok(Some(chunk));
++        }
++        if self.pending.is_empty() {
++            self.retire()?;
++        }
++        Ok(self.pending.pop_front().and_then(|f| self.stream.cut(f)))
++    }
++
++    /// Forfeit the frames not yet polled and keep the encoder object: it holds per-frame
++    /// scratch and the wire sequence, and a fresh object restarts the sequence, which clients
++    /// read as up to four stale frames to drop. Metal keeps an abandoned encode's resources
++    /// alive, so nothing waits for it.
++    fn reset(&mut self) -> bool {
++        self.stream.reset();
++        self.inflight = None;
++        self.pending.clear();
++        true
++    }
++
++    fn reconfigure_bitrate(&mut self, bps: u64) -> bool {
++        self.budget.retarget(bps.max(1_000_000));
++        true
++    }
++
++    /// The rate the budget enforces: the request, or more at the 64 KiB-a-frame floor.
++    fn applied_bitrate_bps(&self) -> Option<u64> {
++        Some(self.budget.bytes as u64 * 8 * u64::from(self.fps))
++    }
++
++    fn set_wire_chunking(&mut self, shard_payload: usize) {
++        if self.stream.set_chunking(shard_payload) {
++            tracing::info!(
++                shard_payload,
++                "pyrowave-metal: datagram-aligned packetization on (partial-frame loss mode)"
++            );
++        }
++    }
++
++    fn flush(&mut self) -> Result<()> {
++        self.retire()
++    }
++}
++
++impl Drop for PyroWaveMetalEncoder {
++    fn drop(&mut self) {
++        // SAFETY: this encoder's own handle, destroyed once; the shared device outlives it, and
++        // Metal keeps an in-flight encode's resources alive past the destroy.
++        autoreleasepool(|_| unsafe { pw::pyrowave_encoder_destroy(self.enc) });
++    }
++}
+diff --git a/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs b/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
+new file mode 100644
+index 0000000..6276c6f
+--- /dev/null
++++ b/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
+@@ -0,0 +1,194 @@
++//! What the Metal PyroWave encoder takes: the sessions it opens and the capture buffers it
++//! encodes. Pure, so its table runs on every target; `pyrowave_metal` is the shell that
++//! calls it.
++//!
++//! The encoder reads ScreenCaptureKit's biplanar surface as it is, with no conversion of its
++//! own, and the stream's colour comes from that surface: 8-bit 4:2:0 under the BT.709 matrix
++//! (the capture plan's `matrix_709`) at full range (`420f`). PyroWave sessions are always full
++//! range. A 4:4:4, 10-bit or HDR session would need a conversion this backend does not have,
++//! so it is refused at open; negotiation never offers one (`can_encode_444` and
++//! `can_encode_10bit` answer no for PyroWave on macOS).
++
++use crate::{ChromaFormat, OpenParams, TerminalEncoderError};
++use anyhow::{bail, Result};
++use pf_frame::PixelFormat;
++
++/// `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`: 8-bit luma plane, interleaved 4:2:0 chroma
++/// plane, full range.
++pub(crate) const NV12_FULL_RANGE: u32 = u32::from_be_bytes(*b"420f");
++
++/// A deterministic refusal: the reset ladder ends the session instead of rebuilding.
++fn terminal(what: String) -> anyhow::Error {
++    anyhow::Error::new(TerminalEncoderError).context(what)
++}
++
++/// Refuse a session this encoder cannot encode as negotiated.
++pub(crate) fn check_open(p: &OpenParams) -> Result<()> {
++    let (w, h) = (p.width, p.height);
++    if p.chroma == ChromaFormat::Yuv444 {
++        return Err(terminal(format!(
++            "pyrowave-metal encodes 4:2:0 only, not the {w}x{h} 4:4:4 session"
++        )));
++    }
++    if p.bit_depth > 8 || p.hdr {
++        return Err(terminal(format!(
++            "pyrowave-metal encodes 8-bit SDR only, not a {}-bit {} session",
++            p.bit_depth,
++            if p.hdr { "HDR" } else { "SDR" }
++        )));
++    }
++    if !p.full_range {
++        return Err(terminal(
++            "pyrowave-metal encodes full range only, and the session asked for studio".into(),
++        ));
++    }
++    if w % 2 != 0 || h % 2 != 0 {
++        return Err(terminal(format!(
++            "pyrowave 4:2:0 needs even dimensions (got {w}x{h})"
++        )));
++    }
++    if !crate::pyrowave_mode_fits_rdo(w, h, false) {
++        return Err(terminal(format!(
++            "pyrowave 4:2:0 at {w}x{h} exceeds the rate controller's 16-bit block index — \
++             lower the resolution"
++        )));
++    }
++    Ok(())
++}
++
++/// Refuse a captured buffer that is not the session's own picture: full-range NV12 of exactly
++/// `session` size, the size the encoder's IOSurface check demands. `buffer` is the pixel
++/// buffer's own format type and size. A wrong layout or range is the capture's configuration,
++/// so it is terminal; a wrong size is a capture still catching up with a mode change.
++pub(crate) fn check_frame(
++    format: PixelFormat,
++    buffer_format: u32,
++    buffer: (u32, u32),
++    session: (u32, u32),
++) -> Result<()> {
++    if format != PixelFormat::Nv12 || buffer_format != NV12_FULL_RANGE {
++        return Err(terminal(format!(
++            "pyrowave-metal takes full-range NV12 ('420f') capture buffers, not {format:?} \
++             '{}'",
++            fourcc_text(buffer_format)
++        )));
++    }
++    if buffer != session {
++        bail!(
++            "pyrowave-metal: frame {}x{} != session mode {}x{} — refusing a mismatched encode \
++             source",
++            buffer.0,
++            buffer.1,
++            session.0,
++            session.1
++        );
++    }
++    Ok(())
++}
++
++/// A Core Video format type as its four characters, `?` for any that is not printable.
++fn fourcc_text(code: u32) -> String {
++    code.to_be_bytes()
++        .iter()
++        .map(|&b| {
++            if b.is_ascii_graphic() {
++                char::from(b)
++            } else {
++                '?'
++            }
++        })
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::Codec;
++
++    fn params() -> OpenParams {
++        OpenParams {
++            codec: Codec::PyroWave,
++            format: PixelFormat::Nv12,
++            width: 1280,
++            height: 800,
++            fps: 90,
++            bitrate_bps: 147_000_000,
++            cuda: false,
++            bit_depth: 8,
++            hdr: false,
++            chroma: ChromaFormat::Yuv420,
++            cursor_blend: false,
++            slices: 1,
++            full_range: true,
++        }
++    }
++
++    fn is_terminal(e: &anyhow::Error) -> bool {
++        e.downcast_ref::<TerminalEncoderError>().is_some()
++    }
++
++    /// The Deck's own mode opens; each mode the encoder cannot honour is refused for good.
++    #[test]
++    fn only_full_range_8_bit_420_opens() {
++        assert!(check_open(&params()).is_ok());
++        #[rustfmt::skip]
++        let refused = [
++            ("4:4:4",        OpenParams { chroma: ChromaFormat::Yuv444, ..params() }),
++            ("10-bit SDR",   OpenParams { bit_depth: 10, ..params() }),
++            ("HDR",          OpenParams { bit_depth: 10, hdr: true, ..params() }),
++            ("HDR at 8-bit", OpenParams { hdr: true, ..params() }),
++            ("studio range", OpenParams { full_range: false, ..params() }),
++            ("odd width",    OpenParams { width: 1279, ..params() }),
++            ("odd height",   OpenParams { height: 801, ..params() }),
++        ];
++        for (what, p) in refused {
++            let e = check_open(&p).expect_err(what);
++            assert!(is_terminal(&e), "{what} is a deterministic refusal");
++        }
++    }
++
++    /// The rate controller's 16-bit block index bounds the mode, as on Linux and Windows.
++    #[test]
++    fn a_mode_past_the_rdo_block_index_is_refused() {
++        let big = OpenParams {
++            width: 8192,
++            height: 6144,
++            ..params()
++        };
++        assert!(is_terminal(&check_open(&big).unwrap_err()));
++        let eight_k = OpenParams {
++            width: 7680,
++            height: 4320,
++            ..params()
++        };
++        assert!(check_open(&eight_k).is_ok());
++    }
++
++    /// Only a full-range NV12 buffer of the session's size encodes. A studio-range or packed
++    /// buffer would encode with the wrong colours, so it ends the session; a size mismatch
++    /// during a mode change does not.
++    #[test]
++    fn only_the_sessions_own_full_range_nv12_buffer_encodes() {
++        let session = (1280, 800);
++        assert!(check_frame(PixelFormat::Nv12, NV12_FULL_RANGE, session, session).is_ok());
++        let studio = u32::from_be_bytes(*b"420v");
++        let p010 = u32::from_be_bytes(*b"xf20");
++        let bgra = u32::from_be_bytes(*b"BGRA");
++        for (format, code) in [
++            (PixelFormat::Nv12, studio),
++            (PixelFormat::P010, p010),
++            (PixelFormat::Bgra, bgra),
++            (PixelFormat::Nv12, bgra),
++            (PixelFormat::P010, NV12_FULL_RANGE),
++        ] {
++            let e = check_frame(format, code, session, session).unwrap_err();
++            assert!(is_terminal(&e), "{format:?} {}", fourcc_text(code));
++            assert!(format!("{e:#}").contains(&fourcc_text(code)));
++        }
++        for size in [(1920, 1080), (2560, 1600), (1280, 802)] {
++            let e = check_frame(PixelFormat::Nv12, NV12_FULL_RANGE, size, session).unwrap_err();
++            assert!(!is_terminal(&e), "{size:?}");
++        }
++        assert_eq!(fourcc_text(0x0000_0020), "????");
++    }
++}
+diff --git a/crates/host/pf-encode/src/lib.rs b/crates/host/pf-encode/src/lib.rs
+index cbef0fb..a069aef 100644
+--- a/crates/host/pf-encode/src/lib.rs
++++ b/crates/host/pf-encode/src/lib.rs
+@@ -15,6 +15,7 @@
+ //! - `enc/linux/pyrowave` (shell), `pyrowave_open` (open plan), `pyrowave_remote` (host half),
+ //!   `worker` (the `punktfunk-encode-worker` half). `enc/linux/vaapi_native`: native VAAPI.
+ //! - `enc/macos/videotoolbox`: VideoToolbox, and `vt_au`, its access units as Annex-B.
++//! - `enc/macos/pyrowave_metal` (shell), `pyrowave_metal_mode` (what it opens and encodes).
+ //!
+ //! Model and shell: enum state, pure `step`, fix-named table rows; a model builds on every target.
+ //! Resolve once: `resolve()` per host entry, `open_video(&Resolved, ..)`; ADR 0002 in `docs/adr/`.
+@@ -247,6 +248,16 @@ mod videotoolbox;
+ #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+ #[path = "enc/macos/vt_au.rs"]
+ mod vt_au;
++// PyroWave on macOS: upstream's Metal port, for a session that negotiated it.
++#[cfg(all(target_os = "macos", feature = "pyrowave"))]
++#[path = "enc/macos/pyrowave_metal.rs"]
++mod pyrowave_metal;
++// What the Metal PyroWave encoder opens and encodes. Pure, so its table runs on every target
++// that builds PyroWave.
++#[cfg(feature = "pyrowave")]
++#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
++#[path = "enc/macos/pyrowave_metal_mode.rs"]
++mod pyrowave_metal_mode;
+ // Live tests pairing a `pf_encode_win` backend with the P010 converter's real output.
+ #[cfg(all(test, target_os = "windows"))]
+ #[path = "enc/windows/live_tests.rs"]
+diff --git a/crates/host/pf-encode/src/resolve/macos.rs b/crates/host/pf-encode/src/resolve/macos.rs
+index 5f1e6f4..f632ac1 100644
+--- a/crates/host/pf-encode/src/resolve/macos.rs
++++ b/crates/host/pf-encode/src/resolve/macos.rs
+@@ -1,6 +1,8 @@
+-//! macOS backend selection: VideoToolbox is the one encoder, whatever the Encoder row says. Each
+-//! answer comes from asking VideoToolbox once and keeping it: the codec set from its hardware
+-//! encoder list, 10-bit and 4:4:4 from whether it opens a session at that profile.
++//! macOS backend selection: VideoToolbox encodes H.264 and HEVC, whatever the Encoder row says,
++//! and upstream's Metal port encodes a session that negotiated PyroWave. Each VideoToolbox
++//! answer comes from asking it once and keeping it: the codec set from its hardware encoder
++//! list, 10-bit and 4:4:4 from whether it opens a session at that profile. PyroWave is 8-bit
++//! 4:2:0 only here, so neither of those answers names it.
+ 
+ use super::*;
+ use crate::env_knobs::Knobs;
+@@ -15,11 +17,24 @@ pub(crate) struct Probes {
+     codecs_missed: OnceLock<()>,
+ }
+ 
++/// Negotiated PyroWave opens the Metal encoder; every other codec opens VideoToolbox.
+ pub(crate) fn open(
+     _: &Resolved,
+     p: &OpenParams,
+     _: &Knobs,
+ ) -> Result<(Box<dyn Encoder>, &'static str)> {
++    if p.codec == Codec::PyroWave {
++        #[cfg(feature = "pyrowave")]
++        return Ok((
++            Box::new(crate::pyrowave_metal::PyroWaveMetalEncoder::open(p)?),
++            "pyrowave",
++        ));
++        #[cfg(not(feature = "pyrowave"))]
++        anyhow::bail!(
++            "session negotiated PyroWave but this host was built without --features \
++             punktfunk-host/pyrowave (the advertisement bit should not have been set)"
++        );
++    }
+     Ok((Box::new(VtEncoder::open(p)?), "videotoolbox"))
+ }
+ 
