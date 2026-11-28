@@ -11,8 +11,10 @@
 // plane shows as a PSNR far below the floor.
 //
 //   decode_check <dir> <width> <height> <min luma dB> <min chroma dB>
-//   decode_check --stream <file> [max frames]    a concatenated PyroWave stream (a client dump):
-//                                                 counts the frames that parse and decode
+//   decode_check --stream <file> [max frames] [window bytes]
+//       a concatenated PyroWave stream (a client dump, e.g. punktfunk-probe --out): counts the
+//       frames that parse and decode. With [window bytes], the AUs are Punktfunk's
+//       datagram-aligned windows (the host log's `shard_payload`), removed first.
 //
 // Built by build-decode-check.sh against upstream metal/ at the pin (decoder included).
 // The decoder is upstream's Metal port, not the Deck's Vulkan decoder: same bitstream, same
@@ -23,6 +25,7 @@
 
 #include "pyrowave_metal.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -256,14 +259,70 @@ uint32_t le32(const uint8_t *p)
 	return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
 }
 
+// Punktfunk's datagram-aligned AU layout (pf-encode-core pyrowave_wire.rs, `unwindow`): whole
+// `window`-byte windows, each a 4-byte prefix (used bytes, kind; little-endian u16s) and a body.
+// Kind 0 packs whole packets; 1, 2, 3 are the first, middle and last piece of one large packet.
+bool unwindow(const std::vector<uint8_t> &in, size_t window, std::vector<uint8_t> &out)
+{
+	if (window <= 4 || in.size() % window != 0)
+	{
+		fprintf(stderr, "error: %zu bytes are not whole %zu-byte windows\n", in.size(), window);
+		return false;
+	}
+	std::vector<uint8_t> frag;
+	bool in_frag = false;
+	for (size_t off = 0; off < in.size(); off += window)
+	{
+		const uint8_t *w = &in[off];
+		size_t used = size_t(w[0] | w[1] << 8);
+		unsigned kind = unsigned(w[2] | w[3] << 8);
+		if (4 + used > window)
+		{
+			fprintf(stderr, "error: window at byte %zu overruns (used %zu)\n", off, used);
+			return false;
+		}
+		const uint8_t *body = w + 4;
+		if (kind == 0 && !in_frag)
+			out.insert(out.end(), body, body + used);
+		else if (kind == 1 && !in_frag)
+		{
+			frag.assign(body, body + used);
+			in_frag = true;
+		}
+		else if (kind == 2 && in_frag)
+			frag.insert(frag.end(), body, body + used);
+		else if (kind == 3 && in_frag)
+		{
+			out.insert(out.end(), frag.begin(), frag.end());
+			out.insert(out.end(), body, body + used);
+			in_frag = false;
+		}
+		else
+		{
+			fprintf(stderr, "error: window at byte %zu: kind %u out of place\n", off, kind);
+			return false;
+		}
+	}
+	return !in_frag;
+}
+
 // A concatenated stream: walk the packets, cut a frame at each start-of-frame header.
-int check_stream(const char *path, int max_frames)
+int check_stream(const char *path, int max_frames, size_t window)
 {
 	std::vector<uint8_t> s;
 	if (!read_file(path, s) || s.size() < 8)
 	{
 		fprintf(stderr, "error: cannot read %s, or it is empty\n", path);
 		return 1;
+	}
+	if (window)
+	{
+		std::vector<uint8_t> packets;
+		if (!unwindow(s, window, packets))
+			return 1;
+		printf("%s: %zu bytes in %zu-byte windows, %zu bytes of packets\n", path, s.size(), window,
+		       packets.size());
+		s.swap(packets);
 	}
 	std::vector<size_t> starts;
 	size_t off = 0;
@@ -309,6 +368,17 @@ int check_stream(const char *path, int max_frames)
 		partial += complete ? 0 : 1;
 		if (i == 0)
 		{
+			const uint8_t *y = d.plane(0);
+			const size_t n = size_t(w) * size_t(h);
+			double sum = 0.0;
+			uint8_t lo = 255, hi = 0;
+			for (size_t k = 0; k < n; k++)
+			{
+				sum += y[k];
+				lo = std::min(lo, y[k]);
+				hi = std::max(hi, y[k]);
+			}
+			printf("first frame's luma: min %u, max %u, mean %.1f\n", lo, hi, sum / double(n));
 			// The first frame's luma, as a PGM, for a person to look at.
 			std::string pgm = std::string(path) + ".frame0.pgm";
 			if (FILE *f = fopen(pgm.c_str(), "wb"))
@@ -330,11 +400,12 @@ int main(int argc, char **argv)
 	@autoreleasepool
 	{
 		if (argc >= 3 && strcmp(argv[1], "--stream") == 0)
-			return check_stream(argv[2], argc >= 4 ? atoi(argv[3]) : 1000000);
+			return check_stream(argv[2], argc >= 4 ? atoi(argv[3]) : 1000000,
+			                    argc >= 5 ? size_t(atoi(argv[4])) : 0);
 		if (argc != 6)
 		{
 			fprintf(stderr, "usage: %s <dir> <width> <height> <min luma dB> <min chroma dB>\n"
-			                "       %s --stream <file> [max frames]\n", argv[0], argv[0]);
+			                "       %s --stream <file> [max frames] [window bytes]\n", argv[0], argv[0]);
 			return 2;
 		}
 		return check_dir(argv[1], atoi(argv[2]), atoi(argv[3]), atof(argv[4]), atof(argv[5]));
