@@ -488,8 +488,8 @@ def cmd_compare(args):
         rc, _ = run([enc, src, vk_file, str(budget)], os.path.join(out_dir, "vulkan_%s_encode.log" % tag))
         r["vulkan_encode_rc"] = rc
         if rc == 0:
-            # Stock upstream Vulkan has the same rate-control overshoot as stock Metal
-            # (deckwire mac-host patch 0002). Informational: it does not fail the Metal stream.
+            # Informational: a Vulkan reference frame over budget does not fail the Metal stream
+            # (the Mac side carries the RDO-saving clamp guard, mac-host series patch 2).
             ns = argparse.Namespace(file=vk_file, budget=budget, deep=False, json=None)
             print("Vulkan reference stream:")
             r["vulkan_inspect_ok"] = cmd_inspect(ns) == 0

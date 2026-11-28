@@ -19,8 +19,9 @@
 //
 // Build: ./build.sh  (clang++ from the Xcode Command Line Tools). It copies upstream metal/
 // (deckwire/.upstream/pyrowave, commit a32b05e, MIT, Copyright (c) 2026 Hans-Kristian
-// Arntzen) into build/, applies the same RDO-saving clamp the Mac host ships (mac-host patch
-// 0002) unless UNPATCHED=1, and records which variant was built. Run ./pw_metal_bench --help.
+// Arntzen) into build/, applies the same RDO-saving clamp guard the Mac host ships (mac-host
+// series patch 2; it never changes a value at the pinned commit) unless UNPATCHED=1, and records
+// which variant was built. Run ./pw_metal_bench --help.
 //
 // API usage notes, checked against metal/pyrowave_metal.h and metal/pyrowave_encoder.mm:
 //   - Metal objects cross the C ABI as void *; under ARC we pass (__bridge void *).

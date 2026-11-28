@@ -546,7 +546,7 @@ func finish() {
             let clean = sanitizeForJSON(results)
             guard JSONSerialization.isValidJSONObject(clean) else {
                 print("could not write \(path): results are not valid JSON")
-                exit(0)
+                exit(1)
             }
             let data = try JSONSerialization.data(withJSONObject: clean, options: [.prettyPrinted, .sortedKeys])
             try data.write(to: URL(fileURLWithPath: path))
@@ -555,7 +555,13 @@ func finish() {
             print("could not write \(path): \(error.localizedDescription)")
         }
     }
-    exit(0)
+    // A capture that produced no measurement is a failed run, not a result: say so and exit 1,
+    // so a script (or a person skimming) cannot take it for a measurement.
+    let failedCaptures = (results["capture"] as? [[String: Any]] ?? []).filter { $0["complete_fps"] == nil }
+    for c in failedCaptures {
+        print("CAPTURE FAILED for display \(c["id"] ?? "?"): \(c["error"] ?? "unknown error") - no capture rate was measured")
+    }
+    exit(failedCaptures.isEmpty ? 0 : 1)
 }
 
 func selectedIDs() -> [CGDirectDisplayID] {
