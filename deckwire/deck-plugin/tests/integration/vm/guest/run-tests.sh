@@ -30,7 +30,7 @@ rm -rf /opt/deckwire && mkdir -p /opt/deckwire
 cp -a /src/deckwire/deck-plugin /src/deckwire/phase0 /opt/deckwire/
 mkdir -p "$out/artifacts"
 args=()
-if [ -s "$out/pytest-args" ]; then read -r -a args < "$out/pytest-args"; fi
+if [ -s "$out/pytest-args" ]; then mapfile -t args < "$out/pytest-args"; fi
 cd /opt/deckwire/deck-plugin
 export DECKWIRE_IT=1 DECKWIRE_IT_ARTIFACTS="$out/artifacts" PYTHONDONTWRITEBYTECODE=1
 if [ -f "$out/script.sh" ]; then

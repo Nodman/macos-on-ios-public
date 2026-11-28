@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: deckwire <deckwire@localhost>
 Date: Sat, 28 Nov 2026 12:24:40 +0000
-Subject: [PATCH 3/7] feat(codec): add pyrowave-metal-sys, the Metal encoder
+Subject: [PATCH 3/9] feat(codec): add pyrowave-metal-sys, the Metal encoder
  crate
 
 build.rs compiles the vendored sources as Objective-C++ under ARC with

@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deckwire <deckwire@localhost>
+Date: Sat, 28 Nov 2026 16:48:18 +0000
+Subject: [PATCH 9/9] feat(host): advertise the deckwire cable address over
+ mDNS
+
+A Steam Deck joined to a Mac by a deckwire USB cable sits on
+10.77.90.0/30, a link no default route names. The host advertised only
+its routed address plus Steam Frame adapter networks, so a Deck on the
+cable alone saw no advert. The advert now also carries the host's
+address on that /30, after the Frame adapter's, as the Frame precedent
+does. side_link_ips_of is pure and tested.
+
+With the Deck's Wi-Fi on as well, the client's existing ranking
+(longest shared prefix) decides which address it dials. A test pins
+that the cable does not always win.
+---
+ crates/core/punktfunk-core/src/discovery.rs   | 77 ++++++++++++++++++-
+ .../punktfunk-host/src/hostsys/discovery.rs   |  6 +-
+ 2 files changed, 79 insertions(+), 4 deletions(-)
+
+diff --git a/crates/core/punktfunk-core/src/discovery.rs b/crates/core/punktfunk-core/src/discovery.rs
+index fa669b4..3e33d97 100644
+--- a/crates/core/punktfunk-core/src/discovery.rs
++++ b/crates/core/punktfunk-core/src/discovery.rs
+@@ -40,6 +40,34 @@ pub fn frame_adapter_ips() -> Vec<Ipv4Addr> {
+         .collect()
+ }
+ 
++/// The Steam Deck's end of a deckwire USB cable: the Deck's USB gadget carries a CDC-NCM link
++/// on 10.77.90.0/30, where the Deck is this address and hands the host 10.77.90.2 by DHCP.
++/// Like the Frame adapter's network, no default route names it.
++pub const CABLE_DECK: Ipv4Addr = Ipv4Addr::new(10, 77, 90, 1);
++
++/// `ip` is on a deckwire cable network (the /30 around [`CABLE_DECK`]).
++pub fn on_cable_net(ip: Ipv4Addr) -> bool {
++    u32::from(ip) & !3 == u32::from(CABLE_DECK) & !3
++}
++
++/// The addresses a host advertises besides its routed one, in order: its Steam Frame adapter
++/// networks, then its end of a deckwire cable. Each is a link no default route names, so the
++/// routed address alone leaves a client on it nothing to dial.
++pub fn side_link_ips() -> Vec<Ipv4Addr> {
++    side_link_ips_of(&local_ipv4s())
++}
++
++/// [`side_link_ips`] for the given local addresses.
++pub fn side_link_ips_of(local: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
++    let frame = local
++        .iter()
++        .filter(|&&ip| on_frame_adapter_net(ip) && ip != FRAME_ADAPTER_HEADSET);
++    let cable = local
++        .iter()
++        .filter(|&&ip| on_cable_net(ip) && ip != CABLE_DECK);
++    frame.chain(cable).copied().collect()
++}
++
+ /// Address to dial, chosen deterministically. Best score wins:
+ ///
+ /// 1. on a Steam Frame, the adapter network: a radio of its own to the PC, which Steam streams
+@@ -235,7 +263,7 @@ pub fn join_host_port(host: &str, port: u16) -> String {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{advert_from_txt, rank_host_addr, sanitize_os};
++    use super::{advert_from_txt, on_cable_net, rank_host_addr, sanitize_os, side_link_ips_of};
+     use std::net::Ipv4Addr;
+ 
+     fn ip(s: &str) -> Ipv4Addr {
+@@ -410,4 +438,51 @@ mod tests {
+         assert_eq!(sanitize_os(&long), "x".repeat(32));
+         assert_eq!(sanitize_os("a/b/c/d/e/f/g"), "a/b/c/d/e");
+     }
++
++    // A Mac with Wi-Fi, a Frame adapter and a deckwire cable: Frame first, then the cable.
++    #[test]
++    fn side_links_are_the_frame_adapter_then_the_cable() {
++        let locals = [ip("192.168.1.20"), ip("10.77.90.2"), ip("10.35.78.7")];
++        assert_eq!(
++            side_link_ips_of(&locals),
++            [ip("10.35.78.7"), ip("10.77.90.2")]
++        );
++        assert!(side_link_ips_of(&[ip("192.168.1.20")]).is_empty());
++    }
++
++    // The /30 only, and never the Deck's own end of it.
++    #[test]
++    fn the_cable_net_is_the_slash_30_around_the_deck() {
++        assert!(on_cable_net(ip("10.77.90.0")) && on_cable_net(ip("10.77.90.3")));
++        assert!(!on_cable_net(ip("10.77.90.4")) && !on_cable_net(ip("10.77.91.2")));
++        assert!(side_link_ips_of(&[ip("10.77.90.1")]).is_empty());
++    }
++
++    // A Deck on the cable with Wi-Fi off dials the cable address it was sent.
++    #[test]
++    fn a_deck_with_only_the_cable_dials_the_cable() {
++        let candidates = [ip("10.77.90.2")];
++        let locals = [ip("10.77.90.1")];
++        assert_eq!(
++            rank_host_addr(&candidates, None, &locals, None),
++            Some(ip("10.77.90.2"))
++        );
++    }
++
++    // With Wi-Fi on too, the longest shared prefix decides: the cable wins or loses by how
++    // close the two Wi-Fi addresses are.
++    #[test]
++    fn with_wifi_on_too_a_closer_wifi_address_can_win() {
++        let locals = [ip("10.77.90.1"), ip("192.168.1.30")];
++        let far = [ip("192.168.1.200"), ip("10.77.90.2")];
++        assert_eq!(
++            rank_host_addr(&far, None, &locals, None),
++            Some(ip("10.77.90.2"))
++        );
++        let near = [ip("192.168.1.31"), ip("10.77.90.2")];
++        assert_eq!(
++            rank_host_addr(&near, None, &locals, None),
++            Some(ip("192.168.1.31"))
++        );
++    }
+ }
+diff --git a/crates/host/punktfunk-host/src/hostsys/discovery.rs b/crates/host/punktfunk-host/src/hostsys/discovery.rs
+index cfca4a4..c397174 100644
+--- a/crates/host/punktfunk-host/src/hostsys/discovery.rs
++++ b/crates/host/punktfunk-host/src/hostsys/discovery.rs
+@@ -79,12 +79,12 @@ pub struct Advert {
+ const IP_RECHECK: Duration = Duration::from_secs(10);
+ 
+ /// The addresses an advert carries: the routed one first (loopback while the machine has none),
+-/// then this machine's address on a Steam Frame adapter network, which no default route names.
+-/// mdns-sd sends each address only on the interface that holds it.
++/// then this machine's addresses on a Steam Frame adapter network and on a deckwire USB cable,
++/// which no default route names. mdns-sd sends each address only on the interface that holds it.
+ fn current_addrs() -> Vec<IpAddr> {
+     let routed = crate::host::primary_local_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+     let mut addrs = vec![routed];
+-    for ip in punktfunk_core::discovery::frame_adapter_ips() {
++    for ip in punktfunk_core::discovery::side_link_ips() {
+         if IpAddr::V4(ip) != routed {
+             addrs.push(IpAddr::V4(ip));
+         }

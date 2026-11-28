@@ -55,6 +55,17 @@ def _start_time(pid: int) -> str | None:
         return None
 
 
+def process_running(pid: int, start: str | None) -> bool:
+    """Whether the process `pid` that started at `start` still runs (an exited one waiting to
+    be reaped by its parent, a zombie, doesn't)."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return False
+    return fields[0] not in ("Z", "X") and (start is None or fields[19] == start)
+
+
 def _try_lock(owner_file: str) -> int | None:
     """Take the cable's lock without waiting: the fd holding it, or None if someone has it."""
     os.makedirs(os.path.dirname(owner_file), exist_ok=True)

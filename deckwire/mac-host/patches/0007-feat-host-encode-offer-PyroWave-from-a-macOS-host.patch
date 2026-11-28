@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: deckwire <deckwire@localhost>
 Date: Sat, 28 Nov 2026 12:40:23 +0000
-Subject: [PATCH 7/7] feat(host/encode): offer PyroWave from a macOS host
+Subject: [PATCH 7/9] feat(host/encode): offer PyroWave from a macOS host
 
 wire_caps now ORs CODEC_PYROWAVE onto the VideoToolbox set when the
 Metal encoder is built for Apple silicon, as Linux and Windows do

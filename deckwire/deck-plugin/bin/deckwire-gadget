@@ -176,7 +176,7 @@ def cmd_down(_args) -> int:
                 pass
         # Wait until it has let go of the cable AND exited, so a following `up` or the
         # plugin's clean-up never runs while it is still winding down.
-        while wired.live_owner() or (pid and wired._start_time(pid) == start):
+        while wired.live_owner() or (pid and wired.process_running(pid, start)):
             if time.monotonic() >= deadline:
                 print(f"deckwire-gadget: {owner.get('who')} (pid {pid}) didn't stop; "
                       "leaving its gadget alone", file=sys.stderr)

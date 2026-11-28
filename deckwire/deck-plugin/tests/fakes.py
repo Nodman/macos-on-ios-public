@@ -192,17 +192,20 @@ class OtherOwner:
     plugin's daemon or a running `deckwire-gadget up` would. Use as a context manager; kill()
     ends it as abruptly as SIGKILL or the OOM killer would."""
 
-    CODE = ("import sys, time; sys.path.insert(0, sys.argv[1]); from sdcd import wired; "
+    CODE = ("import signal, sys, time; sys.path.insert(0, sys.argv[1]); from sdcd import wired; "
+            "sys.argv[5] == '1' and signal.signal(signal.SIGTERM, signal.SIG_IGN); "
             "wired.claim(sys.argv[2], sys.argv[3], sys.argv[4] == '1'); print('ready', flush=True); "
             "time.sleep(60)")
 
-    def __init__(self, owner_file: str, who: str = "deckwire-gadget", controller: bool = False):
+    def __init__(self, owner_file: str, who: str = "deckwire-gadget", controller: bool = False,
+                 ignore_term: bool = False):
         import subprocess
         import sys
         here = os.path.dirname(os.path.abspath(__file__))
         self.proc = subprocess.Popen(
             [sys.executable, "-c", self.CODE, os.path.join(here, "..", "py_modules"), owner_file,
-             who, "1" if controller else "0"], stdout=subprocess.PIPE, text=True)
+             who, "1" if controller else "0", "1" if ignore_term else "0"],
+            stdout=subprocess.PIPE, text=True)
         if self.proc.stdout.readline().strip() != "ready":
             self.kill()
             raise RuntimeError("the other owner didn't start")
