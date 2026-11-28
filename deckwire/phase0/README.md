@@ -170,15 +170,19 @@ mean`, how often macOS woke the probe) and the **link rate** (from the link's ow
 its timestamps fall on the same grid). Normally they agree. On the hosted macOS 26 VM they did not:
 on a 90 Hz virtual display beside a 60 Hz main display, the link rate was 90 Hz and the timestamps
 sat on an 11.1 ms grid, CVDisplayLink and ScreenCaptureKit both saw 90 Hz, but the callbacks came
-at the main display's 60 Hz (intervals of 11 and 22 ms), with or without the animated window. If
-the probe prints its NOTE on your Mac, the callback rate says how the probe was scheduled, not
+at the main display's 60 Hz (intervals of 11 and 22 ms), with or without the animated window; made
+the main display itself, the same 90 Hz display got about 82 callbacks per second. Because the
+main display seems to set the pace, the probe also puts its animated window on the main display
+(stepped by that display's own link) whenever the main display is not one being measured: a
+ProMotion panel then stays at 120 Hz instead of idling down. If the probe prints its NOTE on your
+Mac, the callback rate says how the probe was scheduled, not
 how fast the display runs: take the **link rate** as the CADisplayLink number for the verdict, keep
 the capture and Deck criteria as they are, and write both numbers down. Whether this happens on real
 hardware is unknown.
 
 **A hosted VM also showed** ScreenCaptureKit marking every refresh of the virtual display
-"complete" (90 per second) while the probe's window changed only about 60 times per second. If
-your Mac does the same, the capture rate measures the display's refresh, not changed frames; the
+"complete" (90 per second) while the probe's window changed only about 60 times per second (with
+the virtual display as the main display it did report idle frames). If your Mac does the same, the capture rate measures the display's refresh, not changed frames; the
 Deck's **received** fps remains the end-to-end check.
 
 ### If it fails: the fallbacks (optional sub-tests)
@@ -573,7 +577,8 @@ Found by running on macOS 26 and fixed, so they will not bite on the real Mac:
    a timed window and divides by its real length.
 2. `display_probe`: CADisplayLink callbacks can lag the display (see "Reading CADisplayLink"); the
    probe now reports the link rate next to the callback rate and flags the gap, instead of
-   reporting a 90 Hz display as 60 Hz. It also asks for at most the screen's own maximum rate.
+   reporting a 90 Hz display as 60 Hz. It also asks for at most the screen's own maximum rate,
+   and keeps an animated window on the main display while it measures another one.
 3. `display_probe`: a capture that measured nothing, or a JSON file it could not write, exited 0.
    Both now exit 1 with a message.
 4. `lid_closed_test.sh`: the virtual-display check ran the probe as you but told it to write into
