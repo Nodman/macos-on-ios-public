@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import signal
+import queue
 import socket
 import sys
 import threading
@@ -98,6 +99,53 @@ def bt_address_bytes() -> bytes:
         return bytes(6)
 
 
+class Output:
+    """JSON lines to stdout, written by a thread of their own so that no caller ever waits
+    for the reader of stdout. When it stops reading, new lines are dropped (put() returns
+    False) once QUEUE lines are waiting."""
+
+    QUEUE = 256
+
+    def __init__(self):
+        self.queue: queue.Queue = queue.Queue(self.QUEUE)
+        self.dropped = 0
+        self.lock = threading.Lock()
+        self.thread: threading.Thread | None = None
+
+    def put(self, line: str) -> bool:
+        with self.lock:
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._run, daemon=True, name="stdout")
+                self.thread.start()
+        try:
+            self.queue.put_nowait(line)
+            return True
+        except queue.Full:
+            self.dropped += 1
+            return False
+
+    def _run(self):
+        while True:
+            line = self.queue.get()
+            if line is None:
+                return
+            try:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            except (OSError, ValueError):
+                pass
+
+    def close(self, timeout: float = 2.0):
+        """Write what's queued (for at most `timeout` seconds), then stop the writer."""
+        if self.thread is None:
+            return
+        try:
+            self.queue.put(None, timeout=timeout)
+        except queue.Full:
+            return
+        self.thread.join(timeout)
+
+
 class Daemon:
     def __init__(self, settings_dir: str, options: dict, commands: bool = True, grab: bool = True):
         """commands: read commands from stdin (the Decky plugin); without, run until a signal.
@@ -119,7 +167,13 @@ class Daemon:
         self.chord = ToggleChord(self.options["toggle_chord"])
         self.hosts = Hosts(settings_dir)
         self.loop = GLib.MainLoop()
-        self.out_lock = threading.Lock()
+        self.output = Output()
+        # Wired: whether to take the controller when a computer is attached. "connect" takes it
+        # at once (upstream's behaviour); "manual" leaves the cable to the network until the
+        # panel's "Use as controller" switch (the "controller" command) turns this on. Hold ⋯
+        # gives the controller back and turns it off, without dropping the cable.
+        self.want_controller = self.options["controller_grab"] == "connect"
+        self.grabbed = False  # this process took the controller at some point: rebind on exit
         self.state_lock = threading.Lock()  # emit_state runs on several threads
         self.link_lock = threading.Lock()
         self.link: hid.Link | usb.Link | None = None
@@ -144,15 +198,12 @@ class Daemon:
 
     # ---- IPC -------------------------------------------------------------
 
-    def emit(self, **event):
-        """One JSON line on stdout. Never raises: a closed pipe or terminal (plugin gone, ssh
-        dropped) must not kill the thread that called it, e.g. the Deck reader."""
-        with self.out_lock:
-            try:
-                sys.stdout.write(json.dumps(event) + "\n")
-                sys.stdout.flush()
-            except (OSError, ValueError):
-                pass
+    def emit(self, **event) -> bool:
+        """One JSON line on stdout. Never raises and never blocks: a closed pipe or terminal
+        (plugin gone, ssh dropped) must not kill the thread that called it, and a full pipe or
+        a paused terminal (Konsole Ctrl-S) must not stall the Deck reader (and with it the
+        hold-⋯ escape) or the main loop (and with it SIGTERM). Returns False if dropped."""
+        return self.output.put(json.dumps(event) + "\n")
 
     def emit_state(self):
         if self.link:
@@ -170,12 +221,14 @@ class Daemon:
                      profiles=profile_list(),
                      wired=self.wired.status() if self.wired else None,
                      mouse_available=self.mousekbd is not None,
-                     keyboard_leds=self.mousekbd.leds if self.mousekbd else 0)
+                     keyboard_leds=self.mousekbd.leds if self.mousekbd else 0,
+                     controller_wanted=self.want_controller)
         with self.state_lock:
             if event == self.last_state:
                 return
-            self.last_state = json.loads(json.dumps(event))  # deep copy
-            self.emit(**event)
+            # remembered only once queued: a dropped state is sent again on the next call
+            if self.emit(**event) is not False:
+                self.last_state = json.loads(json.dumps(event))  # deep copy
 
     def _stdin_loop(self):
         for line in sys.stdin:
@@ -204,7 +257,20 @@ class Daemon:
                 self.emit_state()
             elif cmd == "type":
                 self._type_text(str(msg.get("text", "")))
+            elif cmd == "controller" and self.usb:
+                self.set_controller(bool(msg.get("on")))
         self.stop("plugin went away")
+
+    def set_controller(self, on: bool):
+        """Wired: take the controller (as soon as a computer is attached) or give it back to
+        Steam, while the cable (network, mouse, keyboard) stays up."""
+        self.want_controller = on
+        if not on:
+            with self.link_lock:
+                link = self.link
+            if link:
+                link.close()  # the session ends; deck.release() hands the controller back
+        self.emit_state()
 
     # ---- trackpads and keyboard (wired) ------------------------------------
 
@@ -215,7 +281,10 @@ class Daemon:
             if router:
                 router.set_settings(PadSettings.from_options(self.options))
                 if router.set_mode(self.options.get("pad_mode", "")) and self.mousekbd:
-                    _safe(self.mousekbd.release)
+                    # Under pad_lock, so the reader can't send a button it routed in the old
+                    # mode after this; without waiting (timeout 0), so the reader isn't held
+                    # up: what the host can't take now, the reader's flush() retries.
+                    _safe(self.mousekbd.release, 0)
 
     def _toggle_pad_mode(self, deck: DeckController):
         """The chord: switch the trackpads between the DualSense touchpad and the mouse."""
@@ -308,6 +377,7 @@ class Daemon:
         finally:
             self._cleanup()
             self.emit(type="stopped", reason=self.stop_reason)
+            self.output.close()
 
     def toggle_screen(self):
         if self.link:
@@ -329,7 +399,10 @@ class Daemon:
             self.link.close()
         if self.session_thread:
             self.session_thread.join(timeout=3)
-        rebind_all()
+        if self.grabbed:
+            # Only what this process took: a refused start (the cable is another process's)
+            # must not hand interfaces back to usbhid under that process's grab.
+            rebind_all()
         if self.usb:
             if self.typing_thread:
                 self.typing_thread.join(timeout=2)
@@ -431,7 +504,8 @@ class Daemon:
         try:
             while not self.stopping.is_set():
                 self.wired.poll()
-                if self.grab and has_hid and not self.link and self.wired.host_connected():
+                if (self.grab and self.want_controller and has_hid and not self.link
+                        and self.wired.host_connected()):
                     self._start_usb_session()
                 self.stopping.wait(USB_POLL)
         except Exception as e:
@@ -500,6 +574,7 @@ class Daemon:
         self.link_name = name
         log.info("connected to %s (%s) as %s", name, link.address, self.profile.id)
         try:
+            self.grabbed = True  # set first: a grab that fails half way is undone at exit too
             deck.grab()
         except Exception as e:
             log.exception("could not grab the Deck controller")
@@ -563,9 +638,12 @@ class Daemon:
                 _safe(deck.configure)
                 last_config = now
             state = DeckInput.parse(raw) if raw else None
+            if self.mousekbd:
+                # On every report (the Deck sends one every ~4 ms): motion and buttons the host
+                # couldn't take yet, and a key-up still owed after the host stalled mid-keystroke
+                # (else the computer auto-repeats that key until the session ends).
+                _safe(self.mousekbd.flush)
             if state is None:
-                if self.mousekbd:
-                    _safe(self.mousekbd.flush)  # motion the host couldn't take yet
                 continue
             # ⋯ (QAM) is ours unless the option passes it on to a controller type
             # that has the button; then Steam + ⋯ is ours instead.
@@ -577,15 +655,18 @@ class Daemon:
             # Wired: ⋯ + the chord button switches the trackpads (and hides that button press)
             if self.usb and self.chord.update(qam, state):
                 self._toggle_pad_mode(deck)
-            with self.pad_lock:  # in mouse mode the router takes the pads from the DualSense
+            # In mouse mode the router takes the pads from the DualSense. The mouse report goes
+            # out under the same lock, so a mode switch (release()) can't land between routing
+            # and sending and leave a button held in the new mode. move() never waits.
+            with self.pad_lock:
                 mouse = self.router.route(state, now) if self.router else None
+                if mouse is not None and self.mousekbd:
+                    try:
+                        self.mousekbd.move(mouse.dx, mouse.dy, mouse.wheel, mouse.pan, mouse.buttons)
+                    except OSError as e:  # host gone; the session ends through the DualSense link
+                        log.debug("mouse report failed: %s", e)
             latest.update(state)
             link.notify_input()
-            if mouse is not None and self.mousekbd:
-                try:
-                    self.mousekbd.move(mouse.dx, mouse.dy, mouse.wheel, mouse.pan, mouse.buttons)
-                except OSError as e:  # host gone; the session ends through the DualSense link
-                    log.debug("mouse report failed: %s", e)
 
             # Steam normally gives a haptic tick when a trackpad is clicked; we own the pads now.
             # (In mouse mode the clicks are mouse buttons, still with the tick.)
@@ -605,7 +686,15 @@ class Daemon:
             elif qam and now - qam_down_at >= QAM_HOLD_STOP:
                 _safe(deck.rumble, 0, 200)
                 time.sleep(0.15)
-                self.stop("stopped from the Deck")
+                if self.usb and self.commands:
+                    # The plugin over the cable: give the controller back to Steam but keep the
+                    # cable (the network carries the stream). "Use as controller" in the panel
+                    # takes it again.
+                    log.info("controller given back from the Deck (hold ⋯); the cable stays up")
+                    self.emit(type="released_from_deck")
+                    self.set_controller(False)
+                else:
+                    self.stop("stopped from the Deck")
                 return
             elif not qam and qam_down_at is not None:
                 if qam_ours and now - qam_down_at <= QAM_TAP_MAX and not self.chord.used:

@@ -136,6 +136,11 @@ class Plugin:
     async def toggle_screen(self):
         await self._send({"cmd": "screen"})
 
+    async def set_controller(self, on: bool):
+        """Wired: take the Deck's controller for the computer, or give it back to Steam,
+        while the cable (network, mouse, keyboard) stays up."""
+        await self._send({"cmd": "controller", "on": bool(on)})
+
     async def type_text(self, text: str):
         """Wired: type text on the computer through the gadget's keyboard (US layout)."""
         await self._send({"cmd": "type", "text": str(text)[:2000]})
@@ -217,6 +222,8 @@ class Plugin:
                 await self._publish({**self.state, "options": self.options})
             elif kind == "error":
                 await decky.emit("error", event.get("message", ""))
+            elif kind == "released_from_deck":
+                await decky.emit("released_from_deck")
             elif kind == "stopped":
                 reason = event.get("reason", "")
                 if reason.startswith("error"):

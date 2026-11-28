@@ -61,16 +61,14 @@ def stub_modules() -> dict:
 class Rig:
     def __init__(self, root: str, udc: bool = True, configured: bool = True):
         self.root = root
-        self.fs = FakeConfigfs(os.path.join(root, "config"))
+        self.devfs = os.path.join(root, "dev")
+        # /dev/hidgN appear a moment after binding and go at unbinding, as with udev
+        self.fs = FakeConfigfs(os.path.join(root, "config"), devfs=self.devfs)
         self.sysfs = make_sysfs(os.path.join(root, "sys"), udc=UDC if udc else None,
                                 state="configured" if configured else "not attached")
         os.makedirs(os.path.join(self.sysfs, "class/net/usb0"))
         with open(os.path.join(self.sysfs, "class/net/usb0/carrier"), "w") as f:
             f.write("1\n" if configured else "0\n")
-        self.devfs = os.path.join(root, "dev")
-        os.makedirs(self.devfs)
-        for n in range(4):
-            os.mkfifo(os.path.join(self.devfs, f"hidg{n}"))
         self.nm_dir = os.path.join(root, "nm")
         self.owner_file = os.path.join(root, "run/owner.json")
         self.state_file = os.path.join(root, "run/link.json")
@@ -129,7 +127,7 @@ class Rig:
                     usbnet=net_mod.UsbNet(spec.dev_mac, run=rig.run, sysfs=rig.sysfs,
                                           nm_conf_dir=rig.nm_dir),
                     state_file=rig.state_file, owner_file=rig.owner_file,
-                    dhcp_service=FakeDhcp, **kw)
+                    dhcp_service=FakeDhcp, preload=rig.fs.preload, **kw)
         net_mod = net
         return Stack
 
@@ -204,9 +202,11 @@ class Rig:
         assert not os.path.exists(self.state_file), "state file left"
         if ("run", "ip", "addr", "add", "10.77.90.1/30", "dev", "usb0") in events:
             assert ("run", "ip", "addr", "flush", "dev", "usb0") in events, "address left"
-        assert "rebind" in names, "the controller wasn't given back to usbhid"
         if grabbed:
+            assert "rebind" in names, "the controller wasn't given back to usbhid"
             assert names.count("release") >= names.count("grab") > 0
+        else:  # rebinding what it never took could undo another process's grab
+            assert "rebind" not in names and "grab" not in names
         assert not [e for e in events if e[0] == "bluez"], f"bluetooth touched: {events}"
 
 

@@ -25,16 +25,21 @@ class FakeDeck:
     def __init__(self, link, reports, clock, step=0.004):
         self.link, self.reports, self.clock, self.step = link, list(reports), clock, step
         self.haptics, self.rumbles, self.clicks = [], [], []
+        self.last = raw_report()
 
     def read(self):
+        """Like the real controller, it never runs dry: a report every 4 ms, the last state
+        repeated once the script is done (the session ends then), so the loop's "no report"
+        branch (a read timeout) only runs for an explicit pause (a float in the script)."""
+        self.clock.t += self.step
         if not self.reports:
             self.link.close()
-            return None
-        self.clock.t += self.step
+            return self.last
         r = self.reports.pop(0)
         if isinstance(r, float):  # a pause: just time passing
             self.clock.t += r
             return None
+        self.last = r
         return r
 
     def configure(self):
@@ -144,12 +149,33 @@ def test_plain_qam_tap_still_toggles_screen(daemon_mod, tmp_path, monkeypatch):
     assert d.screen_off is True
 
 
-def test_hold_qam_still_stops_after_a_chord(daemon_mod, tmp_path, monkeypatch):
+def test_hold_qam_gives_the_controller_back_and_keeps_the_cable(daemon_mod, tmp_path, monkeypatch):
+    """The plugin over the cable: holding ⋯ (also right after a chord) ends the session, so
+    the controller goes back to Steam, but the daemon (gadget, network, stream) keeps going;
+    "Use as controller" takes it again."""
     d, link, clock, _ = setup(daemon_mod, tmp_path, monkeypatch, mode="touchpad")
     reports = [raw_report(qam=True), raw_report(qam=True, r1=True), raw_report(qam=True),
                1.0, raw_report(qam=True), 1.2, raw_report(qam=True)]
     run(d, link, clock, reports)
+    assert not link.alive.is_set()  # the session ended
+    assert d.want_controller is False and not d.stopping.is_set()
+    assert {"type": "released_from_deck"} in d.events
+    d.set_controller(True)
+    assert d.want_controller is True
+
+
+def test_hold_qam_stops_the_cli(daemon_mod, tmp_path, monkeypatch):
+    """`deckwire-gadget up --grab` has no panel to take the controller again: ⋯ stops it."""
+    d, link, clock, _ = setup(daemon_mod, tmp_path, monkeypatch, mode="touchpad")
+    d.commands = False
+    run(d, link, clock, [raw_report(qam=True), 1.0, raw_report(qam=True), 1.2, raw_report(qam=True)])
     assert d.stop_reason == "stopped from the Deck"
+
+
+def test_controller_off_from_the_panel_ends_the_session(daemon_mod, tmp_path, monkeypatch):
+    d, link, clock, _ = setup(daemon_mod, tmp_path, monkeypatch)
+    d.set_controller(False)
+    assert not link.alive.is_set() and d.want_controller is False
 
 
 def test_chord_off(daemon_mod, tmp_path, monkeypatch):
@@ -181,7 +207,7 @@ def test_chord_survives_a_failing_release(daemon_mod, tmp_path, monkeypatch):
     """The mode switch lets go of mouse buttons; if that write fails, the reader goes on."""
     d, link, clock, hidg = setup(daemon_mod, tmp_path, monkeypatch, mode="mouse")
 
-    def broken():
+    def broken(*a):
         raise OSError(5, "Input/output error")
     monkeypatch.setattr(d.mousekbd, "release", broken)
     _, latest = run(d, link, clock, [raw_report(qam=True), raw_report(qam=True, r1=True),
@@ -212,3 +238,92 @@ def test_emit_never_raises(daemon_mod, tmp_path, monkeypatch):
     monkeypatch.setattr(daemon_mod.sys, "stdout", Broken())
     d.emit(type="state")
     d.emit_state()
+    d.output.close()
+    assert not d.output.thread.is_alive()  # the writer survived both and ended on close()
+
+
+def test_blocked_stdout_blocks_nobody(daemon_mod, tmp_path, monkeypatch):
+    """Review: a full pipe or a paused terminal (Konsole Ctrl-S) must not stall emit(): it
+    runs on the Deck reader (hold-⋯) and on the main loop (SIGTERM)."""
+    import time as real_time
+    d = daemon_mod.Daemon(str(tmp_path), {"connection": "usb"})
+    gate = threading.Event()
+
+    class Stuck:
+        def write(self, s):
+            gate.wait(10)
+
+        def flush(self):
+            pass
+    monkeypatch.setattr(daemon_mod.sys, "stdout", Stuck())
+    start = real_time.monotonic()
+    results = [d.emit(type="state", n=i) for i in range(daemon_mod.Output.QUEUE + 10)]
+    assert real_time.monotonic() - start < 2  # never waited for the writer
+    assert results[-1] is False and d.output.dropped >= 9
+    d.emit_state()  # a dropped state isn't remembered as sent ...
+    assert d.last_state is None  # ... so the next change sends it whole
+    gate.set()
+    d.output.close()
+
+
+# ---- second-pass review regressions ----------------------------------------------------------
+
+def test_owed_key_up_goes_out_while_the_deck_streams(daemon_mod, tmp_path, monkeypatch):
+    """Review R1: the host stalled mid-keystroke (key-down taken, key-up owed). The Deck streams
+    a report every 4 ms and never times out, so the retry must run on every report, in either
+    pad mode, or the computer auto-repeats the key until the session ends."""
+    from test_mousekbd import FHid
+    for mode in ("touchpad", "mouse"):
+        d, link, clock, _ = setup(daemon_mod, tmp_path / mode, monkeypatch, mode=mode)
+        hid = FHid()
+        d.mousekbd = MouseKeyboard(3, write=hid.write, wait_writable=hid.wait)
+        # typing "a" when the host stopped polling: the key-down went out, the key-up is owed
+        # (as type_text() leaves it; not called here: this test's clock is frozen)
+        assert hid.write(3, mousekbd.keyboard_report(0, (0x04,)))
+        d.mousekbd.keys_down = True
+        hid.poll()  # the host is back and has the key-down
+        deck = FakeDeck(link, [raw_report()] * 50, clock)
+        real = deck.read
+
+        def read(real=real, hid=hid):
+            hid.poll()  # the host polls between Deck reports
+            return real()
+        deck.read = read
+        d._read_deck(link, deck, SharedInput())
+        hid.poll()
+        assert mousekbd.keyboard_report(0) in hid.received, f"key-up never sent ({mode})"
+        assert not d.mousekbd.keys_down
+
+
+def test_panel_mode_switch_during_a_click_leaves_no_button_held(daemon_mod, tmp_path, monkeypatch):
+    """Review R5: the panel switches to touchpad mode while the reader handles a report with the
+    right pad clicked. Whatever the interleaving, the host must end with the button up: the
+    reader routes and sends under pad_lock, the switch's release() takes the same lock."""
+    from test_mousekbd import FHid
+    d, link, clock, _ = setup(daemon_mod, tmp_path, monkeypatch, mode="mouse")
+    hid = FHid()
+    d.mousekbd = MouseKeyboard(3, write=hid.write, wait_writable=hid.wait)
+    switched = threading.Event()
+    switch = threading.Thread(target=lambda: (d.options.__setitem__("pad_mode", "touchpad"),
+                                              d._apply_pad_options(), switched.set()))
+    real_route, real_move = d.router.route, d.mousekbd.move
+
+    def route(state, now):
+        if state.rpad_click and not switch.is_alive() and not switched.is_set():
+            switch.start()  # the panel's switch arrives right now
+        return real_route(state, now)
+
+    def move(*a, **k):
+        switched.wait(0.3)  # give the switch every chance to run before the reader sends
+        hid.poll()
+        return real_move(*a, **k)
+    monkeypatch.setattr(d.router, "route", route)
+    monkeypatch.setattr(d.mousekbd, "move", move)
+    clicked = raw_report(rpad_touch=True, rpad_click=True)
+    run(d, link, clock, [clicked, clicked])
+    switch.join(2)
+    for _ in range(3):
+        hid.poll()
+        d.mousekbd.flush()
+    last = [r for r in hid.received + [hid.in_flight or b""] if r[:1] == bytes([mousekbd.MOUSE_ID])][-1]
+    assert last[1] & BUTTON_LEFT == 0, "left button stuck down on the host in touchpad mode"

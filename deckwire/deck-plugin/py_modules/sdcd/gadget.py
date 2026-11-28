@@ -59,6 +59,20 @@ NEUTRAL_MANUFACTURER, NEUTRAL_PRODUCT = "deckwire", "deckwire composite device"
 MAX_POWER_MA = 500
 HID_INTERVAL = 4  # bInterval at high and super speed: 2^(4-1) x 125 us = 1 ms
 DUALSENSE_REPORT_LENGTH = 64
+DUALSENSE_FEATURE_REPORTS = (0x05, 0x09, 0x20)  # calibration, pairing info, firmware info
+# f_hid (Linux 6.12+): preload GET_REPORT answers. struct usb_hidg_report is report_id u8,
+# userspace_req u8 (0 = answer every future request from this copy), length u16, data[64], pad[4].
+GADGET_HID_WRITE_GET_REPORT = 0x40000000 | (72 << 16) | (ord("g") << 8) | 0x42
+
+
+def preload_get_reports(fd: int, reports: dict):
+    """Give f_hid the answers to GET_REPORT for these report IDs (data starts with the ID).
+    Raises OSError (ENOTTY) on kernels before 6.12, which lack the ioctl."""
+    import fcntl
+    import struct
+    for report_id, data in reports.items():
+        fcntl.ioctl(fd, GADGET_HID_WRITE_GET_REPORT,
+                    struct.pack("<BBH64s4x", report_id, 0, len(data), data))
 
 
 class GadgetError(RuntimeError):
@@ -125,6 +139,13 @@ class GadgetSpec:
     mousekbd_report_length: int = 0
     host_mac: str = ""
     dev_mac: str = ""
+    # GET_REPORT answers preloaded into f_hid right after binding, per function: hosts ask
+    # for them while enumerating (see WiredStack.preload_reports)
+    get_reports: dict = None
+
+    def __post_init__(self):
+        if self.get_reports is None:
+            self.get_reports = {}
 
     def summary(self) -> dict:
         return {"functions": list(self.functions), "speed": self.speed, "identity": self.identity,
@@ -133,9 +154,10 @@ class GadgetSpec:
 
 
 def build_spec(functions, speed: str, identity: str, profile, serial: str,
-               mac_seed: str) -> GadgetSpec:
+               mac_seed: str, pairing_mac: bytes = bytes(6)) -> GadgetSpec:
     """The gadget for these options. `profile` is the DualSense profile (identity and HID
-    descriptor), `serial` the USB serial number string, `mac_seed` what the NCM MACs come from."""
+    descriptor), `serial` the USB serial number string, `mac_seed` what the NCM MACs come from,
+    `pairing_mac` the address the DualSense's pairing-info feature report gives."""
     from . import mousekbd
     functions = parse_functions(functions)
     if speed not in SPEEDS:
@@ -152,6 +174,16 @@ def build_spec(functions, speed: str, identity: str, profile, serial: str,
     spec.mousekbd_descriptor = mousekbd.DESCRIPTOR
     spec.mousekbd_report_length = mousekbd.REPORT_LENGTH
     spec.host_mac, spec.dev_mac = ncm_macs(mac_seed)
+    if "dualsense" in functions:
+        # Calibration, pairing info and firmware version: Linux's hid-playstation (and so,
+        # likely, other hosts' drivers) reads them while probing and rejects a DualSense
+        # that doesn't answer. f_hid answers unloaded IDs with zeros after 2.5 s.
+        reports = {rid: profile.feature_report(rid, pairing_mac) for rid in DUALSENSE_FEATURE_REPORTS}
+        spec.get_reports["dualsense"] = {rid: r for rid, r in reports.items() if r}
+    if "mousekbd" in functions:
+        # A host may read the current input state with GET_REPORT: nothing pressed.
+        spec.get_reports["mousekbd"] = {mousekbd.MOUSE_ID: mousekbd.mouse_report(0, 0, 0),
+                                        mousekbd.KEYBOARD_ID: mousekbd.keyboard_report(0)}
     return spec
 
 

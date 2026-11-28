@@ -20,10 +20,9 @@ logging.basicConfig(stream=sys.stderr, level=level, format="%(name)s: %(message)
 
 if args.restore:
     from . import deck, wired
-    owner = wired.live_owner()  # e.g. deckwire-gadget running in Desktop Mode
-    if not (owner and owner.get("controller")):
-        deck.rebind_all()
-    wired.restore()  # leaves a live owner's gadget alone
+    # Under the cable's lock: a live owner (e.g. deckwire-gadget in Desktop Mode) keeps its
+    # gadget, and its controller if it holds it; a new one can't start half way through.
+    wired.restore(rebind=deck.rebind_all)
     from . import bluez  # needs D-Bus; the controller and the cable are already restored
     bluez.restore_stock()
 elif args.drd:
