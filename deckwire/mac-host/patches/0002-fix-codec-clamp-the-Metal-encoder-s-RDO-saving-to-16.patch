@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: deckwire <deckwire@localhost>
 Date: Sat, 28 Nov 2026 12:22:14 +0000
-Subject: [PATCH 2/7] fix(codec): clamp the Metal encoder's RDO saving to 16
+Subject: [PATCH 2/9] fix(codec): clamp the Metal encoder's RDO saving to 16
  bits
 
 Punktfunk's pyrowave-sys patch 0002 clamps the per-block rate saving in

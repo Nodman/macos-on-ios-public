@@ -18,6 +18,7 @@ on:
     paths:
       - '.github/workflows/deckwire-mac-host.yml'
       - 'deckwire/mac-host/**'
+      - '!deckwire/mac-host/README.md'
   workflow_dispatch:
 
 permissions:
@@ -160,6 +161,16 @@ jobs:
           ls -l "$RUNNER_TEMP/dump"
           "$RUNNER_TEMP/dc/decode_check" "$RUNNER_TEMP/dump" 1280 800 30 35
 
+      # bundle.sh builds this too, after the long release build; here it fails in a minute.
+      - name: Menu bar UI (HostUI) builds with this Xcode
+        working-directory: pf
+        run: |
+          xcode-select -p
+          xcrun -f xcstringstool; xcrun -f actool
+          ls /Library/Developer/CommandLineTools/usr/bin/xcstringstool 2>&1 || true
+          bash scripts/gen-l10n-hostui.sh
+          swift build -c release --arch arm64 --package-path packaging/macos/HostUI
+
       - name: Keep the decode tool for the host job
         uses: actions/upload-artifact@v4
         with:
@@ -264,7 +275,10 @@ jobs:
 
       - name: THIRD-PARTY-NOTICES drift
         working-directory: pf
+        # The generator reads `cargo metadata --offline --all-features`: every platform's crates
+        # must be in the registry cache, not only the ones this Mac build downloaded.
         run: |
+          cargo fetch --locked
           bash scripts/gen-third-party-notices.sh
           git diff --exit-code -- THIRD-PARTY-NOTICES.txt clients/linux/THIRD-PARTY-NOTICES.txt \
             clients/windows/THIRD-PARTY-NOTICES.txt \
@@ -310,13 +324,6 @@ jobs:
       - name: Build the host (release, default features, pyrowave included)
         working-directory: pf
         run: cargo build --release --locked -p punktfunk-host
-
-      - name: Toolchain facts for the README
-        run: |
-          xcode-select -p
-          xcrun -f xcstringstool || echo "no xcstringstool on the selected developer dir"
-          ls /Library/Developer/CommandLineTools/usr/bin/xcstringstool 2>&1 || true
-          xcrun -f actool || true
 
       - name: bun and the web console payloads (packaging/macos, as Punktfunk's CI)
         working-directory: pf
