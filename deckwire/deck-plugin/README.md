@@ -260,8 +260,10 @@ With the plugin in Gaming Mode:
 
 Double input: while the plugin has the controller the Punktfunk client gets no buttons (no doubled
 pad input), but **touches on the Deck's screen still reach the Mac through the Punktfunk client**. To
-have all input go over the gadget only, set this Deck to view-only on the host (Punktfunk's host
-control has an access preset for that; see `deckwire/mac-host/README.md`).
+have all input go over the gadget only, set this Deck to view-only on the Mac host:
+`punktfunk-host ctl clients` lists the paired devices with their fingerprints, then
+`punktfunk-host ctl access <fingerprint> view` (presets `full | controller | view`; read from the
+pinned Punktfunk source, `crates/host/punktfunk-host/src/ctl.rs`, not yet run on a Mac).
 
 Phase 3 idea, not built: listen passively for a chord while Steam owns the controller, so a stream
 can be entered and left without the touchscreen.
