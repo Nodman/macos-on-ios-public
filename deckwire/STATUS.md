@@ -1,20 +1,33 @@
 # Verification ledger
 
-Levels: **written** (code exists) · **unit-tested** (pure logic tested off-device) ·
-**type-checked** (compiles or type-checks for the target, not run) · **device-verified** (run on the real Mac and Deck).
+Levels, weakest first:
 
-Development so far happened in a Linux container with no Mac and no Steam Deck attached.
-Nothing below is device-verified unless it says so.
+- **written**: code exists.
+- **unit-tested**: pure logic tested off-device.
+- **type-checked**: compiles or type-checks for the target, not run.
+- **CI-run**: built and run on a hosted machine that is not the owner's hardware: a GitHub macOS 26
+  runner (an M1 virtual machine with a paravirtual GPU) or a Linux virtual machine with a real kernel
+  and a simulated USB controller (`dummy_hcd`).
+- **device-verified**: run on the real Mac and the real Steam Deck.
+
+Nothing below is device-verified. No test has run on the owner's M5 MacBook Pro or Steam Deck yet.
+Timings from the hosted runners say nothing about the M5.
 
 | Component | Level | Notes |
 |---|---|---|
-| Phase 0 test kit | written | Python tools, Deck scripts and the upstream Vulkan build ran in a Linux container. Vulkan encode works on a software GPU; decode crashes there, so no round trip was measured. macOS tools not compiled or run; an independent read-through found 16 defects (wrong measurements, false passes and fails), all fixed. |
-| Deck plugin: composite gadget | unit-tested | Network + DualSense + mouse/keyboard on one gadget; build and teardown tested against a fake configfs. Start, stop, crash and signal paths tested after an independent review found nine defects, all fixed. USB 3 speed in device mode and macOS acceptance not run. |
-| Deck plugin: trackpad mouse | unit-tested | Pure logic and the daemon loop tested with stubs; feel not tried on a device. |
-| Deck plugin: USB network bring-up | unit-tested | DHCP exchange tested, socket path tested on loopback; NetworkManager and macOS DHCP not run. |
-| Deck plugin: panel | type-checked | `tsc --skipLibCheck` and the rollup build pass. |
-| Mac host: PyroWave Metal encoder backend | type-checked (partial), unit-tested | 7-patch series in `mac-host/`. Pure logic tested on Linux, including against upstream's real packetize code; Rust type-checks for Apple Silicon macOS with C dependencies stubbed. An independent review found the bindings and wire format correct and seven other defects, all fixed. The Objective-C++ has never been compiled and nothing has run on a Mac. |
-| Bitstream compatibility, Mac encoder to Deck decoder | source-analysed | Same PyroWave commit on both sides, identical structs and packet framing. A guard against a byte-budget overshoot is ported from Punktfunk's Vulkan-side fix; the overshoot was shown unreachable at this commit. Not measured. |
+| Phase 0 test kit | CI-run | Every macOS tool builds without warnings on macOS 26, with full Xcode and with the Command Line Tools alone, and runs on the hosted Mac; the Deck scripts run against a live gadget in the Linux VM. A read-through found 16 defects and the first real runs found 10 more (wrong measurements, false passes and fails, a restore that could be cut short), all fixed. The lid, the gadget on macOS, a battery and a real GPU cannot be tested there. |
+| Deck plugin: composite gadget | CI-run (Linux 7.2, `dummy_hcd`) | Builds, enumerates and tears down for every function set, both identities and three speeds; Linux's `hid-playstation` accepts the DualSense; HID back-pressure and host-absent behaviour checked. Two reviews and the first kernel runs found defects (among them: feature reports never preloaded, the LED reader dying, `down` hanging, a stuck key), all fixed except one documented gap: `up --grab` killed with SIGKILL cannot clean up, and `down` recovers it. The Deck's own USB controller, USB 3 speed in device mode and macOS acceptance not run. |
+| Deck plugin: trackpad mouse and controller grab | CI-run (stand-in controller) | Grab, hand-back, hold-⋯ and report flow checked with a simulated Deck controller. Feel not tried. **Open risk:** under the Sony identity Linux leaves the mouse/keyboard interface unbound; what macOS does is unknown. |
+| Deck plugin: USB network bring-up | CI-run (Linux hosts) | `dhcpcd` and `systemd-networkd` lease 10.77.90.2 with no router and no DNS; renewal, re-plug, ping and `nettest.py` work across the link. macOS DHCP and SteamOS's own NetworkManager configuration not run. |
+| Deck plugin: panel and Decky backend | type-checked | Type check and build pass in CI. The Decky entry point (`main.py`) has no tests. Not loaded in Decky. |
+| Deck plugin: packaging | CI-built | `deckwire.zip` is a workflow artifact. Not installed on a Deck; Decky's menu names are from its documentation. |
+| Mac host: PyroWave Metal encoder backend | CI-run | 9-patch series in `mac-host/`. Compiles, links, passes tests, lint and Punktfunk's own gates natively. Encodes on the hosted Mac only with a CI-only relaxation of the GPU-family check (the shipped build refuses that GPU cleanly); upstream's Metal decoder reads the output back at 35.7 dB or better. Not run on an Apple-family GPU. |
+| Mac host: whole streaming path | CI-run (loopback) | The bundled host, on the hosted Mac, created a 1280×800 virtual display, captured it, encoded PyroWave and streamed to Punktfunk's reference client on the same machine: 818 frames, 0 mismatched, 600 decoded. At 60 Hz, with permissions the runner image pre-grants. Not run at 90 Hz, under a game, or to the Deck. |
+| Mac host: app bundle | CI-built | Ad-hoc signed, not notarised, downloadable as a workflow artifact. Never opened on a real Mac: coexistence with the stock host and the permission prompts are untested. |
+| Mac host: cable address in the mDNS advert (patch 9) | unit-tested | With the Deck's Wi-Fi on, the stock client may still dial the Wi-Fi address. |
+| Bitstream compatibility, Mac encoder to Deck decoder | CI-run (software Vulkan) | Streams encoded by the Metal encoder decode with upstream's Vulkan decoder on Mesa 26.3's software driver, at the same quality as upstream's own Vulkan encode to within 0.01 dB, at five bitrates. Patched and unpatched encoders code identical blocks, so the byte-budget guard never fires. Not run on the Deck's GPU driver. |
+| Negotiation with the Deck's stock client | source-analysed | PyroWave is already in the pinned protocol and the stock Linux client prefers it. True only while the Deck's client matches host version 0.48.0; the Flatpak updates itself unless masked. |
+| Lid-closed handling, auto-launch on plug-in (Phase 3) | not started | Waits for the Phase 0 results. |
 
 ## Phase 0 results (fill in from the real hardware)
 
@@ -24,3 +37,11 @@ Nothing below is device-verified unless it says so.
 | 2. Lid closed | not run | | |
 | 3. Network + controller on one gadget, link speed | not run | | |
 | 4. PyroWave Metal round trip and timing | not run | | |
+
+## Where the CI evidence lives
+
+| Workflow | What it checks | First fully green run |
+|---|---|---|
+| `deckwire mac tools` | Phase 0 Mac tools, Metal bench, cross-decode on Linux | [46172020532](https://github.com/Nodman/macos-on-ios-public/actions/runs/46172020532) |
+| `deckwire mac-host` | Patch series, native build, smoke test, app bundle, loopback session | [46173271862](https://github.com/Nodman/macos-on-ios-public/actions/runs/46173271862) |
+| `deckwire gadget` | Plugin unit tests on Python 3.11 to 3.14, panel build and zip, 59 real-kernel tests | [46176594321](https://github.com/Nodman/macos-on-ios-public/actions/runs/46176594321) |

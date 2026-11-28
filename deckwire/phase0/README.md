@@ -490,7 +490,7 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
 | T3 SuperSpeed and Mac to Deck clean at 300+ | Full plan, including higher quality settings |
 | T3 high speed only, clean at 150 not 300 | Default-quality PyroWave at 90 Hz with no headroom; no max quality, no 120 Hz, no 4:4:4 (plan problem 1). Consider 60 Hz or lower bits per pixel |
 | T3 not clean at 150 | PyroWave at 90 Hz over the cable is not viable; decide between HEVC over the cable and Wi-Fi/Ethernet for video |
-| T4 pass | Phase 1: wrap the Metal encoder in a Punktfunk encoder backend |
+| T4 pass | Phase 1's encoder backend (already written, `mac-host/`) stands; go on to the patched host |
 | T4 interop fail | Report upstream with the evidence; meanwhile fall back to the Vulkan encoder through a translation layer (about half the speed) |
 | T4 speed fail | Same fallback, or lower the frame rate |
 
