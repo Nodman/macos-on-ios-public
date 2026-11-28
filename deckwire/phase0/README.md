@@ -1,6 +1,6 @@
 # Phase 0 hardware test kit
 
-Four tests that decide whether the deckwire plan holds (see `../docs/plan.md`, "Phase 0: four truth
+Four tests that decide whether the deckwire plan holds (see `docs/plan.md`, "Phase 0: four truth
 tests" and "Problems, ranked"). Each test records evidence to files and ends in pass or fail, with
 the fallback to take on a fail.
 
@@ -20,7 +20,7 @@ the container is listed per file below and in "What was verified before shipping
 | `test3-gadget/deck_snapshot.sh` | Deck | Records the gadget, UDC speed, network and kernel log on the Deck | shellcheck clean; run in Linux without a UDC |
 | `test3-gadget/deck_power_log.sh` | Deck | Logs battery and USB power supply for 15 min; charge or drain | Run here against a fake `/sys/class/power_supply` |
 | `test4-pyrowave/gen_frames.py` | Mac + Deck | Deterministic 1280x800 4:2:0 test clip (y4m) | Run here; output hash below |
-| `test4-pyrowave/mac/pw_metal_bench.mm`, `build.sh`, `patch_metal.py` | Mac | PyroWave Metal encode from NV12 IOSurfaces: PWV1 files, Mac self-decode PSNR, budget-overshoot check, per-frame and GPU timing. `build.sh` builds the encoder **with the Mac host's rate-control clamp** (mac-host patch 0002); `UNPATCHED=1` builds stock upstream | Not run, not compiled against the real SDK. Syntax/ARC-checked with clang against stub headers. `patch_metal.py` run here: output identical to patch 0002. **Expect first-run fixes** |
+| `test4-pyrowave/mac/pw_metal_bench.mm`, `build.sh`, `patch_metal.py` | Mac | PyroWave Metal encode from NV12 IOSurfaces: PWV1 files, Mac self-decode PSNR, budget-overshoot check, per-frame and GPU timing. `build.sh` builds the encoder **with the Mac host's RDO-saving clamp guard** (mac-host series patch 2; at the pinned commit it never changes a value); `UNPATCHED=1` builds stock upstream for comparison | Not run, not compiled against the real SDK. Syntax/ARC-checked with clang against stub headers. `patch_metal.py` run here: output identical to patch 0002. **Expect first-run fixes** |
 | `test4-pyrowave/deck/build_pyrowave.sh` | Deck (distrobox) | Builds upstream `pyrowave-encode/decode/bench` at the pinned commit | Run here from scratch in Ubuntu 24.04: builds |
 | `test4-pyrowave/pwv1_tool.py` | Mac + Deck | PWV1 structure check, PSNR, PNG snapshot, and the Deck-side Metal vs Vulkan comparison | Run here on real Vulkan-encoded files |
 | `test4-pyrowave/reference/lavapipe_vulkan_encode.json` | - | Reference frame sizes from the upstream Vulkan encoder (lavapipe) for the default clip | Measured here |
@@ -35,7 +35,8 @@ the container is listed per file below and in "What was verified before shipping
   logo). The cable that came with an external SSD is a good choice. A phone charging cable is
   usually USB 2.0 only and silently limits the link to 480 Mbit/s, which would fake a "fail" in
   test 3. If you have a second cable known to be USB 2.0, keep it for one comparison run.
-- A network both machines can use for test 1 (Wi-Fi is fine; Ethernet better).
+- A network both machines can use for test 1. For the Deck that means **Wi-Fi**: while its USB-C
+  port is in device mode, docks and USB Ethernet adapters may not work.
 - Optional, for the fallbacks: an HDMI dummy plug ("headless ghost"). The MacBook Pro has an
   HDMI port. For a 120 Hz try, the plug must advertise a 120 Hz mode.
 
@@ -44,23 +45,30 @@ the container is listed per file below and in "What was verified before shipping
 - Xcode Command Line Tools: `xcode-select --install`. This provides `swiftc`, `clang++`, `git` and
   `python3` (3.9). Nothing else is installed by this kit.
 - Punktfunk host (as you use it today), World of Warcraft.
-- This repository, then the pinned upstreams: `deckwire/scripts/fetch-upstream.sh` (test 4 compiles
-  `deckwire/.upstream/pyrowave/metal` from there).
+- This repository. `deckwire/` exists only on the project branch, so clone that branch, then fetch
+  the pinned upstreams (test 4 compiles `.upstream/pyrowave/metal` from there):
+  ```sh
+  git clone -b claude/festive-brown-b3qf7x https://github.com/Nodman/macos-on-ios-public
+  cd macos-on-ios-public/deckwire
+  scripts/fetch-upstream.sh
+  ```
 
 **Software on the Deck** (Desktop Mode, Konsole)
 
 - A sudo password: `passwd` if you have never set one.
-- This repository: `git clone <your repo URL>` (git is on SteamOS), or copy the `deckwire` folder.
+- This repository, the same branch (git is on SteamOS), or copy the `deckwire` folder:
+  `git clone -b claude/festive-brown-b3qf7x https://github.com/Nodman/macos-on-ios-public`
 - Punktfunk client, as today. Its stats overlay cycles **Off, Compact, Normal, Detailed** with a
   three-finger tap on the touchscreen or **Select (View) + X**. Use **Detailed**.
 - For test 4 only: distrobox (part of SteamOS 3.5 and later).
 
 **Results** go to `~/deckwire-phase0/test1` .. `test4` on each machine (outside the repository).
 Copy both machines' folders somewhere together at the end. Fill in the results template at the
-bottom of this file and `../STATUS.md`.
+bottom of this file and `STATUS.md`.
 
-**Working directory:** every command below is run from the repository's `deckwire` folder, on
-both machines, unless it says otherwise.
+**Working directory:** every command in this file is run from the repository's `deckwire` folder
+(`macos-on-ios-public/deckwire`), on both machines, unless it says otherwise; paths are relative to
+it.
 
 **Order:** test 1, test 2, test 3, test 4. Test 4's Mac half can be done at any time. Allow
 about an hour for tests 1 and 2, an hour for test 3, and an hour for test 4 (the Deck build takes
@@ -86,7 +94,8 @@ copy the full error into a note; that is the expected first-run fix.
 **Why:** the plan captures a virtual display sized to the Deck. If macOS runs virtual displays at
 60 Hz whatever they claim, the stream is capped at 60.
 
-**Tools:** stock Punktfunk (Mac host, Deck client, HEVC, over the normal network) and
+**Tools:** stock Punktfunk (Mac host, Deck client, HEVC, over the normal network: Wi-Fi on the
+Deck, see "Before you start") and
 `display_probe`, which measures rather than trusting settings:
 
 - `list`: every online display, whether it is the built-in panel or Punktfunk's virtual display
@@ -230,7 +239,7 @@ Unknowns: does macOS accept a DualSense that also has a network interface, does 
 train at USB 3 speed in device mode, and how fast is the Mac to Deck direction (the one video
 uses), which can be several times slower than the reverse on some gadget controllers.
 
-**Deck side:** `deckwire/deck-plugin/bin/deckwire-gadget` (root, Desktop Mode, no Decky):
+**Deck side:** `deck-plugin/bin/deckwire-gadget` (root, Desktop Mode, no Decky):
 
 ```sh
 sudo deck-plugin/bin/deckwire-gadget up --functions dualsense --speed high-speed --identity sony --no-net
@@ -337,10 +346,12 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
    `ffmpeg -i capture.mov -an -frames:v 180 -vf "scale=1280:800:flags=lanczos:out_range=full,format=yuv420p" -color_range pc -f yuv4mpegpipe wow.y4m`
    (ffmpeg from Homebrew or elsewhere; any 8-bit 4:2:0 y4m works).
 2. Build: `phase0/test4-pyrowave/mac/build.sh` (clang++ only). It copies upstream `metal/` from
-   `deckwire/.upstream/pyrowave` into `mac/build/`, applies the rate-control clamp the Mac host
-   ships (`deckwire/mac-host/patches/0002`: without it the encoder can overshoot the byte budget
-   and its GPU packer can write past its buffer), and builds `pw_metal_bench`. The bench prints
-   and records which encoder it runs (`encoder_variant` in `manifest.json` / `summary.json`).
+   `.upstream/pyrowave` into `phase0/test4-pyrowave/mac/build/`, applies the RDO-saving clamp the
+   Mac host ships (mac-host series patch 2, `mac-host/patches/0002-*`), and builds
+   `pw_metal_bench`. The clamp is a guard that keeps the Metal and Vulkan rate control identical;
+   at the pinned PyroWave commit it never changes a value (`mac-host/README.md`, "Patch 2 is a
+   guard, not a fix"). The bench prints and records which encoder it runs (`encoder_variant` in
+   `manifest.json` / `summary.json`).
 3. **GPU idle run.** Quit WoW and other GPU-heavy apps, then:
    `phase0/test4-pyrowave/mac/pw_metal_bench ~/deckwire-phase0/test4/clip.y4m --out ~/deckwire-phase0/test4/metal-idle --label idle`
    About 2 minutes. For each bitrate it (a) encodes every clip frame from an NV12 full-range
@@ -348,8 +359,9 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
    back on the Mac with the Metal decoder and prints a PSNR (a self-check only), then (b) times 900
    frames after 60 warm-up frames, paced at 90 fps and back to back, with each frame's GPU time.
    Every frame's size is read from the encoder before packetizing: frames over budget are counted,
-   and a frame that ran past the GPU buffer stops the run with an "encoder overshoot" error (that
-   is a FAIL result, not a broken kit). At the end it runs one separate short pass with per-pass
+   and a frame that ran past the GPU buffer stops the run with an "encoder overshoot" error. Neither
+   is expected (the overshoot was shown unreachable at this commit); the check is cheap and would
+   catch a wrong analysis. If it fires, that is a FAIL result, not a broken kit. At the end it runs one separate short pass with per-pass
    GPU timestamps (`--no-pass-report` skips it). It prints the GPU utilisation it saw before
    starting (if macOS reports it).
 4. **Contended run.** WoW in the game world (frame limit 90), then the same command with
@@ -359,9 +371,11 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
    must end `RESULT OK`.
 6. Write down from the final table: for each bitrate and mode the `total ms` median, p99 and max,
    the GPU ms, and the `over budget` count; and the self-check PSNR.
-7. Optional, to see the bug the clamp fixes: `UNPATCHED=1 phase0/test4-pyrowave/mac/build.sh`, then
+7. Optional comparison with stock upstream: `UNPATCHED=1 phase0/test4-pyrowave/mac/build.sh`, then
    run `phase0/test4-pyrowave/mac/pw_metal_bench_unpatched` with `--out ~/deckwire-phase0/test4/metal-unpatched --label unpatched`.
-   Over-budget frames or an overshoot stop there are evidence for the patch, not a test-4 fail.
+   Expect the same frame sizes and quality as the patched build (the clamp never fires at this
+   commit). An over-budget frame or an overshoot stop there would mean the guard matters after
+   all: note it, it is not a test-4 fail.
 
 ### Deck half
 
@@ -370,7 +384,7 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
    distrobox create --name pwbuild --image docker.io/library/ubuntu:24.04
    distrobox enter pwbuild
    sudo apt-get update && sudo apt-get install -y build-essential cmake ninja-build git python3 mesa-vulkan-drivers libvulkan1 vulkan-tools
-   cd <path to the repository>/deckwire     # your home folder is shared with the distrobox
+   cd <where you cloned it>/macos-on-ios-public/deckwire     # your home folder is shared with the distrobox
    phase0/test4-pyrowave/deck/build_pyrowave.sh ~/deckwire-phase0/pyrowave-build
    ```
    15 to 30 minutes. Run the decode steps below inside the same distrobox (it sees the Deck's GPU
@@ -385,7 +399,7 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
    (`<mac-ip>`: the Mac's Wi-Fi address, or 10.77.90.2 while the test 3 gadget is up).
 4. Compare:
    ```sh
-   cd <path to the repository>/deckwire
+   cd <where you cloned it>/macos-on-ios-public/deckwire
    python3 phase0/test4-pyrowave/pwv1_tool.py compare --source ~/deckwire-phase0/test4/clip.y4m \
        --metal ~/deckwire-phase0/test4/metal-idle --bin ~/deckwire-phase0/pyrowave-build/build \
        --out ~/deckwire-phase0/test4/compare-idle
@@ -394,9 +408,9 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
    `pyrowave-decode`, encodes the same clip at the same budget with upstream `pyrowave-encode` (the
    Vulkan reference), decodes that, computes PSNR (Y, Cb, Cr and 6:1:1 weighted) of both against
    the source, and prints a verdict table. Logs, decoded y4m files and `compare.json` go to
-   `compare-idle/`. It also prints a structure check of the Vulkan reference stream: stock upstream
-   Vulkan has the same rate-control overshoot the Mac clamp fixes, so a reference frame over budget
-   is worth noting but does not fail the Metal stream.
+   `compare-idle/`. It also prints a structure check of the Vulkan reference stream (stock upstream,
+   without Punktfunk's twin of the clamp guard): a reference frame over budget is worth noting but
+   does not fail the Metal stream.
 5. Look at the pictures:
    `python3 phase0/test4-pyrowave/pwv1_tool.py snapshot ~/deckwire-phase0/test4/compare-idle/metal_150mbps_decoded.y4m --frame 45 -o ~/deckwire-phase0/test4/metal150.png`
    and the same for `vulkan_150mbps_decoded.y4m` and `clip.y4m`; open them in Gwenview. Check text
@@ -436,7 +450,7 @@ At 90 fps: 100 Mbit/s = 138,888 B; 150 = 208,332 B; 200 = 277,776 B; 300 = 416,6
 
 ## Results template
 
-Copy into `../STATUS.md` ("Phase 0 results"). Result is one of pass, partial, fail, not run.
+Copy into `STATUS.md` ("Phase 0 results"). Result is one of pass, partial, fail, not run.
 
 ```
 | Test | Result | Date | Notes |
@@ -444,7 +458,7 @@ Copy into `../STATUS.md` ("Phase 0 results"). Result is one of pass, partial, fa
 | 1. Virtual display at 90 Hz | | | CADisplayLink __ Hz (CVDisplayLink __, info), capture __ fps, Deck received/presented __/__; 120: __; 1b: __; 1c: __ |
 | 2. Lid closed | | | disablesleep: slept? __, virtual display stayed online __, fps open/closed __/__, max thermal pressure __; SleepDisabled restored __; dummy variant: __ |
 | 3. Network + controller on one gadget, link speed | | | identity __, controller seen __, Mac got 10.77.90.2 __, link __ (USBSpeed __); Mac->Deck UDP frames clean to __, TCP __/__ Mbit/s (Mac->Deck/Deck->Mac); power: __ |
-| 4. PyroWave Metal round trip and timing | | | encoder patched (0002); decodes __, PSNR W Metal/Vulkan at 150: __/__ dB; total ms p99 paced at 150: idle __, WoW __; GPU ms __; over budget __; self-check Y __ dB |
+| 4. PyroWave Metal round trip and timing | | | encoder patched (clamp guard, mac-host series patch 2); decodes __, PSNR W Metal/Vulkan at 150: __/__ dB; total ms p99 paced at 150: idle __, WoW __; GPU ms __; over budget __; self-check Y __ dB |
 ```
 
 Keep the evidence folders: `~/deckwire-phase0/test1..4` from both machines.
