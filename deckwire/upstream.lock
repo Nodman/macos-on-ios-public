@@ -1,0 +1,6 @@
+# name            url                                              commit                                    date        licence
+punktfunk         https://github.com/punktfunk/punktfunk           4fb92611eac04de42009196f62ead68315d12347  2026-11-27  MIT OR Apache-2.0  (v0.48.0; canonical: https://git.unom.io/unom/punktfunk)
+pyrowave          https://github.com/Themaister/pyrowave           a32b05e03d70826b19d4d11ff74fe166ed74371b  2026-11-11  MIT
+deck-as-controller https://github.com/jmedina21/deck-as-controller 95ac7b91f32f240f198140e6eb48dec9b093c340  2026-11-13  MIT  (v0.6.8)
+# Reference only, never copy code (no licence file):
+# deckjoy         https://github.com/Lucaber/deckjoy               1bf2e5ea66906b0d912c4484dbd2c674d3173cec  2026-04-26  none

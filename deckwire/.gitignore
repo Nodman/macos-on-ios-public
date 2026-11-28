@@ -1,0 +1,6 @@
+.upstream/
+__pycache__/
+*.pyc
+node_modules/
+target/
+.pytest_cache/
