@@ -39,6 +39,7 @@
 #include "pyrowave_bitstream.hpp" // PyroWave::BitstreamSequenceHeader, for the PWV1 file header
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -76,18 +77,6 @@ static std::vector<std::string> take_messages()
 	std::vector<std::string> out;
 	out.swap(g_messages);
 	return out;
-}
-
-// Parses "encode command buffer: 1.234 ms per iteration (900 iterations)".
-static double gpu_ms_from_report(const std::vector<std::string> &msgs)
-{
-	for (auto &m : msgs)
-	{
-		const char *prefix = "encode command buffer: ";
-		if (m.compare(0, strlen(prefix), prefix) == 0)
-			return atof(m.c_str() + strlen(prefix));
-	}
-	return -1.0;
 }
 
 // ---------------------------------------------------------------------------
@@ -146,7 +135,9 @@ static bool load_y4m(const char *path, int max_frames, Y4MClip &clip)
 	}
 	clip.center_chroma = clip.params.find("jpeg") != std::string::npos ||
 	                     clip.params.find("JPEG") != std::string::npos;
-	if (chroma.compare(0, 3, "420") != 0 || chroma.compare(0, 4, "420p") == 0)
+	// 420, 420jpeg, 420mpeg2 and 420paldv are 8-bit; 420p10/p12/p16 are not supported.
+	const bool high_depth = chroma.size() > 4 && chroma.compare(0, 4, "420p") == 0 && isdigit((unsigned char)chroma[4]);
+	if (chroma.compare(0, 3, "420") != 0 || high_depth)
 	{
 		fprintf(stderr, "error: only 8-bit 4:2:0 y4m is supported, got C%s\n", chroma.c_str());
 		fclose(f);
@@ -382,7 +373,7 @@ struct Options
 	bool burst = true;
 	size_t mtu = 1400;
 	bool verify = true;
-	bool gpu_timestamps = true;
+	bool pass_report = true;
 	std::string label = "unlabelled";
 };
 
@@ -401,7 +392,7 @@ static void usage()
 		"  --mode paced|burst|both  timing mode (default both)\n"
 		"  --mtu N              packet boundary for the timed packetize, bytes (default 1400; 0 = skip)\n"
 		"  --no-verify          skip the Metal self-decode and PSNR in the write pass\n"
-		"  --no-gpu-timestamps  do not collect GPU command buffer time\n"
+		"  --no-pass-report     skip the separate per-pass GPU timestamp run at the end\n"
 		"  --label TEXT         free text stored with the results, e.g. idle or wow-running\n"
 		"\n"
 		"Budget per frame = Mbit/s * 1e6 / 8 / fps, rounded down to a multiple of 4.\n"
@@ -430,7 +421,7 @@ static bool parse_args(int argc, char **argv, Options &o)
 		else if (a == "--max-source-frames") o.max_source_frames = atoi(next("--max-source-frames"));
 		else if (a == "--mtu") o.mtu = size_t(atol(next("--mtu")));
 		else if (a == "--no-verify") o.verify = false;
-		else if (a == "--no-gpu-timestamps") o.gpu_timestamps = false;
+		else if (a == "--no-pass-report") o.pass_report = false;
 		else if (a == "--label") o.label = next("--label");
 		else if (a == "--mode")
 		{
@@ -474,15 +465,76 @@ static void check(pyrowave_result r, const char *what)
 
 // ---------------------------------------------------------------------------
 
+#ifndef PW_BENCH_ENCODER_VARIANT
+#define PW_BENCH_ENCODER_VARIANT "unknown (not built with build.sh)"
+#endif
+
+// The bench hook in upstream metal/pyrowave_encoder.mm (compiled in with
+// -DPYROWAVE_METAL_BENCH_HOOKS): GPUEndTime - GPUStartTime of the last encode command
+// buffer in ms, set by the first packet query that waits for it. Needs no counters.
+#ifdef PYROWAVE_METAL_BENCH_HOOKS
+extern "C" double pyrowave_bench_last_gpu_ms(pyrowave_encoder encoder);
+static double last_gpu_ms(pyrowave_encoder e) { return pyrowave_bench_last_gpu_ms(e); }
+static const bool kBenchHooks = true;
+#else
+static double last_gpu_ms(pyrowave_encoder) { return -1.0; }
+static const bool kBenchHooks = false;
+#endif
+
+// Frame size and memory safety from the encoder's own block metadata, read BEFORE
+// packetize(). The GPU packer has no bounds check and packetize() memcpys every block,
+// so a frame whose blocks end past the mapped bitstream buffer must never be packetized.
+struct FrameCheck
+{
+	size_t frame_bytes = 0; // 8-byte start-of-frame header + every coded block = what packetize writes
+	size_t max_end = 0;     // furthest byte any block reaches in the GPU bitstream buffer
+	size_t mapped_size = 0; // that buffer's size
+	bool safe = true;
+};
+
+static FrameCheck check_frame(pyrowave_encoder enc)
+{
+	const void *bs = nullptr, *meta = nullptr;
+	size_t bs_size = 0, meta_size = 0;
+	check(pyrowave_encoder_get_mapped_raw_bitstream(enc, &bs, &bs_size, &meta, &meta_size),
+	      "pyrowave_encoder_get_mapped_raw_bitstream");
+	// metal/pyrowave_bitstream.hpp: BitstreamPacket { uint32_t offset_u32, num_words; }, one per 32x32 block.
+	const auto *m = static_cast<const uint32_t *>(meta);
+	const size_t n = meta_size / (2 * sizeof(uint32_t));
+	size_t words = 0;
+	FrameCheck fc;
+	for (size_t i = 0; i < n; i++)
+	{
+		const size_t off = m[2 * i], nw = m[2 * i + 1];
+		if (!nw)
+			continue;
+		words += nw;
+		fc.max_end = std::max(fc.max_end, (off + nw) * sizeof(uint32_t));
+	}
+	fc.frame_bytes = 8 + words * sizeof(uint32_t);
+	fc.mapped_size = bs_size;
+	fc.safe = fc.max_end <= bs_size;
+	return fc;
+}
+
+static void stop_unsafe(const FrameCheck &fc, double mbps, size_t budget)
+{
+	fprintf(stderr,
+	        "error: at %g Mbit/s (budget %zu B) a frame's blocks reach byte %zu of a %zu-byte GPU bitstream buffer.\n"
+	        "The encoder overshot its budget past the buffer's slack: the GPU already wrote out of bounds,\n"
+	        "and packetize() would read past the buffer. Stopping. Record this as a FAIL (encoder overshoot).\n",
+	        mbps, budget, fc.max_end, fc.mapped_size);
+	exit(3);
+}
+
 struct RunResult
 {
 	double mbps;
 	size_t budget;
 	std::string mode;
-	Stats submit_ms, ready_ms, packetize_ms, total_ms, bytes, packets;
+	Stats submit_ms, ready_ms, packetize_ms, total_ms, gpu_ms, bytes, packets;
 	size_t oversized_packets = 0;
-	size_t budget_violations = 0;
-	double gpu_ms = -1.0;
+	size_t overshoot_frames = 0;
 	double wall_s = 0;
 };
 
@@ -494,12 +546,24 @@ int main(int argc, char **argv)
 		if (!parse_args(argc, argv, opt))
 			return 2;
 
+		// Production behaviour for the timed runs: no per-pass timestamps, concurrent dispatch.
+		for (const char *var : { "PYROWAVE_TIMESTAMPS", "PYROWAVE_BENCH_SERIAL" })
+		{
+			if (getenv(var))
+			{
+				printf("note: unsetting %s for this run\n", var);
+				unsetenv(var);
+			}
+		}
+
 		Y4MClip clip;
 		if (!load_y4m(opt.input, opt.max_source_frames, clip))
 			return 1;
 		printf("source: %s, %dx%d, %zu frames, %s range%s\n", opt.input, clip.width, clip.height,
 		       clip.y.size(), clip.full_range ? "full" : "LIMITED",
 		       clip.full_range ? "" : " (warning: the Mac capture path is full range)");
+		printf("encoder variant: %s; GPU time per frame: %s\n", PW_BENCH_ENCODER_VARIANT,
+		       kBenchHooks ? "from the bench hook" : "not available (build without PYROWAVE_METAL_BENCH_HOOKS)");
 
 		mkdir(opt.out_dir.c_str(), 0755);
 
@@ -605,8 +669,9 @@ int main(int argc, char **argv)
 		std::vector<pyrowave_packet> packets(64);
 		std::string manifest_entries;
 		std::vector<RunResult> results;
-		std::string csv = "label,mode,mbps,budget_bytes,frame,submit_ms,ready_ms,packetize_ms,total_ms,bytes,packets\n";
-		std::string verify_json;
+		std::string csv = "label,variant,mode,mbps,budget_bytes,frame,submit_ms,ready_ms,packetize_ms,total_ms,gpu_ms,bytes,packets\n";
+		const auto period = std::chrono::duration_cast<Clock::duration>(
+				std::chrono::duration<double>(1.0 / double(opt.fps)));
 
 		for (double mbps : opt.mbps)
 		{
@@ -629,7 +694,7 @@ int main(int argc, char **argv)
 			}
 			double psnr_sum[3] = { 0, 0, 0 };
 			double psnr_min_y = 1e9;
-			size_t write_violations = 0, max_bytes = 0;
+			size_t write_overshoots = 0, max_bytes = 0;
 			for (size_t i = 0; i < pixbufs.size(); i++)
 			{
 				@autoreleasepool
@@ -639,20 +704,33 @@ int main(int argc, char **argv)
 					check(pyrowave_encoder_encode_gpu(enc, &input, &rc), "pyrowave_encoder_encode_gpu");
 					size_t n = 0;
 					check(pyrowave_encoder_compute_num_packets(enc, huge_boundary, &n), "compute_num_packets");
+					const FrameCheck fc = check_frame(enc);
+					if (!fc.safe)
+						stop_unsafe(fc, mbps, budget);
+					if (fc.frame_bytes > budget)
+						write_overshoots++;
+					if (fc.frame_bytes > scratch.size())
+						scratch.resize(fc.frame_bytes + 4096);
 					if (packets.size() < n)
 						packets.resize(n);
 					size_t out_n = 0;
 					check(pyrowave_encoder_packetize(enc, packets.data(), huge_boundary, &out_n,
 					                                 scratch.data(), scratch.size()), "packetize");
-					if (out_n != 1 || packets[0].offset != 0)
+					if (out_n == 0)
 					{
-						fprintf(stderr, "error: expected one packet at offset 0, got %zu\n", out_n);
+						fprintf(stderr, "error: frame %zu: packetize returned no packets (output buffer of %zu bytes "
+						        "too small for the %zu-byte frame?)\n", i, scratch.size(), fc.frame_bytes);
+						return 1;
+					}
+					if (out_n != 1 || packets[0].offset != 0 || packets[0].size != fc.frame_bytes)
+					{
+						fprintf(stderr, "error: frame %zu: expected one packet of %zu bytes at offset 0, got %zu "
+						        "packets (first: offset %zu, %zu bytes)\n", i, fc.frame_bytes, out_n,
+						        packets[0].offset, packets[0].size);
 						return 1;
 					}
 					const size_t sz = packets[0].size;
 					max_bytes = std::max(max_bytes, sz);
-					if (sz > budget)
-						write_violations++;
 					const uint32_t sz32 = uint32_t(sz);
 					if (fwrite(&sz32, 4, 1, f) != 1 || fwrite(scratch.data(), 1, sz, f) != sz)
 					{
@@ -701,8 +779,8 @@ int main(int argc, char **argv)
 			}
 			fclose(f);
 			const double nf = double(pixbufs.size());
-			printf("wrote %s: %zu frames, largest %zu bytes, %zu over budget\n", path.c_str(),
-			       pixbufs.size(), max_bytes, write_violations);
+			printf("wrote %s: %zu frames, largest %zu bytes, %zu over budget (overshoot)\n", path.c_str(),
+			       pixbufs.size(), max_bytes, write_overshoots);
 			if (dec)
 				printf("Metal self-decode PSNR: Y %.2f dB (worst frame %.2f), Cb %.2f, Cr %.2f\n",
 				       psnr_sum[0] / nf, psnr_min_y, psnr_sum[1] / nf, psnr_sum[2] / nf);
@@ -712,11 +790,11 @@ int main(int argc, char **argv)
 			         "\"max_frame_bytes\": %zu, \"over_budget_frames\": %zu, "
 			         "\"metal_selfcheck_psnr\": {\"y\": %.4f, \"cb\": %.4f, \"cr\": %.4f, \"min_y\": %.4f}}",
 			         manifest_entries.empty() ? "" : ",\n", fname, mbps, budget, pixbufs.size(), max_bytes,
-			         write_violations, dec ? psnr_sum[0] / nf : -1.0, dec ? psnr_sum[1] / nf : -1.0,
+			         write_overshoots, dec ? psnr_sum[0] / nf : -1.0, dec ? psnr_sum[1] / nf : -1.0,
 			         dec ? psnr_sum[2] / nf : -1.0, dec ? psnr_min_y : -1.0);
 			manifest_entries += entry;
 
-			// ---- Timing runs ----
+			// ---- Timing runs (no per-pass timestamps; GPU time from the bench hook) ----
 			for (int m = 0; m < 2; m++)
 			{
 				const bool paced = m == 0;
@@ -726,9 +804,7 @@ int main(int argc, char **argv)
 				rr.mbps = mbps;
 				rr.budget = budget;
 				rr.mode = paced ? "paced" : "burst";
-				std::vector<double> v_submit, v_ready, v_pack, v_total, v_bytes, v_packets;
-				const auto period = std::chrono::duration_cast<Clock::duration>(
-						std::chrono::duration<double>(1.0 / double(opt.fps)));
+				std::vector<double> v_submit, v_ready, v_pack, v_total, v_gpu, v_bytes, v_packets;
 
 				const int total_frames = opt.warmup + opt.frames;
 				auto next_tick = Clock::now();
@@ -736,17 +812,7 @@ int main(int argc, char **argv)
 				for (int i = 0; i < total_frames; i++)
 				{
 					if (i == opt.warmup)
-					{
-						if (opt.gpu_timestamps)
-						{
-							// Arms collection on first call and clears what the warm-up gathered.
-							g_quiet_messages = true;
-							pyrowave_device_report_performance_stats(dev, on_message, nullptr, true);
-							take_messages();
-							g_quiet_messages = false;
-						}
 						run_start = Clock::now();
-					}
 					if (paced)
 					{
 						std::this_thread::sleep_until(next_tick);
@@ -763,9 +829,17 @@ int main(int argc, char **argv)
 						size_t n = 0;
 						check(pyrowave_encoder_compute_num_packets(enc, boundary, &n), "compute_num_packets");
 						auto t2 = Clock::now();
+						const double gpu = last_gpu_ms(enc);
+						// Untimed: overshoot and memory-safety check before packetize().
+						const FrameCheck fc = check_frame(enc);
+						if (!fc.safe)
+							stop_unsafe(fc, mbps, budget);
+						if (fc.frame_bytes > scratch.size())
+							scratch.resize(fc.frame_bytes + 4096);
 						if (packets.size() < n)
 							packets.resize(n);
 						size_t out_n = 0;
+						auto t2b = Clock::now();
 						check(pyrowave_encoder_packetize(enc, packets.data(), boundary, &out_n,
 						                                 scratch.data(), scratch.size()), "packetize");
 						auto t3 = Clock::now();
@@ -778,44 +852,87 @@ int main(int argc, char **argv)
 							if (opt.mtu && packets[k].size > opt.mtu)
 								rr.oversized_packets++;
 						}
-						if (bytes > budget)
-							rr.budget_violations++;
+						if (fc.frame_bytes > budget)
+							rr.overshoot_frames++;
 						v_submit.push_back(ms_since(t0, t1));
 						v_ready.push_back(ms_since(t0, t2));
-						v_pack.push_back(ms_since(t2, t3));
-						v_total.push_back(ms_since(t0, t3));
+						v_pack.push_back(ms_since(t2b, t3));
+						v_total.push_back(v_ready.back() + v_pack.back());
+						if (gpu >= 0)
+							v_gpu.push_back(gpu);
 						v_bytes.push_back(double(bytes));
 						v_packets.push_back(double(out_n));
-						char line[256];
-						snprintf(line, sizeof(line), "%s,%s,%g,%zu,%d,%.4f,%.4f,%.4f,%.4f,%zu,%zu\n",
-						         opt.label.c_str(), rr.mode.c_str(), mbps, budget, i - opt.warmup,
-						         v_submit.back(), v_ready.back(), v_pack.back(), v_total.back(), bytes, out_n);
+						char line[320];
+						snprintf(line, sizeof(line), "%s,%s,%s,%g,%zu,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%zu,%zu\n",
+						         opt.label.c_str(), PW_BENCH_ENCODER_VARIANT, rr.mode.c_str(), mbps, budget,
+						         i - opt.warmup, v_submit.back(), v_ready.back(), v_pack.back(), v_total.back(),
+						         gpu, bytes, out_n);
 						csv += line;
 					}
 				}
 				rr.wall_s = ms_since(run_start, Clock::now()) / 1000.0;
-				if (opt.gpu_timestamps)
-				{
-					// Completion handlers may still be landing; give them a moment.
-					std::this_thread::sleep_for(std::chrono::milliseconds(50));
-					g_quiet_messages = true;
-					pyrowave_device_report_performance_stats(dev, on_message, nullptr, true);
-					rr.gpu_ms = gpu_ms_from_report(take_messages());
-					g_quiet_messages = false;
-				}
 				rr.submit_ms = stats_of(v_submit);
 				rr.ready_ms = stats_of(v_ready);
 				rr.packetize_ms = stats_of(v_pack);
 				rr.total_ms = stats_of(v_total);
+				rr.gpu_ms = stats_of(v_gpu);
 				rr.bytes = stats_of(v_bytes);
 				rr.packets = stats_of(v_packets);
 				results.push_back(rr);
-				printf("%-5s ready(ms) min %.3f med %.3f p95 %.3f p99 %.3f max %.3f | packetize med %.3f | "
-				       "GPU %.3f ms | %.0f packets/frame, %zu over MTU, %zu over budget | %.1f fps achieved\n",
-				       rr.mode.c_str(), rr.ready_ms.min, rr.ready_ms.median, rr.ready_ms.p95, rr.ready_ms.p99,
-				       rr.ready_ms.max, rr.packetize_ms.median, rr.gpu_ms, rr.packets.mean,
-				       rr.oversized_packets, rr.budget_violations, double(opt.frames) / rr.wall_s);
+				printf("%-5s total(ms) min %.3f med %.3f p95 %.3f p99 %.3f max %.3f | packetize med %.3f | "
+				       "GPU med %.3f p99 %.3f ms | %.0f packets/frame, %zu over MTU, %zu over budget | %.1f fps achieved\n",
+				       rr.mode.c_str(), rr.total_ms.min, rr.total_ms.median, rr.total_ms.p95, rr.total_ms.p99,
+				       rr.total_ms.max, rr.packetize_ms.median, rr.gpu_ms.n ? rr.gpu_ms.median : -1.0,
+				       rr.gpu_ms.n ? rr.gpu_ms.p99 : -1.0, rr.packets.mean, rr.oversized_packets,
+				       rr.overshoot_frames, double(opt.frames) / rr.wall_s);
 			}
+		}
+
+		// ---- Optional per-pass GPU timestamp report: LAST, because once armed the
+		// library keeps collecting for the rest of the process. ----
+		std::string pass_report_json = "[]";
+		if (opt.pass_report && !opt.mbps.empty())
+		{
+			double mbps = opt.mbps[0];
+			for (double v : opt.mbps)
+				if (v == 150)
+					mbps = v;
+			const size_t budget = size_t(mbps * 1e6 / 8.0 / double(opt.fps)) & ~size_t(3);
+			pyrowave_rate_control rc = {};
+			rc.maximum_bitstream_size = budget;
+			printf("\n== per-pass GPU timestamps (separate, not part of the timings above): %g Mbit/s, 300 paced frames ==\n", mbps);
+			g_quiet_messages = true;
+			pyrowave_device_report_performance_stats(dev, on_message, nullptr, true); // arms and clears
+			take_messages();
+			g_quiet_messages = false;
+			auto next_tick = Clock::now();
+			for (int i = 0; i < 300; i++)
+			{
+				std::this_thread::sleep_until(next_tick);
+				next_tick += period;
+				@autoreleasepool
+				{
+					pyrowave_gpu_input input = {};
+					input.planes[0] = (void *)CVPixelBufferGetIOSurface(pixbufs[size_t(i) % pixbufs.size()]);
+					check(pyrowave_encoder_encode_gpu(enc, &input, &rc), "pyrowave_encoder_encode_gpu");
+					size_t n = 0;
+					check(pyrowave_encoder_compute_num_packets(enc, huge_boundary, &n), "compute_num_packets");
+					if (!check_frame(enc).safe)
+						stop_unsafe(check_frame(enc), mbps, budget);
+				}
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(100)); // let completion handlers land
+			g_quiet_messages = true;
+			pyrowave_device_report_performance_stats(dev, on_message, nullptr, false);
+			auto msgs = take_messages();
+			g_quiet_messages = false;
+			pass_report_json = "[";
+			for (size_t i = 0; i < msgs.size(); i++)
+			{
+				printf("  %s\n", msgs[i].c_str());
+				pass_report_json += (i ? ", \"" : "\"") + jesc(msgs[i]) + "\"";
+			}
+			pass_report_json += "]";
 		}
 
 		// ---- Results ----
@@ -824,12 +941,15 @@ int main(int argc, char **argv)
 		NSString *os = [[NSProcessInfo processInfo] operatingSystemVersionString];
 		char head[4096];
 		snprintf(head, sizeof(head),
-		         "{\n  \"tool\": \"pw_metal_bench\",\n  \"label\": \"%s\",\n  \"source\": \"%s\",\n"
+		         "{\n  \"tool\": \"pw_metal_bench\",\n  \"label\": \"%s\",\n  \"encoder_variant\": \"%s\",\n"
+		         "  \"bench_hooks\": %s,\n  \"source\": \"%s\",\n"
 		         "  \"width\": %d,\n  \"height\": %d,\n  \"fps\": %d,\n  \"device\": \"%s\",\n"
 		         "  \"os\": \"%s\",\n  \"machine\": \"%s\",\n  \"pyrowave_precision\": \"%s\",\n"
 		         "  \"gpu_busy_before_pct\": %d,\n",
-		         jesc(opt.label).c_str(), jesc(opt.input).c_str(), clip.width, clip.height, opt.fps,
-		         jesc(mtl.name.UTF8String).c_str(), jesc(os.UTF8String).c_str(), un.machine, getenv("PYROWAVE_PRECISION") ? getenv("PYROWAVE_PRECISION") : "default",
+		         jesc(opt.label).c_str(), jesc(PW_BENCH_ENCODER_VARIANT).c_str(), kBenchHooks ? "true" : "false",
+		         jesc(opt.input).c_str(), clip.width, clip.height, opt.fps,
+		         jesc(mtl.name.UTF8String).c_str(), jesc(os.UTF8String).c_str(), un.machine,
+		         getenv("PYROWAVE_PRECISION") ? getenv("PYROWAVE_PRECISION") : "default",
 		         gpu_busy_before);
 		std::string manifest = std::string(head) + "  \"encodes\": [\n" + manifest_entries + "\n  ]\n}\n";
 		std::string mpath = opt.out_dir + "/manifest.json";
@@ -840,19 +960,20 @@ int main(int argc, char **argv)
 		FILE *cf = fopen(cpath.c_str(), "w");
 		if (cf) { fputs(csv.c_str(), cf); fclose(cf); }
 
-		std::string summary = std::string(head) + "  \"runs\": [\n";
+		std::string summary = std::string(head) + "  \"pass_report\": " + pass_report_json + ",\n  \"runs\": [\n";
 		for (size_t i = 0; i < results.size(); i++)
 		{
 			auto &r = results[i];
-			char b[256];
-			snprintf(b, sizeof(b), "    {\"mbps\": %g, \"budget_bytes\": %zu, \"mode\": \"%s\", \"gpu_ms_mean\": %.4f, "
-			         "\"oversized_packets\": %zu, \"budget_violations\": %zu, \"wall_s\": %.3f,\n",
-			         r.mbps, r.budget, r.mode.c_str(), r.gpu_ms, r.oversized_packets, r.budget_violations, r.wall_s);
+			char b[320];
+			snprintf(b, sizeof(b), "    {\"mbps\": %g, \"budget_bytes\": %zu, \"mode\": \"%s\", "
+			         "\"oversized_packets\": %zu, \"overshoot_frames\": %zu, \"wall_s\": %.3f,\n",
+			         r.mbps, r.budget, r.mode.c_str(), r.oversized_packets, r.overshoot_frames, r.wall_s);
 			summary += b;
 			summary += "     \"submit_ms\": " + stats_json(r.submit_ms) + ",\n";
 			summary += "     \"ready_ms\": " + stats_json(r.ready_ms) + ",\n";
 			summary += "     \"packetize_ms\": " + stats_json(r.packetize_ms) + ",\n";
 			summary += "     \"total_ms\": " + stats_json(r.total_ms) + ",\n";
+			summary += "     \"gpu_ms\": " + stats_json(r.gpu_ms) + ",\n";
 			summary += "     \"bytes\": " + stats_json(r.bytes) + ",\n";
 			summary += "     \"packets\": " + stats_json(r.packets) + "}";
 			summary += i + 1 < results.size() ? ",\n" : "\n";
@@ -862,14 +983,16 @@ int main(int argc, char **argv)
 		FILE *sf = fopen(spath.c_str(), "w");
 		if (sf) { fputs(summary.c_str(), sf); fclose(sf); }
 
-		printf("\n%-7s %-6s %-9s %-9s %-9s %-9s %-9s %-8s %s\n", "Mbit/s", "mode", "min ms", "median", "p95",
-		       "p99", "max", "GPU ms", "frame budget (ms at fps)");
+		printf("\nencoder variant: %s\n", PW_BENCH_ENCODER_VARIANT);
+		printf("%-7s %-6s %-23s %-9s %-9s %-9s %-11s %s\n", "Mbit/s", "mode", "total ms: median", "p95",
+		       "p99", "max", "GPU med ms", "over budget");
 		for (auto &r : results)
-			printf("%-7g %-6s %-9.3f %-9.3f %-9.3f %-9.3f %-9.3f %-8.3f %.2f\n", r.mbps, r.mode.c_str(),
-			       r.total_ms.min, r.total_ms.median, r.total_ms.p95, r.total_ms.p99, r.total_ms.max, r.gpu_ms,
-			       1000.0 / opt.fps);
-		printf("(times are encode submit -> packetized on the CPU, per frame, after %d warm-up frames)\n",
-		       opt.warmup);
+			printf("%-7g %-6s %-23.3f %-9.3f %-9.3f %-9.3f %-11.3f %zu\n", r.mbps, r.mode.c_str(),
+			       r.total_ms.median, r.total_ms.p95, r.total_ms.p99, r.total_ms.max,
+			       r.gpu_ms.n ? r.gpu_ms.median : -1.0, r.overshoot_frames);
+		printf("(total ms = encode submit until the frame is packetized on the CPU, per frame, after %d warm-up\n"
+		       " frames; a %d fps frame is %.2f ms. GPU ms = encode command buffer GPU time, -1 if unavailable)\n",
+		       opt.warmup, opt.fps, 1000.0 / opt.fps);
 		printf("wrote %s, %s, %s\n", mpath.c_str(), cpath.c_str(), spath.c_str());
 		printf("Label: %s. Was the GPU otherwise idle? Record that next to these numbers.\n", opt.label.c_str());
 
