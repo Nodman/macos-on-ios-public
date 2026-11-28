@@ -259,6 +259,75 @@ def cmd_bench(a):
     print("OK: %d encodes, %d timed runs" % (len(encs), len(runs)))
 
 
+def block_payload(buf, off, ballot):
+    """(bytes the block's contents need, number of sign bits) - the walk of bitstream.md that
+    pwv1_tool.block_implied_size does, also returning the sign-bit count."""
+    import struct
+    from pwv1_tool import popcount
+    n = popcount(ballot)
+    qs_off = off + 8 + 2 * n
+    p = qs_off + n
+    signs = 0
+    for i in range(n):
+        cw, = struct.unpack_from("<H", buf, off + 8 + 2 * i)
+        q = buf[qs_off + i] & 0xF
+        for s in range(8):
+            planes = ((cw >> (2 * s)) & 3) + q
+            if planes:
+                acc = 0
+                for k in range(planes):
+                    acc |= buf[p + k]
+                signs += popcount(acc)
+                p += planes
+    return p + (signs + 7) // 8 - off, signs
+
+
+def frame_blocks(buf):
+    """One PWV1 frame as {block_index: canonical block bytes}, sequence header dropped.
+
+    Two encodes of the same picture by the Metal encoder differ in bits no decoder reads: the
+    unused high bits of a block's last sign byte (sign bits are packed from bit 0) and the
+    padding after it up to the 4-byte boundary carry whatever was in the GPU buffer before
+    (seen on the hosted VM: same binary, same input, two runs). Those bits are cleared here,
+    so a difference that remains is a difference in what the decoder sees."""
+    import struct
+    out, off = {}, 0
+    while off + 8 <= len(buf):
+        ballot, w1 = struct.unpack_from("<HH", buf, off)
+        if w1 >> 15:
+            off += 8
+            continue
+        size = (w1 & 0xFFF) * 4
+        w2, = struct.unpack_from("<I", buf, off + 4)
+        need, signs = block_payload(buf, off, ballot)
+        blk = bytearray(buf[off:off + min(need, size)])
+        if signs % 8 and blk:
+            blk[-1] &= (1 << (signs % 8)) - 1
+        out[w2 >> 8] = bytes(blk)
+        off += max(size, 8)
+    return out
+
+
+def cmd_same_blocks(a):
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "test4-pyrowave"))
+    from pwv1_tool import read_pwv1  # noqa: E402 - the run book's own reader
+    _, fa = read_pwv1(a.a)
+    _, fb = read_pwv1(a.b)
+    if len(fa) != len(fb):
+        fail("%d frames vs %d" % (len(fa), len(fb)))
+    same_bytes = sum(1 for x, y in zip(fa, fb) if x == y)
+    diff_blocks = total = 0
+    for x, y in zip(fa, fb):
+        bx, by = frame_blocks(x), frame_blocks(y)
+        total += len(bx)
+        diff_blocks += len(set(bx) ^ set(by)) + sum(1 for k in set(bx) & set(by) if bx[k] != by[k])
+    print("%s vs %s: %d frames, %d byte-identical; %d of %d coded blocks differ" % (
+        os.path.basename(a.a), os.path.basename(a.b), len(fa), same_bytes, diff_blocks, total))
+    if diff_blocks:
+        fail("the two streams code different blocks")
+    print("OK: same coded blocks in every frame (block order aside)")
+
+
 # --------------------------------------------------------------------------- lid script
 
 def cmd_lid(a):
@@ -297,6 +366,8 @@ def cmd_lid(a):
             fail("run.log does not show the setting applied and read back as 1")
         if "restored: SleepDisabled = " not in log:
             fail("run.log does not show the restore")
+        if "on disk: SleepDisabled = " not in log:
+            fail("run.log does not show the restored value reaching the preferences file")
     elif "applied" in log or os.path.isfile(os.path.join(d, "pmset_after.txt")):
         fail("--no-apply run applied something")
     line = [l for l in summary.splitlines() if l.startswith("SleepDisabled before:")]
@@ -355,6 +426,9 @@ def main():
     p.add_argument("dir")
     p.add_argument("--min-psnr-y", type=float, default=0)
     p.add_argument("--expect-frames", type=int, default=0)
+    p = sub.add_parser("same-blocks")
+    p.add_argument("a")
+    p.add_argument("b")
     p = sub.add_parser("lid")
     p.add_argument("dir")
     g = p.add_mutually_exclusive_group(required=True)

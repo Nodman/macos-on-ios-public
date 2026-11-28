@@ -15,8 +15,10 @@
 # What it changes: ONLY the system-wide "disablesleep" power setting (pmset -a disablesleep 1),
 # and only after you type "yes". The original value is recorded first and is put back when
 # the script exits for any reason it can catch (normal end, Ctrl-C, terminal closed, error).
-# The setting may survive a reboot, so if the script is killed with SIGKILL or the Mac crashes,
-# restore by hand: the exact command is printed at the start and saved as RESTORE_COMMANDS.txt.
+# The setting survives a reboot: pmset stores it in /Library/Preferences/com.apple.PowerManagement.plist
+# (written a few seconds after the change; the restore waits for that). So if the script is killed
+# with SIGKILL or the Mac crashes, restore by hand: the exact command is printed at the start and
+# saved as RESTORE_COMMANDS.txt.
 # After every run, check:  pmset -g | grep SleepDisabled   (expect your original value).
 #
 # What it records (results folder):
@@ -90,6 +92,7 @@ snapshot() { # snapshot FILE
 		echo "### pmset -g assertions"; pmset -g assertions
 		echo "### pmset -g therm"; pmset -g therm
 		echo "### pmset -g batt"; pmset -g batt
+		echo "### SleepDisabled stored on disk ($pm_prefs, SystemPowerSettings)"; disk_sleep_disabled
 		echo "### clamshell"; ioreg -r -k AppleClamshellState -d 4 | grep -E '"AppleClamshell(State|CausesSleep)"'
 		echo "### thermal pressure (0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping)"
 		notifyutil -g com.apple.system.thermalpressurelevel 2>&1
@@ -97,6 +100,14 @@ snapshot() { # snapshot FILE
 }
 
 sleep_disabled() { pmset -g | awk '$1 == "SleepDisabled" {print $NF; found=1} END {if (!found) print 0}'; }
+# The persisted value: true, false, or absent (never set). pmset -a disablesleep stores it as
+# SystemPowerSettings.SleepDisabled in this file (seen on macOS 26), so it survives a reboot.
+pm_prefs=/Library/Preferences/com.apple.PowerManagement.plist
+disk_sleep_disabled() {
+	local v
+	v="$(plutil -extract SystemPowerSettings.SleepDisabled raw -o - "$pm_prefs" 2>/dev/null)" || v=""
+	case "$v" in true|false) echo "$v" ;; *) echo absent ;; esac
+}
 # ioreg prints the property with a tree-drawing prefix, e.g. '    |   "AppleClamshellState" = Yes',
 # so the value is the LAST field, not a fixed one.
 # Prints ? when the key is absent (no lid, e.g. a desktop Mac or a VM).
@@ -125,8 +136,9 @@ system_profiler SPDisplaysDataType > "$dir/displays_start.txt" 2>&1
 {
 	echo "# Restore the power setting this test may have changed:"
 	echo "sudo pmset -a disablesleep $orig"
-	echo "# Check it:"
+	echo "# Check it (the running value, then the stored one a reboot reads; it can lag by seconds):"
 	echo "pmset -g | grep SleepDisabled"
+	echo "plutil -p $pm_prefs | grep SleepDisabled"
 } > "$dir/RESTORE_COMMANDS.txt"
 v_start="$(virtual_online)"
 
@@ -179,6 +191,23 @@ cleanup() {
 			log "restored: SleepDisabled = $now (as before the test)"
 		else
 			log "RESTORE FAILED: SleepDisabled = $now, expected $orig. Run: sudo pmset -a disablesleep $orig"
+		fi
+		# pmset changes the running value at once but writes the preferences file (what a
+		# reboot reads) up to several seconds later (about 10 s on a macOS 26 VM). Wait for it.
+		want=false
+		[ "$orig" = "1" ] && want=true
+		waited_disk=0
+		disk="$(disk_sleep_disabled)"
+		while [ "$waited_disk" -lt 60 ] && [ "$disk" != "$want" ] && ! { [ "$want" = false ] && [ "$disk" = absent ]; }; do
+			[ "$waited_disk" -eq 0 ] && echo "waiting for macOS to write the restored setting to disk (up to 60 s) ..."
+			sleep 1
+			waited_disk=$((waited_disk + 1))
+			disk="$(disk_sleep_disabled)"
+		done
+		if [ "$disk" = "$want" ] || { [ "$want" = false ] && [ "$disk" = absent ]; }; then
+			log "on disk: SleepDisabled = $disk after ${waited_disk}s ($pm_prefs; a reboot reads this)"
+		else
+			log "WARNING: on disk SleepDisabled is still '$disk' after ${waited_disk}s ($pm_prefs). Check again with: plutil -p $pm_prefs | grep SleepDisabled"
 		fi
 		snapshot "$dir/pmset_after.txt"
 	fi
@@ -322,6 +351,7 @@ fi
 	echo "variant: $variant ${label:+($label)}"
 	echo "window: $start_stamp .. $end_stamp (lid closed .. lid opened)"
 	echo "SleepDisabled before: $orig; after: $(sleep_disabled)   <- must match; check again with: pmset -g | grep SleepDisabled"
+	echo "SleepDisabled stored on disk now: $(disk_sleep_disabled) (absent or false: sleep allowed after a reboot)"
 	echo "lid closed samples: $(awk -F, 'NR>1 && $3==1' "$dir/samples.csv" | wc -l | tr -d ' ') of $(($(wc -l < "$dir/samples.csv") - 1))"
 	echo "Punktfunk virtual display online in lid-closed samples: $(awk -F, 'NR>1 && $3==1 {print $8}' "$dir/samples.csv" | sort | uniq -c | tr '\n' ';' | tr -s ' ') (1 = online, 0 = gone, ? = unknown)"
 	echo "power source seen: $(awk -F, 'NR>1 {print $4}' "$dir/samples.csv" | sort -u | tr '\n' ' ')"

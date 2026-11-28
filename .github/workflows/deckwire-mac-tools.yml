@@ -106,10 +106,16 @@ jobs:
       - name: display_probe vsync, virtual display (VM, not representative)
         if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
         run: |
+          # The display runs at 90 Hz (CVDisplayLink and ScreenCaptureKit agree). Diagnostics: with
+          # and without the probe's animated window, and the window at a lower request.
+          set +e
+          phase0/test1-display/display_probe vsync --display "$VDISPLAY_ID" --seconds 5 --no-window --json "$OUT/probe-vsync-virtual-nowin.json" | tee "$OUT/probe-vsync-virtual-nowin.txt"
+          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual-nowin.json" --display "$VDISPLAY_ID" --expect-hz 90; r1=$?
           phase0/test1-display/display_probe vsync --display "$VDISPLAY_ID" --seconds 5 --json "$OUT/probe-vsync-virtual.json" | tee "$OUT/probe-vsync-virtual.txt"
-          # The display runs at 90 Hz (CVDisplayLink and ScreenCaptureKit agree): the probe's
-          # CADisplayLink must measure that, or test 1's verdict would be wrong.
-          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual.json" --display "$VDISPLAY_ID" --expect-hz 90
+          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual.json" --display "$VDISPLAY_ID" --expect-hz 90; r2=$?
+          top -l 1 -n 8 -o cpu | tail -12
+          echo "no window: $r1, window: $r2"
+          exit $((r1 + r2))
       - name: display_probe capture, virtual display (VM, not representative)
         if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
         run: |
@@ -191,17 +197,18 @@ jobs:
           cat "$OUT"/t2-term/*/run.log
           grep -q "terminated" "$OUT"/t2-term/*/run.log
           grep -q "restored: SleepDisabled = " "$OUT"/t2-term/*/run.log
+          grep -q "on disk: SleepDisabled = " "$OUT"/t2-term/*/run.log
           now="$(pmset -g | awk '$1 == "SleepDisabled" {print $NF}')"
           [ "${now:-0}" = "0" ] || { echo "::error::SleepDisabled is $now after TERM"; exit 1; }
           echo "TERM path OK: restored"
       - name: Where SleepDisabled stands on disk after every restore
         if: ${{ !cancelled() }}
         run: |
-          sleep 5
           pmset -g | grep -i sleepdisabled || echo "(no SleepDisabled line in pmset -g)"
           sudo plutil -p /Library/Preferences/com.apple.PowerManagement.plist | tee "$OUT/pm-plist-end.txt"
+          # The script waits for the stored value itself, so it must already be back.
           if grep -q '"SleepDisabled" => true' "$OUT/pm-plist-end.txt"; then
-            echo "::warning::pmset reads SleepDisabled 0 but the preferences file on disk still says true"
+            echo "::error::pmset reads SleepDisabled 0 but the preferences file a reboot reads still says true"; exit 1
           fi
 
       - name: Stop the virtual display; it must disappear
@@ -333,16 +340,11 @@ jobs:
           python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/unpatched" --min-psnr-y 20 --expect-frames 90
           cp "$RUNNER_TEMP/bench/unpatched/manifest.json" "$OUT/manifest-unpatched.json"
           cp "$RUNNER_TEMP/bench/unpatched/summary.json" "$OUT/summary-unpatched.json"
-          # The clamp is a guard that should never change a value at the pinned commit: if so,
-          # both builds write the same bytes.
+          # The clamp is a guard that never changes a value at the pinned commit (mac-host
+          # README): then both builds code the same blocks in every frame. Bits no decoder reads
+          # (sign-byte and word padding) are not deterministic and are ignored by the check.
           for f in "$RUNNER_TEMP"/bench/patched/*.pwv1; do
-            b="$(basename "$f")"
-            if cmp -s "$f" "$RUNNER_TEMP/bench/unpatched/$b"; then
-              echo "$b: patched and unpatched streams are byte-identical" | tee -a "$OUT/patched-vs-unpatched.txt"
-            else
-              echo "::warning::$b differs between the patched and unpatched builds"
-              echo "$b: DIFFERS" >> "$OUT/patched-vs-unpatched.txt"
-            fi
+            python3 phase0/ci/check.py same-blocks "$f" "$RUNNER_TEMP/bench/unpatched/$(basename "$f")" | tee -a "$OUT/patched-vs-unpatched.txt"
           done
       - name: Small streams for the cross-implementation decode (6 frames per budget)
         if: ${{ !cancelled() }}
@@ -396,38 +398,33 @@ jobs:
         run: phase0/test4-pyrowave/deck/build_pyrowave.sh ~/pyrowave-build
       - name: Test clip
         run: python3 phase0/test4-pyrowave/gen_frames.py -o "$RUNNER_TEMP/clip.y4m" --sha256
-      - name: Decode with the distribution's lavapipe
-        id: distro
+      - name: Ubuntu's own lavapipe (Mesa 25.2), informational
+        # The previous engineer saw upstream's decoder crash inside this Mesa's llvmpipe; kept to
+        # show whether that still holds. It does not decide the verdict.
         continue-on-error: true
         run: |
           vulkaninfo --summary 2>&1 | grep -E "deviceName|driverInfo|apiVersion" || true
           LP_NATIVE_VECTOR_WIDTH=512 python3 phase0/test4-pyrowave/pwv1_tool.py compare --source "$RUNNER_TEMP/clip.y4m" \
             --metal "$RUNNER_TEMP/xdec" --bin ~/pyrowave-build/build --out "$RUNNER_TEMP/compare-distro"
-      - name: Newer Mesa lavapipe (kisak-mesa PPA), if the distribution's crashed
-        id: kisak
-        if: ${{ steps.distro.outcome != 'success' }}
-        continue-on-error: true
+      - name: Cross decode with a newer lavapipe (Mesa from the kisak-mesa PPA)
         run: |
           sudo add-apt-repository -y ppa:kisak/kisak-mesa
           sudo apt-get update -qq
           sudo apt-get install -y -qq mesa-vulkan-drivers
-          vulkaninfo --summary 2>&1 | grep -E "deviceName|driverInfo|apiVersion" || true
+          vulkaninfo --summary 2>&1 | grep -E "deviceName|driverInfo|apiVersion"
           LP_NATIVE_VECTOR_WIDTH=512 python3 phase0/test4-pyrowave/pwv1_tool.py compare --source "$RUNNER_TEMP/clip.y4m" \
             --metal "$RUNNER_TEMP/xdec" --bin ~/pyrowave-build/build --out "$RUNNER_TEMP/compare-kisak"
-      - name: Verdict
+          python3 phase0/ci/check.py compare "$RUNNER_TEMP/compare-kisak/compare.json"
+      - name: Summary of both decoders
+        if: ${{ always() }}
         run: |
           for d in compare-distro compare-kisak; do
             f="$RUNNER_TEMP/$d/compare.json"
             [ -f "$f" ] || continue
             echo "== $d"
             python3 phase0/ci/check.py compare "$f" || true
-            grep -h -i -E "segfault|error|abort" "$RUNNER_TEMP/$d"/*.log 2>/dev/null | head -5 || true
+            tail -n 2 "$RUNNER_TEMP/$d"/metal_*_decode.log 2>/dev/null | head -20 || true
           done
-          if [ "${{ steps.distro.outcome }}" = success ] || [ "${{ steps.kisak.outcome }}" = success ]; then
-            echo "cross decode: PASS with at least one software Vulkan"
-          else
-            echo "::warning::no software Vulkan decoded the Metal streams; cross decode unverified (see logs)"
-          fi
       - name: Upload compare results (logs and JSON only)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
