@@ -3,13 +3,16 @@
 # NOT RUN BY ITS AUTHOR (written without a Mac). Expect first-run fixes.
 #
 # Copies upstream PyroWave metal/ (MIT, Copyright (c) 2026 Hans-Kristian Arntzen) from the
-# pinned read-only checkout into build/, applies the RDO-saving clamp that the Mac host ships
-# (deckwire/mac-host/patches/0002) with patch_metal.py, and compiles from that copy with
+# pinned read-only checkout into build/, applies the RDO-saving clamp guard that the Mac host
+# ships (mac-host series patch 2, deckwire/mac-host/patches/0002-*; at the pinned commit it never
+# changes a value) with patch_metal.py, and compiles from that copy with
 # upstream's bench hook (-DPYROWAVE_METAL_BENCH_HOOKS) for per-frame GPU time.
 #
 #   ./build.sh                  patched encoder  -> ./pw_metal_bench
 #   UNPATCHED=1 ./build.sh      stock upstream    -> ./pw_metal_bench_unpatched
 #   PYROWAVE_DIR=/path/to/pyrowave ./build.sh
+#   CI_RELAX_GPU_FAMILY=1 ./build.sh   hosted CI runner only (paravirtual GPU without Apple7):
+#                               adds "_ci" to the binary name; see patch_metal.py. Not for the Mac.
 # The variant is printed by the bench and recorded in its manifest.json / summary.json.
 set -euo pipefail
 
@@ -34,15 +37,21 @@ if [[ -d "$PYROWAVE_DIR/.git" ]]; then
 	echo "PyroWave checkout: $(git -C "$PYROWAVE_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown) (expected a32b05e)"
 fi
 
-if [[ "${UNPATCHED:-0}" == "1" ]]; then
-	pw="$here/build/pyrowave-metal-unpatched"
-	out="$here/pw_metal_bench_unpatched"
-	variant="$(python3 "$here/patch_metal.py" "$src" "$pw" --unpatched)"
-else
-	pw="$here/build/pyrowave-metal-patched"
-	out="$here/pw_metal_bench"
-	variant="$(python3 "$here/patch_metal.py" "$src" "$pw")"
+flags=()
+ci=""
+if [[ "${CI_RELAX_GPU_FAMILY:-0}" == "1" ]]; then
+	flags+=(--ci-relax-gpu-family)
+	ci="_ci"
 fi
+if [[ "${UNPATCHED:-0}" == "1" ]]; then
+	pw="$here/build/pyrowave-metal-unpatched$ci"
+	out="$here/pw_metal_bench_unpatched$ci"
+	flags+=(--unpatched)
+else
+	pw="$here/build/pyrowave-metal-patched$ci"
+	out="$here/pw_metal_bench$ci"
+fi
+variant="$(python3 "$here/patch_metal.py" "$src" "$pw" ${flags[@]+"${flags[@]}"})"
 echo "encoder variant: $variant"
 
 set -x

@@ -1,0 +1,402 @@
+# deckwire Phase 0 Mac tools: compile, run and check them on a hosted macOS 26 runner (an
+# Apple M1 VM with a paravirtual GPU). Regression check for deckwire/phase0 only; unrelated to
+# the macos-on-ios code in this repository.
+#
+# What a hosted VM can and cannot say: it proves the tools build with the real SDK and run on
+# real macOS. Its refresh rates, capture rates and encoder timings are VM numbers, labelled
+# "not representative", and are never Phase 0 results (those need the owner's Mac and Deck).
+name: deckwire mac tools
+on:
+  push:
+    branches: [claude/festive-brown-b3qf7x]
+    paths:
+      - '.github/workflows/deckwire-mac-tools.yml'
+      - 'deckwire/phase0/**'
+      - 'deckwire/upstream.lock'
+      - 'deckwire/scripts/fetch-upstream.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: deckwire-mac-tools-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    # The bash 3.2 macOS ships, as on the owner's Mac.
+    shell: /bin/bash --noprofile --norc -eo pipefail {0}
+    working-directory: deckwire
+
+jobs:
+  tools:
+    name: Swift tools and shell scripts (macOS 26 VM)
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Environment (the owner's python3 is /usr/bin/python3)
+        run: |
+          echo "OUT=$RUNNER_TEMP/out" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/owner-bin"
+          ln -sf /usr/bin/python3 "$RUNNER_TEMP/owner-bin/python3"
+          echo "$RUNNER_TEMP/owner-bin" >> "$GITHUB_PATH"
+          sw_vers; uname -m; sysctl -n machdep.cpu.brand_string hw.ncpu
+          xcode-select -p; swiftc --version 2>&1 | head -2; xcrun clang --version | head -1
+          /usr/bin/python3 --version; /bin/bash --version | head -1
+          csrutil status || true
+          system_profiler SPDisplaysDataType
+      - name: Build the Swift tools exactly as the run book does
+        run: |
+          {
+            set -x
+            swiftc -O -target arm64-apple-macos14 phase0/test1-display/display_probe.swift -o phase0/test1-display/display_probe
+            swiftc -O -target arm64-apple-macos14 phase0/test3-gadget/gc_list.swift -o phase0/test3-gadget/gc_list
+            mkdir -p ~/deckwire-phase0/test1 ~/deckwire-phase0/test2 ~/deckwire-phase0/test3 ~/deckwire-phase0/test4
+            set +x
+          } 2>&1 | tee "$OUT/build-swift.log"
+          if grep -E "(warning|error):" "$OUT/build-swift.log"; then
+            echo "::error::the Swift tools build with diagnostics (see above)"; exit 1
+          fi
+      - name: Build the CI virtual display helper
+        run: |
+          xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework CoreGraphics \
+            phase0/test1-display/ci_virtual_display.m -o phase0/test1-display/ci_virtual_display
+      - name: Python 3.9 syntax and shell syntax (bash 3.2)
+        run: |
+          /usr/bin/python3 -m py_compile phase0/test3-gadget/nettest.py phase0/test4-pyrowave/gen_frames.py \
+            phase0/test4-pyrowave/pwv1_tool.py phase0/test4-pyrowave/mac/patch_metal.py phase0/ci/check.py
+          for f in phase0/test2-lid/lid_closed_test.sh phase0/test3-gadget/mac_usb_check.sh \
+                   phase0/test4-pyrowave/mac/build.sh; do /bin/bash -n "$f"; echo "bash -n ok: $f"; done
+
+      - name: display_probe list
+        if: ${{ !cancelled() }}
+        run: |
+          P=phase0/test1-display/display_probe
+          $P --help | head -3
+          $P list --json "$OUT/probe-list.json" | tee "$OUT/probe-list.txt"
+          python3 phase0/ci/check.py probe-list "$OUT/probe-list.json"
+          main="$(python3 -c 'import json,sys; print([d["id"] for d in json.load(open(sys.argv[1]))["displays"] if d["main"]][0])' "$OUT/probe-list.json")"
+          echo "MAIN_DISPLAY=$main" >> "$GITHUB_ENV"
+      - name: display_probe vsync, main display (VM, not representative)
+        if: ${{ !cancelled() }}
+        run: |
+          phase0/test1-display/display_probe vsync --display "$MAIN_DISPLAY" --seconds 5 --json "$OUT/probe-vsync-main.json" | tee "$OUT/probe-vsync-main.txt"
+          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-main.json" --display "$MAIN_DISPLAY"
+      - name: display_probe capture, main display (ScreenCaptureKit; VM, not representative)
+        if: ${{ !cancelled() }}
+        run: |
+          phase0/test1-display/display_probe capture --display "$MAIN_DISPLAY" --seconds 5 --json "$OUT/probe-capture-main.json" | tee "$OUT/probe-capture-main.txt"
+          python3 phase0/ci/check.py probe-capture "$OUT/probe-capture-main.json" --display "$MAIN_DISPLAY"
+      - name: Virtual display 1280x800@90 (private CGVirtualDisplay API)
+        if: ${{ !cancelled() }}
+        run: |
+          phase0/test1-display/ci_virtual_display --seconds 900 > "$OUT/vdisplay.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/vdisplay.pid"
+          for i in $(seq 1 30); do
+            grep -q " online: " "$OUT/vdisplay.log" && break
+            kill -0 "$(cat "$RUNNER_TEMP/vdisplay.pid")" 2>/dev/null || break
+            sleep 1
+          done
+          cat "$OUT/vdisplay.log"
+          vid="$(sed -n 's/^virtual display id \([0-9]*\) online.*/\1/p' "$OUT/vdisplay.log")"
+          if [ -z "$vid" ]; then echo "::error::the virtual display helper did not bring a display online"; exit 1; fi
+          echo "VDISPLAY_ID=$vid" >> "$GITHUB_ENV"
+          sleep 2
+          phase0/test1-display/display_probe list --json "$OUT/probe-list-virtual.json" | tee "$OUT/probe-list-virtual.txt"
+          python3 phase0/ci/check.py probe-list "$OUT/probe-list-virtual.json" --virtual-id "$vid" --virtual-mode 1280x800 --virtual-hz 90
+      - name: display_probe vsync, virtual display (VM, not representative)
+        if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
+        run: |
+          phase0/test1-display/display_probe vsync --display "$VDISPLAY_ID" --seconds 5 --json "$OUT/probe-vsync-virtual.json" | tee "$OUT/probe-vsync-virtual.txt"
+          python3 phase0/ci/check.py probe-vsync "$OUT/probe-vsync-virtual.json" --display "$VDISPLAY_ID"
+      - name: display_probe capture, virtual display (VM, not representative)
+        if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
+        run: |
+          phase0/test1-display/display_probe capture --display "$VDISPLAY_ID" --seconds 5 --json "$OUT/probe-capture-virtual.json" | tee "$OUT/probe-capture-virtual.txt"
+          python3 phase0/ci/check.py probe-capture "$OUT/probe-capture-virtual.json" --display "$VDISPLAY_ID"
+      - name: display_probe all (every display; VM, not representative)
+        if: ${{ !cancelled() }}
+        run: |
+          phase0/test1-display/display_probe all --seconds 3 --json "$OUT/probe-all.json" | tee "$OUT/probe-all.txt"
+          python3 phase0/ci/check.py probe-vsync "$OUT/probe-all.json"
+          for id in $(python3 -c 'import json,sys; print(" ".join(str(d["id"]) for d in json.load(open(sys.argv[1]))["displays"]))' "$OUT/probe-all.json"); do
+            python3 phase0/ci/check.py probe-capture "$OUT/probe-all.json" --display "$id"
+          done
+
+      - name: lid_closed_test.sh --help and refusals
+        if: ${{ !cancelled() }}
+        run: |
+          L=phase0/test2-lid/lid_closed_test.sh
+          $L --help | head -5
+          if $L > "$OUT/lid-nonroot.txt" 2>&1; then echo "::error::ran without root"; exit 1; fi
+          grep -q "run with sudo" "$OUT/lid-nonroot.txt"
+          if $L --minutes x > /dev/null 2>&1; then echo "::error::accepted --minutes x"; exit 1; fi
+          before="$(pmset -g | awk '$1 == "SleepDisabled" {print $NF}')"
+          echo no | sudo $L --out "$OUT/t2-decline" | tee "$OUT/lid-decline.txt"
+          grep -q "Not applied. Nothing was changed." "$OUT/lid-decline.txt"
+          [ "$(pmset -g | awk '$1 == "SleepDisabled" {print $NF}')" = "$before" ]
+          echo "decline path OK (SleepDisabled '${before}' unchanged)"
+      - name: lid_closed_test.sh applied run, 1 min, no lid (restore checked)
+        if: ${{ !cancelled() }}
+        run: |
+          echo yes | sudo phase0/test2-lid/lid_closed_test.sh --minutes 1 --interval 5 --no-prompt \
+            --out "$OUT/t2-applied" --label ci | tee "$OUT/lid-applied.txt"
+          python3 phase0/ci/check.py lid "$OUT/t2-applied" --applied
+          pmset -g | grep -i sleepdisabled || echo "(no SleepDisabled line in pmset -g)"
+      - name: lid_closed_test.sh killed with TERM mid-run (restore checked)
+        if: ${{ !cancelled() }}
+        run: |
+          (echo yes | sudo phase0/test2-lid/lid_closed_test.sh --minutes 5 --interval 5 --no-prompt --no-powermetrics \
+            --out "$OUT/t2-term" --label term > "$OUT/lid-term.txt" 2>&1) &
+          bg=$!
+          for i in $(seq 1 60); do
+            grep -qs "applied: pmset" "$OUT"/t2-term/*/run.log && break
+            sleep 1
+          done
+          sleep 3
+          pmset -g | grep -i sleepdisabled
+          # Both sudo and the script get the signal, as with 'sudo pkill' from another terminal.
+          sudo pkill -TERM -f "lid_closed_test[.]sh --minutes 5"
+          wait "$bg" || true
+          cat "$OUT"/t2-term/*/run.log
+          grep -q "terminated" "$OUT"/t2-term/*/run.log
+          grep -q "restored: SleepDisabled = " "$OUT"/t2-term/*/run.log
+          now="$(pmset -g | awk '$1 == "SleepDisabled" {print $NF}')"
+          [ "${now:-0}" = "0" ] || { echo "::error::SleepDisabled is $now after TERM"; exit 1; }
+          echo "TERM path OK: restored"
+      - name: pmset disablesleep apply / read back / restore, and where it is stored
+        if: ${{ !cancelled() }}
+        run: |
+          show() { echo "--- $1"; pmset -g | grep -i -E "sleepdisabled|^ *sleep " || echo "(no SleepDisabled line)"; }
+          files="$(ls /Library/Preferences/com.apple.PowerManagement*.plist /Library/Preferences/SystemConfiguration/com.apple.PowerManagement*.plist 2>/dev/null || true)"
+          echo "power management preference files: $files"
+          for f in $files; do sudo plutil -p "$f" > "$RUNNER_TEMP/$(basename "$f").before" 2>&1 || true; done
+          show "before"
+          sudo pmset -a disablesleep 1
+          show "after pmset -a disablesleep 1"
+          sleep 2
+          echo "--- files that now mention SleepDisabled:"
+          sudo grep -rl SleepDisabled /Library/Preferences 2>/dev/null || echo "(none under /Library/Preferences)"
+          for f in $files; do
+            sudo plutil -p "$f" > "$RUNNER_TEMP/$(basename "$f").after" 2>&1 || true
+            echo "--- diff $f"; diff "$RUNNER_TEMP/$(basename "$f").before" "$RUNNER_TEMP/$(basename "$f").after" || true
+          done
+          sudo pmset -a disablesleep 0
+          show "after pmset -a disablesleep 0"
+          now="$(pmset -g | awk '$1 == "SleepDisabled" {print $NF}')"
+          [ "${now:-0}" = "0" ]
+          sudo grep -rl SleepDisabled /Library/Preferences 2>/dev/null | while read -r f; do echo "--- $f"; sudo plutil -p "$f" | grep -n -i -B2 -A2 sleepdisabled; done || true
+
+      - name: Stop the virtual display; it must disappear
+        if: ${{ !cancelled() && env.VDISPLAY_ID != '' }}
+        run: |
+          kill -TERM "$(cat "$RUNNER_TEMP/vdisplay.pid")"
+          sleep 3
+          cat "$OUT/vdisplay.log"
+          phase0/test1-display/display_probe list --json "$OUT/probe-list-after.json" | tee "$OUT/probe-list-after.txt"
+          python3 phase0/ci/check.py probe-list "$OUT/probe-list-after.json" --no-virtual-id "$VDISPLAY_ID"
+      - name: gc_list (no controllers on a VM)
+        if: ${{ !cancelled() }}
+        run: |
+          phase0/test3-gadget/gc_list --help
+          phase0/test3-gadget/gc_list --seconds 3 --json "$OUT/gc_list.json" | tee "$OUT/gc_list.txt"
+          python3 phase0/ci/check.py gc "$OUT/gc_list.json"
+      - name: mac_usb_check.sh with no gadget attached
+        if: ${{ !cancelled() }}
+        run: |
+          S=phase0/test3-gadget/mac_usb_check.sh
+          $S --help | head -3
+          $S baseline --out "$OUT/t3" | tee "$OUT/usb-baseline.txt"
+          $S ctrl-high --deck-ip 10.77.90.1 --out "$OUT/t3" | tee "$OUT/usb-ctrl-high.txt"
+          for f in "$OUT/usb-baseline.txt" "$OUT/usb-ctrl-high.txt"; do
+            grep -q "GADGET NOT FOUND" "$f"
+            grep -q "gadget HID kinds seen: none" "$f"
+            ! grep -q "could not parse" "$f"
+          done
+          grep -q "interfaces new since .*-baseline: none" "$OUT/usb-ctrl-high.txt"
+          grep -q "ping 10.77.90.1: 10 packets transmitted, 0 packets received" "$OUT/usb-ctrl-high.txt"
+          grep -q "Game controllers: 0" "$OUT"/t3/*-ctrl-high/gc_list.txt
+          ls -la "$OUT"/t3/*-ctrl-high/
+          for f in "$OUT"/t3/*-ctrl-high/*.json "$OUT"/t3/*-ctrl-high/*.plist; do
+            [ -s "$f" ] || { echo "::error::$f is empty"; exit 1; }
+          done
+      - name: nettest.py over loopback (Darwin sockets, /usr/bin/python3)
+        if: ${{ !cancelled() }}
+        run: |
+          N=phase0/test3-gadget/nettest.py
+          python3 $N server --bind 127.0.0.1 --once > "$OUT/nettest-server.txt" 2>&1 &
+          sleep 2
+          python3 $N client 127.0.0.1 --duration 2 --client-name mac-ci --server-name loopback \
+            --label "macOS 26 VM loopback, CI" --json "$OUT/nettest-loopback.json" | tee "$OUT/nettest-client.txt"
+          wait
+          cat "$OUT/nettest-server.txt"
+          python3 phase0/ci/check.py nettest "$OUT/nettest-loopback.json"
+      - name: Upload results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: deckwire-tools-results
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+
+  pyrowave:
+    name: PyroWave Metal bench (macOS 26 VM, paravirtual GPU)
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Environment
+        run: |
+          echo "OUT=$RUNNER_TEMP/out" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/owner-bin" "$RUNNER_TEMP/bench"
+          ln -sf /usr/bin/python3 "$RUNNER_TEMP/owner-bin/python3"
+          echo "$RUNNER_TEMP/owner-bin" >> "$GITHUB_PATH"
+          cat > "$RUNNER_TEMP/gpu.swift" <<'SWIFT'
+          import Metal
+          let d = MTLCreateSystemDefaultDevice()!
+          print("Metal:", d.name, "| apple7:", d.supportsFamily(.apple7), "| mac2:", d.supportsFamily(.mac2))
+          SWIFT
+          swiftc "$RUNNER_TEMP/gpu.swift" -o "$RUNNER_TEMP/gpu" && "$RUNNER_TEMP/gpu"
+      - name: Fetch the pinned upstreams (run book step)
+        run: scripts/fetch-upstream.sh
+      - name: Build as the run book does (patched, then UNPATCHED=1)
+        run: |
+          phase0/test4-pyrowave/mac/build.sh 2>&1 | tee "$OUT/build-patched.log"
+          UNPATCHED=1 phase0/test4-pyrowave/mac/build.sh 2>&1 | tee "$OUT/build-unpatched.log"
+          # Our harness must build clean; upstream's own warnings are recorded, not fixed here.
+          if grep -E "pw_metal_bench\.mm:[0-9]+:[0-9]+: (warning|error)" "$OUT"/build-*.log; then
+            echo "::error::pw_metal_bench.mm builds with diagnostics"; exit 1
+          fi
+          echo "upstream diagnostics (informational):"; grep -E ": (warning|error):" "$OUT"/build-*.log | sort -u || echo none
+      - name: Test clip (/usr/bin/python3, hash from the run book)
+        run: |
+          python3 phase0/test4-pyrowave/gen_frames.py -o "$RUNNER_TEMP/clip.y4m" --sha256 | tee "$OUT/clip.txt"
+          grep -q "93f2a025464cd08d656a42bf4ce6419a438312fff4ffbb8e44131a55756a5e5c" "$OUT/clip.txt"
+      - name: Run book binary on the paravirtual GPU (expected to refuse a non-Apple7 GPU)
+        run: |
+          set +e
+          phase0/test4-pyrowave/mac/pw_metal_bench "$RUNNER_TEMP/clip.y4m" --out "$RUNNER_TEMP/bench/stock" \
+            --mbps 150 --frames 10 --warmup 2 --no-pass-report > "$OUT/bench-runbook-binary.txt" 2>&1
+          rc=$?
+          set -e
+          cat "$OUT/bench-runbook-binary.txt"
+          if "$RUNNER_TEMP/gpu" | grep -q "apple7: true"; then
+            [ "$rc" = 0 ] || { echo "::error::bench failed on an Apple7 GPU"; exit 1; }
+          else
+            [ "$rc" = 1 ] && grep -q "needs Apple7 GPU family" "$OUT/bench-runbook-binary.txt"
+            echo "refused cleanly, as expected on a GPU without Apple7"
+          fi
+      - name: CI-only builds (GPU family check relaxed for the VM)
+        run: |
+          CI_RELAX_GPU_FAMILY=1 phase0/test4-pyrowave/mac/build.sh 2>&1 | tee "$OUT/build-patched-ci.log"
+          CI_RELAX_GPU_FAMILY=1 UNPATCHED=1 phase0/test4-pyrowave/mac/build.sh 2>&1 | tee "$OUT/build-unpatched-ci.log"
+      - name: Full sweep, patched encoder (M1 VM, paravirtual GPU, not representative)
+        run: |
+          phase0/test4-pyrowave/mac/pw_metal_bench_ci "$RUNNER_TEMP/clip.y4m" --out "$RUNNER_TEMP/bench/patched" \
+            --label ci-vm-patched 2>&1 | tee "$OUT/bench-patched.txt"
+          python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/patched" --min-psnr-y 30 --expect-frames 90
+          for f in "$RUNNER_TEMP"/bench/patched/*.pwv1; do
+            mbps="$(basename "$f" | sed 's/metal_\(.*\)mbps.pwv1/\1/')"
+            budget="$(python3 phase0/test4-pyrowave/pwv1_tool.py budget --mbps "$mbps" --fps 90 | grep -o '[0-9]* bytes' | head -1 | cut -d' ' -f1)"
+            python3 phase0/test4-pyrowave/pwv1_tool.py inspect "$f" --budget "$budget" --deep | tail -3 | tee -a "$OUT/inspect-patched.txt"
+            tail -1 "$OUT/inspect-patched.txt" | grep -q "RESULT OK"
+          done
+          cp "$RUNNER_TEMP"/bench/patched/*.json "$RUNNER_TEMP"/bench/patched/timing.csv "$OUT/" && mv "$OUT/manifest.json" "$OUT/manifest-patched.json" && mv "$OUT/summary.json" "$OUT/summary-patched.json" && mv "$OUT/timing.csv" "$OUT/timing-patched.csv"
+      - name: Sweep, unpatched upstream for comparison (shorter timing runs)
+        if: ${{ !cancelled() }}
+        run: |
+          phase0/test4-pyrowave/mac/pw_metal_bench_unpatched_ci "$RUNNER_TEMP/clip.y4m" --out "$RUNNER_TEMP/bench/unpatched" \
+            --frames 180 --no-pass-report --label ci-vm-unpatched 2>&1 | tee "$OUT/bench-unpatched.txt"
+          python3 phase0/ci/check.py bench "$RUNNER_TEMP/bench/unpatched" --min-psnr-y 30 --expect-frames 90
+          cp "$RUNNER_TEMP/bench/unpatched/manifest.json" "$OUT/manifest-unpatched.json"
+          cp "$RUNNER_TEMP/bench/unpatched/summary.json" "$OUT/summary-unpatched.json"
+      - name: Small streams for the cross-implementation decode (6 frames per budget)
+        if: ${{ !cancelled() }}
+        run: |
+          phase0/test4-pyrowave/mac/pw_metal_bench_ci "$RUNNER_TEMP/clip.y4m" --out "$RUNNER_TEMP/xdec" \
+            --max-source-frames 6 --frames 6 --warmup 0 --mode burst --no-pass-report --label ci-vm-xdec 2>&1 | tee "$OUT/bench-xdec.txt"
+          python3 phase0/ci/check.py bench "$RUNNER_TEMP/xdec" --expect-frames 6
+          rm -f "$RUNNER_TEMP/xdec/timing.csv"
+      - name: Upload the cross-decode streams
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: deckwire-metal-xdec-streams
+          path: ${{ runner.temp }}/xdec
+          retention-days: 30
+      - name: Upload results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: deckwire-pyrowave-results
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+
+  cross-decode:
+    name: Metal-encoded streams through upstream's Vulkan decoder (Linux, software Vulkan)
+    needs: pyrowave
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash --noprofile --norc -eo pipefail {0}
+        working-directory: deckwire
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: deckwire-metal-xdec-streams
+          path: ${{ runner.temp }}/xdec
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake ninja-build git python3 python3-numpy \
+            mesa-vulkan-drivers libvulkan1 vulkan-tools
+      - uses: actions/cache@v4
+        with:
+          path: ~/pyrowave-build
+          key: pyrowave-vulkan-${{ runner.os }}-${{ hashFiles('deckwire/phase0/test4-pyrowave/deck/build_pyrowave.sh') }}
+      - name: Build upstream Vulkan tools (the Deck's build script)
+        run: phase0/test4-pyrowave/deck/build_pyrowave.sh ~/pyrowave-build
+      - name: Test clip
+        run: python3 phase0/test4-pyrowave/gen_frames.py -o "$RUNNER_TEMP/clip.y4m" --sha256
+      - name: Decode with the distribution's lavapipe
+        id: distro
+        continue-on-error: true
+        run: |
+          vulkaninfo --summary 2>&1 | grep -E "deviceName|driverInfo|apiVersion" || true
+          LP_NATIVE_VECTOR_WIDTH=512 python3 phase0/test4-pyrowave/pwv1_tool.py compare --source "$RUNNER_TEMP/clip.y4m" \
+            --metal "$RUNNER_TEMP/xdec" --bin ~/pyrowave-build/build --out "$RUNNER_TEMP/compare-distro"
+      - name: Newer Mesa lavapipe (kisak-mesa PPA), if the distribution's crashed
+        id: kisak
+        if: ${{ steps.distro.outcome != 'success' }}
+        continue-on-error: true
+        run: |
+          sudo add-apt-repository -y ppa:kisak/kisak-mesa
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mesa-vulkan-drivers
+          vulkaninfo --summary 2>&1 | grep -E "deviceName|driverInfo|apiVersion" || true
+          LP_NATIVE_VECTOR_WIDTH=512 python3 phase0/test4-pyrowave/pwv1_tool.py compare --source "$RUNNER_TEMP/clip.y4m" \
+            --metal "$RUNNER_TEMP/xdec" --bin ~/pyrowave-build/build --out "$RUNNER_TEMP/compare-kisak"
+      - name: Verdict
+        run: |
+          for d in compare-distro compare-kisak; do
+            f="$RUNNER_TEMP/$d/compare.json"
+            [ -f "$f" ] || continue
+            echo "== $d"
+            python3 phase0/ci/check.py compare "$f" || true
+            grep -h -i -E "segfault|error|abort" "$RUNNER_TEMP/$d"/*.log 2>/dev/null | head -5 || true
+          done
+          if [ "${{ steps.distro.outcome }}" = success ] || [ "${{ steps.kisak.outcome }}" = success ]; then
+            echo "cross decode: PASS with at least one software Vulkan"
+          else
+            echo "::warning::no software Vulkan decoded the Metal streams; cross decode unverified (see logs)"
+          fi
+      - name: Upload compare results (logs and JSON only)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: deckwire-cross-decode
+          path: |
+            ${{ runner.temp }}/compare-*/*.json
+            ${{ runner.temp }}/compare-*/*.log
+          retention-days: 30

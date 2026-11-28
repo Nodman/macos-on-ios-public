@@ -160,6 +160,9 @@ applied=0
 restored=0
 pm_pid=""
 cleanup() {
+	# A second signal (Ctrl-C twice, or a hangup plus a TERM) must not cut the restore short:
+	# its trap would call exit in the middle of this function. Ignore them from here on.
+	trap '' INT TERM HUP
 	if [ -n "$pm_pid" ]; then kill "$pm_pid" 2>/dev/null; wait "$pm_pid" 2>/dev/null; pm_pid=""; fi
 	if [ "$applied" -eq 1 ] && [ "$restored" -eq 0 ]; then
 		pmset -a disablesleep "$orig"

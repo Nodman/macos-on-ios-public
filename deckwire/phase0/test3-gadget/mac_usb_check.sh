@@ -147,6 +147,7 @@ print("Highlighting vendor id 0x%04x and names matching %s" % (vid, names_re.pat
 
 print("\n== USB devices (ioreg IOUSBHostDevice) ==")
 found_usb = False
+speeds = []
 objs = load_plist(os.path.join(d, "ioreg_usb.plist"))
 if isinstance(objs, dict):
     objs = [objs]
@@ -160,6 +161,7 @@ for o in objs:
     spd = o.get("USBSpeed", o.get("Device Speed"))
     print("  %s / %s  VID:PID %04x:%04x" % (name, vendor_name, v or 0, o.get("idProduct") or 0))
     print("    USBSpeed: %s -> %s" % (spd, SPEEDS.get(spd, "?")))
+    speeds.append(SPEEDS.get(spd, "unknown (%s)" % spd))
     for k in sorted(o):
         if "speed" in k.lower() and k not in ("USBSpeed", "Device Speed"):
             print("    %s: %s" % (k, o[k]))
@@ -269,6 +271,14 @@ if os.path.exists(gcj):
     print("  mice: %s" % (mice or "none"))
 else:
     print("  " + open(os.path.join(d, "gc_list.txt")).read().strip())
+
+print("\n== Result ==")
+if found_usb:
+    print("  gadget found: USB link %s; gadget HID kinds: %s" % (
+        ", ".join(speeds), ", ".join(sorted(kinds)) or "none"))
+else:
+    print("  GADGET NOT FOUND: no USB device with vendor id 0x%04x or a matching name." % vid)
+    print("  (Expected for the baseline run with the cable unplugged.)")
 PY
 
 cat "$dir/summary.txt"
