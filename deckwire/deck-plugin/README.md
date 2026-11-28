@@ -302,7 +302,10 @@ Deck's dwc3) and a host controller whose bus is enumerated by the same kernel's 
 (usbhid, hid-playstation, hid-generic, cdc_ncm). It runs in a throwaway Arch Linux VM (stock kernel
 7.2.11, systemd 262, NetworkManager 1.58, dhcpcd 10.5, Python 3.14; all pinned to the Arch Linux
 Archive of 1 Nov 2026), under KVM in CI. A second dummy controller carries a stand-in for the
-Deck's controller (28de:1205) so `--grab` runs too. What it showed:
+Deck's controller (28de:1205) so `--grab` runs too. All 59 tests pass (first green run:
+[actions run 46176594321](https://github.com/Nodman/macos-on-ios-public/actions/runs/46176594321),
+evidence in its `deckwire-gadget-evidence` artifact: lsusb output, status JSON, DHCP leases,
+dmesg per test). What it showed:
 
 - **Gadget:** configfs accepts every attribute in the plugin's order; it binds; for each function
   set (`dualsense`, `ncm,dualsense`, `ncm,dualsense,mousekbd`, `ncm`), identity and speed the host
@@ -321,14 +324,18 @@ Deck's controller (28de:1205) so `--grab` runs too. What it showed:
   Caps/Num/Scroll Lock come back through SET_REPORT with the report ID first; GET_REPORT on it is
   answered at once. Under the Sony identity Linux leaves this interface unbound (see above).
 - **f_hid semantics:** one report in flight, then EAGAIN and `select()` not writable while the host
-  doesn't poll; the slot frees when it polls again (and the held report is then delivered, late);
-  ESHUTDOWN (not EAGAIN) while the host has the device deconfigured; then `read()` fails and
-  `poll()` says readable, so the LED reader now waits instead of ending; stale motion is dropped;
-  an owed key-up is retried and ends the host's key repeat; a button stays pressed on the host after
-  `close()` unless released first; removing the gadget with `/dev/hidgN` open is fine.
+  doesn't poll; the slot frees when it polls again (the report held there, stale by then, is what
+  it gets first: the writer's motion ageing can't recall it); a report or two can still go through
+  right after usbhid lets go; ESHUTDOWN (not EAGAIN) while the host has the device deconfigured
+  (the UDC's sysfs state still says "configured" then); meanwhile `read()` fails and `poll()` says
+  readable, so the LED reader now waits instead of ending; stale motion is dropped; an owed key-up
+  goes out once the host polls again and the key ends up released; a button stays pressed on the
+  host after `close()` unless released first; removing the gadget with `/dev/hidgN` open is fine;
+  f_hid allows four HID functions in the whole kernel.
 - **Network:** `usb0` keeps its name (the host end is renamed by udev, e.g. `enu1i2`); with the host
-  end in its own network namespace, dhcpcd and systemd-networkd both get 10.77.90.2/30 with no router
-  and no DNS server (lease 24 h, renewal 12 h), renew it, get it again after the host lets go of the
+  end in its own network namespace, dhcpcd and systemd-networkd both get 10.77.90.2/30 with no
+  router (dhcpcd's lease dump: no DNS server either; lease 24 h, renewal 12 h) and renew it;
+  dhcpcd gets it again after the host lets go of the
   device and takes it again (the Deck sees the link go down and up; a real cable pull can't be
   simulated: dummy_hcd's soft-disconnect leaves the host unable to enumerate again), and ping and
   `phase0/test3-gadget/nettest.py` work across the link (dummy_hcd's throughput means nothing).
@@ -339,8 +346,11 @@ Deck's controller (28de:1205) so `--grab` runs too. What it showed:
   turns its reports into DualSense and (in mouse mode) pointer events on the host, and on SIGTERM,
   SIGHUP or a 2 s ⋯ hold gives all three interfaces back to usbhid. After SIGKILL nothing rebinds
   them until `down` (the gap above).
-- **Phase 0 Deck scripts:** `deck_snapshot.sh` records the live gadget correctly;
-  `deck_power_log.sh` runs and summarises (with a fake power-supply tree: the VM has no battery).
+- **Phase 0 Deck scripts:** `deck_snapshot.sh` records the live gadget correctly (after three
+  fixes: it failed with `HOME` unset, wrote report descriptors as raw bytes into its text files,
+  and needed `deckwire-gadget` to be executable, which a Decky zip install doesn't keep);
+  `deck_power_log.sh` runs and summarises (with a fake power-supply tree: the VM has no battery;
+  it had the same `HOME` problem).
 
 What dummy_hcd **cannot** tell us, still for the Deck and the Mac: the Deck's dwc3 controller in
 device mode (its endpoint and FIFO budget for this composite, SuperSpeed link training, cable and
