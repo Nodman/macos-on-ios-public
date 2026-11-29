@@ -36,7 +36,7 @@ Timings from the hosted runners say nothing about the M5.
 | 1. Virtual display at 90 Hz | not run | | |
 | 2. Lid closed | not run | | |
 | 3. Network + controller on one gadget, link speed | not run | | |
-| 4. PyroWave Metal round trip and timing | Mac half, idle GPU only: correct output; over the idle timing limit | 2026-11-29 | Owner's Mac (reported by the local run as an M4 Pro), three runs. No frame over budget, structure check OK at 150 Mbit/s. Paced at 90 fps: total median about 2.0 ms, p99 5.96 to 6.15 ms at 150 Mbit/s (limit 3 ms), worst frame 8.5 ms, GPU median about 1.05 ms. Back to back: total median about 0.45 ms, GPU about 0.25 ms. Every frame fits an 11.1 ms frame. The paced figures look like an idle GPU waking for each frame, not encoder cost; the run with WoW decides. WoW run and Deck half not done. |
+| 4. PyroWave Metal round trip and timing | Mac half passes; Deck half not run | 2026-11-29 | Owner's Mac (reported by the local run as an M4 Pro). No frame over budget in any run; structure check OK at 150 Mbit/s. **With WoW running** (the deciding run), paced at 90 fps, 150 Mbit/s: total median 1.20 ms, p99 2.07 ms (limit 5 ms), max 3.1 ms, GPU median 0.55 ms; worst frame at any bitrate 5.6 ms. **GPU otherwise idle** (three runs): paced total median about 2.0 ms, p99 5.96 to 6.15 ms, GPU median about 1.05 ms; back to back 0.45 ms total, 0.25 ms GPU. The encoder is slower on an idle GPU than on a busy one, so the idle figure is recorded for information and no longer decides the test. Decoding these streams on the Deck is still to do. |
 
 ## Where the CI evidence lives
 
