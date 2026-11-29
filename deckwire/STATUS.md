@@ -10,8 +10,12 @@ Levels, weakest first:
   and a simulated USB controller (`dummy_hcd`).
 - **device-verified**: run on the real Mac and the real Steam Deck.
 
-Nothing below is device-verified. No test has run on the owner's M5 MacBook Pro or Steam Deck yet.
-Timings from the hosted runners say nothing about the M5.
+The test Mac is an M4 Pro MacBook Pro (16 GPU cores) on macOS 27.2; earlier documents say M5. CI ran on
+macOS 26, so macOS 27 behaviour is known only from the runs recorded below.
+
+No component below is device-verified yet. The first hardware results are in the Phase 0 table: the
+Mac half of test 4 and the display baseline. Nothing has run on the Steam Deck.
+Timings from the hosted runners say nothing about the real Mac.
 
 | Component | Level | Notes |
 |---|---|---|
@@ -33,10 +37,10 @@ Timings from the hosted runners say nothing about the M5.
 
 | Test | Result | Date | Notes |
 |---|---|---|---|
-| 1. Virtual display at 90 Hz | not run | | |
+| 1. Virtual display at 90 Hz | baseline only (step 1) | 2026-11-29 | Built-in panel alone, 3024×1964: 120.00 Hz display link, 0 late. ScreenCaptureKit delivered 111.4 complete frames/s at full resolution (92 of 1188 late). So capturing the built-in panel above 90 fps (fallback 1b) is plausible. The virtual display with a stream running is not measured. |
 | 2. Lid closed | not run | | |
 | 3. Network + controller on one gadget, link speed | not run | | |
-| 4. PyroWave Metal round trip and timing | Mac half passes; Deck half not run | 2026-11-29 | Owner's Mac (reported by the local run as an M4 Pro). No frame over budget in any run; structure check OK at 150 Mbit/s. **With WoW running** (the deciding run), paced at 90 fps, 150 Mbit/s: total median 1.20 ms, p99 2.07 ms (limit 5 ms), max 3.1 ms, GPU median 0.55 ms; worst frame at any bitrate 5.6 ms. **GPU otherwise idle** (three runs): paced total median about 2.0 ms, p99 5.96 to 6.15 ms, GPU median about 1.05 ms; back to back 0.45 ms total, 0.25 ms GPU. The encoder is slower on an idle GPU than on a busy one, so the idle figure is recorded for information and no longer decides the test. Decoding these streams on the Deck is still to do. |
+| 4. PyroWave Metal round trip and timing | Mac half passes; Deck half not run | 2026-11-29 | Owner's Mac (reported by the local run as an M4 Pro). No frame over budget in any run; structure check OK at 150 Mbit/s. **With WoW running** (the deciding run), paced at 90 fps, 150 Mbit/s: total median 1.20 ms, p99 2.07 ms (limit 5 ms), max 3.1 ms, GPU median 0.55 ms; worst frame at any bitrate 5.6 ms. **GPU otherwise idle** (three runs): paced total median about 2.0 ms, p99 5.96 to 6.15 ms, GPU median about 1.05 ms; back to back 0.45 ms total, 0.25 ms GPU. The encoder is slower on an idle GPU than on a busy one, so the idle figure is recorded for information and no longer decides the test. Self-decode PSNR equals the hosted Mac's to two decimals at every bitrate. At 300 and 400 Mbit/s one block per frame is larger than a 1400-byte packet; Punktfunk's framing carries such a block as a fragment chain, so this is expected, not a fault. Decoding these streams on the Deck is still to do. |
 
 ## Where the CI evidence lives
 

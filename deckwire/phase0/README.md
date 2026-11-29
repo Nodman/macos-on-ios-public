@@ -35,7 +35,7 @@ the "Checked so far" column; what still needs the real Mac is listed at the end.
 
 **Hardware**
 
-- MacBook Pro (M5), on its charger, Low Power Mode off.
+- The MacBook Pro (an M4 Pro on macOS 27; older notes say M5), on its charger, Low Power Mode off.
 - Steam Deck OLED in USB device mode, as already set up for Deck as Controller.
 - **A real USB 3.x data cable, USB-C to USB-C**, marked 5, 10 or 20 Gbps (or with the SuperSpeed
   logo). The cable that came with an external SSD is a good choice. A phone charging cable is

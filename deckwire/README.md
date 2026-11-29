@@ -17,7 +17,7 @@ a GitHub macOS 26 runner and a Linux virtual machine with a simulated USB contro
   machine; streams from the Mac encoder decode with the Deck-side decoder on a software GPU; the Deck's
   USB gadget (network, DualSense, mouse and keyboard) enumerates, gets an address and passes input on a
   real Linux kernel.
-- **Not checked anywhere:** anything on the M5's GPU, the Deck's USB controller or its GPU driver, macOS
+- **Not checked anywhere:** the Mac host itself on the real Mac (only the encoder has run there), the Deck's USB controller or its GPU driver, macOS
   meeting the gadget, 90 Hz, the lid, and how any of it feels.
 
 Both downloads below are built by CI, so nothing has to be compiled on the Mac except the small test tools.
@@ -54,7 +54,7 @@ These decide whether the plan holds and which fallbacks apply. All commands are 
    `deck-plugin/bin/deckwire-gadget` from the clone. While here, check the open risk: with the default
    (Sony) identity, does the Mac see the mouse and keyboard as well as the DualSense? If not, repeat
    with `--identity neutral` and note which devices work.
-7. **Test 4, PyroWave on the M5 and the round trip to the Deck.** Mac half first; the Deck half builds
+7. **Test 4, PyroWave on the Mac and the round trip to the Deck.** Mac half first; the Deck half builds
    the decoder in a distrobox (15 to 30 minutes).
 8. **Write the results into `STATUS.md`** and read the decision table at the end of `phase0/README.md`.
    If test 1 or test 3 fails outright, stop there and report; the later steps assume they passed or
