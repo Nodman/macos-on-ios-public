@@ -49,3 +49,6 @@ Timings from the hosted runners say nothing about the real Mac.
 | `deckwire mac tools` | Phase 0 Mac tools, Metal bench, cross-decode on Linux | [46172020532](https://github.com/Nodman/macos-on-ios-public/actions/runs/46172020532) |
 | `deckwire mac-host` | Patch series, native build, smoke test, app bundle, loopback session | [46173271862](https://github.com/Nodman/macos-on-ios-public/actions/runs/46173271862) |
 | `deckwire gadget` | Plugin unit tests on Python 3.11 to 3.14, panel build and zip, 59 real-kernel tests | [46176594321](https://github.com/Nodman/macos-on-ios-public/actions/runs/46176594321) |
+
+The real-kernel suite is not yet reliably green: `test_replug_gets_the_same_lease` failed once, in run
+46177164175, on a commit that changed only a README. Not investigated.

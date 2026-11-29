@@ -7,6 +7,7 @@ This is a separate pet project that lives in this repository only because it was
 It shares nothing with the `macos-on-ios` code in the other top-level folders.
 
 `STATUS.md` records what has been verified and how. `docs/plan.md` has the phases and the ranked risks.
+`HANDOFF.md` is the summary for picking the work up in a new session.
 
 ## Where it stands
 
