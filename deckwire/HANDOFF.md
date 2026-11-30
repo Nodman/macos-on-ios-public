@@ -99,6 +99,20 @@ Details and numbers are in `STATUS.md`, Phase 0 table.
 `STATUS.md` has a table "Found on the real hardware: the product must handle these" (9 items). The
 owner asked that every console workaround found in testing is added there at once.
 
+## Built overnight on 1 December (not run on a Deck)
+
+- Plugin (a89bc39): firewall handling, enumeration recovery, USB 2 and "no DHCP request" warnings,
+  `deckwire-gadget usb-mode`, lease reset on link down. Sub-agent work, independently reviewed (9
+  findings, all fixed), unit-tested and CI-run on the real-kernel VM. See `STATUS.md`.
+- The Deck's clone needs `git pull` to get it. With it, the manual `firewall-cmd` line below should
+  no longer be needed: check that first, it is the quickest proof of the firewall code.
+- To check on the Deck: the firewall opens and closes by itself (`status` has a `firewall:` line);
+  what `status` shows while macOS asks "Allow accessory to connect?" (the recovery timing depends
+  on it); the USB 2 warning with one of the slow cables.
+- `docs/research-notes/input_split.md`: the answer to the input question, from the Punktfunk source.
+  Recommended: keep the Sony identity and the grab, and let the plugin make a uinput mouse on the
+  Deck that the Punktfunk client sends to the Mac. It lists a three-step hardware test.
+
 ## Next steps, in order
 
 1. **Test 4, Deck half:** decode the Mac's streams on the Deck's own GPU driver (`phase0/README.md`).
@@ -128,12 +142,11 @@ setting. If the Mac shows no device after `up`, replug the cable (product item 3
 ## Open problems
 
 - **Input split on macOS** (above). The main design question now.
-- **The plugin does not open the firewall, check USB mode on start, or recover a hung enumeration.**
-  See product items 1 to 3.
+- **The new plugin code is untested on the Deck** (firewall, recovery, warnings). See above.
 - **Deck presented far fewer frames than it received** for most of a minute with the stock client
   (about 60 of 87), then 82 to 85 later. Not investigated.
-- **CI: one real-kernel test failed once.** `test_replug_gets_the_same_lease` failed in run
-  46177164175 after passing in run 46176594321. Not investigated.
+- **CI:** the replug failure was a real lease race, fixed in a89bc39; confirm with repeated runs.
+  GitHub sometimes gives the macOS jobs no runner (cancelled after 15 minutes with no step run).
 - **macOS 27.** The downloadable app was built and tested on macOS 26. Untested on 27.
 - **The patched app shares the stock app's identity.** Quit the stock host and turn its Start at Login
   off first. Every new build needs its permissions granted again.
