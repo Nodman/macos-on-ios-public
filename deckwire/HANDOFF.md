@@ -1,4 +1,4 @@
-# Handoff: state on 30 November 2026
+# Handoff: state on 1 December 2026
 
 For a new session picking this project up with no memory of the earlier ones. Read this file, then
 `README.md` (the ordered checklist) and `STATUS.md` (what is verified and how). `docs/plan.md` has the
@@ -52,8 +52,11 @@ repositories on their account; they would create an empty one and the session mo
 
 - **Mac:** MacBook Pro, **M4 Pro**, 16 GPU cores, **macOS 27.2**. Early documents say M5; that was
   wrong. CI runs on macOS 26, so macOS 27 behaviour is known only from the owner's own runs.
-- **Deck:** Steam Deck OLED, USB-C port already in device mode from Deck as Controller, which the
-  owner uses over USB with this Mac. The owner has the Deck and a USB 3 data cable with them.
+- **Deck:** Steam Deck OLED, BIOS `F7G0114`, panel not overclocked (90 Hz maximum). USB device mode
+  (DRD) was off and was switched on with `sdcd --drd on` on 30 November; the `AmdSetup` backup is in
+  `~/deckwire-backup` on the Deck. The branch is cloned on the Deck at `~/deckwire-src`.
+- **Cables:** of the owner's four USB-C cables only one carries USB 3 (10 Gbit/s, checked with an
+  SSD). Check a cable with an SSD and `system_profiler SPUSBHostDataType` before trusting it.
 - The owner already runs the stock Punktfunk host on the Mac and the stock client on the Deck.
 
 ## What is built
@@ -73,50 +76,69 @@ Design decisions already made: Punktfunk is carried as a patch series, not copie
 over the USB gadget, not the network, because a self-built host loses Punktfunk's virtual gamepads.
 The Deck keeps the stock Punktfunk client.
 
-## Results from the real Mac so far (29 November)
+## Results from the real hardware (29 November to 1 December)
 
-- **Test 4, Mac half: passes.** The encoder runs on the M4 Pro with correct output and no frame over
-  budget. With WoW running, at 150 Mbit/s paced at 90 fps: median 1.20 ms, slowest 1% 2.07 ms
-  (limit 5 ms). With the GPU idle it is slower (slowest 1% about 6 ms), apparently because an idle GPU
-  powers down between frames; the idle figure is now informational only.
-- **Test 1, step 1 only:** the built-in panel runs at 120 Hz and screen capture delivers 111 frames
-  per second from it.
-- Nothing has run on the Deck. Tests 1 (with a stream), 2 and 3 and the Deck half of test 4 are open.
+Details and numbers are in `STATUS.md`, Phase 0 table.
+
+- **Test 1: PARTIAL at 90 Hz.** The virtual display really runs at 90 Hz on macOS 27 (display link
+  90.00 Hz). Probe capture 75.4 frames/s and Deck received 82 to 91 (median 86), both just under the
+  88 limit. Nothing near 60. 120 Hz is not requestable.
+- **Test 2: PASS.** Lid closed 16.7 minutes with no dummy plug: no sleep, virtual display online,
+  thermal pressure nominal, Deck received 86. Two short freezes, not attributed (Wi-Fi suspected).
+- **Test 3: link, network and throughput pass.** The Deck's port runs as a USB device at 10 Gbit/s.
+  Network plus DualSense on one gadget work; the Mac gets 10.77.90.2; UDP is clean at 1000 Mbit/s
+  both ways (pass limit 300). Power was not measured. Row 4 (USB 2 throughput) was skipped.
+- **Test 3, input: one USB device cannot be both controller and mouse on macOS.** As Sony
+  `054c:0df2` the controller works and the trackpad mouse is ignored. As neutral `1d6b:0104` the
+  mouse works and there is no controller.
+- **Test 4, Mac half: passes** (29 November). With WoW running, 150 Mbit/s at 90 fps: median 1.20 ms,
+  slowest 1% 2.07 ms (limit 5 ms). Deck half not run.
+- **Stock host and PyroWave:** the stock host's web console lists PyroWave, but the Deck's overlay
+  still says HEVC. The patched host is needed.
+
+`STATUS.md` has a table "Found on the real hardware: the product must handle these" (9 items). The
+owner asked that every console workaround found in testing is added there at once.
 
 ## Next steps, in order
 
-The owner stopped for the night with the Deck and cable at hand. Resume at `README.md` section B:
+1. **Test 4, Deck half:** decode the Mac's streams on the Deck's own GPU driver (`phase0/README.md`).
+2. **`README.md` section C:** the patched host over Wi-Fi. Also check there whether the patched host
+   accepts the Punktfunk client's mouse, keyboard and controller input.
+3. **Decide the input split** (product item 9). Leading candidate, the owner's idea: Sony identity
+   for the controller over USB, Punktfunk's own mouse from the trackpads. It needs step 2 to pass and
+   a grab that takes sticks and buttons but leaves the trackpads to the client; that grab is not
+   built and not checked for feasibility.
+4. **Sections D and E:** the stream over the cable, then the plugin.
+5. Test 3 leftovers: the power log, optionally row 4 and row 8.
 
-1. **Test 1, steps 2 to 5** (`phase0/README.md`, "Test 1"): stock Punktfunk stream over Wi-Fi at
-   1280×800 and 90 Hz with WoW, read the Deck's Detailed overlay, run `display_probe all` on the Mac
-   while it streams. This answers whether a virtual display really runs at 90 Hz on macOS 27.
-2. **Test 2** (lid closed). It uses `sudo pmset -a disablesleep 1`, which survives a reboot; the script
-   restores it. Confirm with the owner before anything that needs sudo.
-3. **Test 3** (the gadget on macOS): Deck in Desktop Mode, needs a sudo password on the Deck and a clone
-   of the branch there. Check the open risk below while doing it.
-4. **Test 4, Deck half:** decode the Mac's streams on the Deck's own GPU driver.
-5. Then sections C, D and E of `README.md`: the patched host over Wi-Fi, the same stream over the
-   cable (the moment the idea is proven), then the plugin.
+Before any cable test on the Deck, after each restart:
 
-Record every result in `STATUS.md`, in the Phase 0 table.
+```sh
+sudo firewall-cmd --zone=trusted --change-interface=usb0
+```
+
+Without it the Deck's firewall rejects the Mac's DHCP request (product item 2). It is a runtime
+setting. If the Mac shows no device after `up`, replug the cable (product item 3).
 
 ## Open problems
 
-- **CI: one real-kernel test failed once.** `test_replug_gets_the_same_lease` (the Mac getting the same
-  address after unplug and replug) failed in run 46177164175, on a commit that changed only a README,
-  after passing in run 46176594321. Not investigated. It is either a timing-dependent test or an
-  intermittent fault in the DHCP path; find out which before relying on replug.
-- **Mouse and keyboard under the DualSense identity.** Linux's DualSense driver claims the
-  mouse/keyboard interface and leaves it unusable. macOS is unknown. Test 3 answers it; the fallback is
-  `--identity neutral`, which may cost DualSense recognition on the Mac.
-- **USB 3 speed in device mode.** Nobody has reported the Deck's port above USB 2.0 as a device. USB 2.0
-  carries default-quality PyroWave at 90 Hz with no headroom.
+- **Input split on macOS** (above). The main design question now.
+- **The plugin does not open the firewall, check USB mode on start, or recover a hung enumeration.**
+  See product items 1 to 3.
+- **Deck presented far fewer frames than it received** for most of a minute with the stock client
+  (about 60 of 87), then 82 to 85 later. Not investigated.
+- **CI: one real-kernel test failed once.** `test_replug_gets_the_same_lease` failed in run
+  46177164175 after passing in run 46176594321. Not investigated.
 - **macOS 27.** The downloadable app was built and tested on macOS 26. Untested on 27.
 - **The patched app shares the stock app's identity.** Quit the stock host and turn its Start at Login
-  off first, or opening the patched app silently brings up the stock one. Every new build needs its
-  permissions granted again.
+  off first. Every new build needs its permissions granted again.
 - **While the plugin holds the controls, only the touchscreen reaches SteamOS.** Hold ⋯ for 2 seconds
-  to give them back; the cable and the stream stay up.
+  to give them back; in console mode this also ends `up`.
+- **The Mac's cable interface shows address `02:00:00:00:00:00`** in `ifconfig`. No effect seen.
+- **Virtual gamepads in a self-built host** need Apple's `com.apple.developer.hid.virtual.device`
+  entitlement. The owner asked why; whether the stock app's signed part can be reused is not checked.
+- **Pushing from the Mac:** the HTTPS remote has no credentials. Push with
+  `git push git@github.com:Nodman/macos-on-ios-public.git claude/festive-brown-b3qf7x`.
 - **Commit trailers differ.** Sub-agents used their own co-author line; it was left as pushed.
 
 ## Not built yet
@@ -132,9 +154,9 @@ Record every result in `STATUS.md`, in the Phase 0 table.
 Paste this as the first message:
 
 > Read `deckwire/HANDOFF.md`, then `deckwire/README.md` and `deckwire/STATUS.md`, on branch
-> `claude/festive-brown-b3qf7x`. I'm at my Mac with the Steam Deck and a USB 3 cable. Continue from
-> "Next steps" in the handoff, starting with test 1 steps 2 to 5. Tell me exactly what to do on each
-> device, one step at a time, and record results in `STATUS.md` as we go.
+> `claude/festive-brown-b3qf7x`. I'm at my Mac with the Steam Deck and the USB 3 cable. Continue from
+> "Next steps" in the handoff, starting with the Deck half of test 4. Tell me exactly what to do on
+> each device, one step at a time, and record results in `STATUS.md` as we go.
 
 In a session running on the Mac itself (Claude Code started in `~/repos/deckwire-src`), the session can
 run the Mac-side commands directly. A cloud session can only read pasted output.
