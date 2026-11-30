@@ -179,10 +179,12 @@ def test_systemd_networkd_gets_the_lease(link, tmp_path):
         # (it doesn't write its lease file when run like this; dhcpcd's test checks the options)
         log_text = output(10 ** 7)
         for line in ("Received DHCPOFFER from 10.77.90.1", "Received DHCPACK from 10.77.90.1",
-                     "lease expires in 23h 59min", "T1 expires in 11h 59min",
                      "DHCPv4 address 10.77.90.2/30 acquired from 10.77.90.1",
                      "No valid router address received from DHCP server"):
             assert line in log_text, line
+        # networkd prints the time left; CI run 46522158999 had no "T1 expires in 11h 59min"
+        for pattern in (r"lease expires in (23h 5\dmin|24h|1d)", r"T1 expires in (11h 5\dmin|12h)"):
+            assert re.search(pattern, log_text), (pattern, re.findall(r"\S+ expires in [^\n]*", log_text))
         assert "default" not in kit.sh("ip", "-n", "mac", "route").stdout
         kit.ns("mac", "ping", "-c", "2", "-W", "2", "10.77.90.1")
         served = len(leases_served(link["up"]))
