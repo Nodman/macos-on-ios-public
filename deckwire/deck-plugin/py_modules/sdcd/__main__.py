@@ -6,7 +6,9 @@ import os
 import sys
 
 parser = argparse.ArgumentParser(prog="sdcd")
-parser.add_argument("--settings-dir", default="/tmp/deckwire")
+parser.add_argument("--settings-dir",
+                    help="the daemon's settings (default /tmp/deckwire); with --drd, where the "
+                         "AmdSetup backup goes (default: the plugin's Decky settings dir)")
 parser.add_argument("--options", default="{}", help="initial options as JSON")
 parser.add_argument("--restore", action="store_true",
                     help="undo everything controller mode changes (bluetoothd, controller, USB gadget, USB network)")
@@ -28,7 +30,8 @@ if args.restore:
 elif args.drd:
     from . import usb
     try:
-        status = usb.drd_status() if args.drd == "status" else usb.set_drd(args.drd == "on", args.settings_dir)
+        status = (usb.drd_status() if args.drd == "status" else
+                  usb.set_drd(args.drd == "on", args.settings_dir or usb.default_backup_dir()))
     except Exception as e:
         status = {**usb.drd_status(), "error": str(e)}
     print(json.dumps(status))
@@ -44,4 +47,4 @@ else:
                           "Install the D-Bus and GObject bindings for Python, e.g. on CachyOS "
                           "or Arch: sudo pacman -S python-dbus python-gobject"}))
         sys.exit(1)
-    Daemon(args.settings_dir, json.loads(args.options)).run()
+    Daemon(args.settings_dir or "/tmp/deckwire", json.loads(args.options)).run()

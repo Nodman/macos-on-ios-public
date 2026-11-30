@@ -436,6 +436,8 @@ class Daemon:
                          link.sent / (now - self.stats_since), link.skipped)
                 link.sent = link.skipped = 0
                 self.stats_since = now
+        if self.wired:
+            self.wired.refresh_state()  # for `deckwire-gadget status`: time-based warnings
         self.emit_state()
         return True
 

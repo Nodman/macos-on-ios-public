@@ -15,6 +15,7 @@ import fcntl
 import json
 import logging
 import os
+import shlex
 import threading
 import time
 
@@ -29,8 +30,34 @@ STATE_FILE = os.path.join(STATE_DIR, "link.json")
 OWNER_FILE = os.path.join(STATE_DIR, "owner.json")
 CLAIM_WAIT = 3.0  # seconds a starter waits for a lock held by a clean-up (restore) to go
 
-USB_MODE_OFF = ("USB mode is off. Turn it on in the plugin (the Deck restarts), "
-                "or set USB Dual Role Device to DRD in the BIOS.")
+CLI = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
+                                   "bin", "deckwire-gadget"))
+USB_MODE_ON_COMMAND = f"sudo python3 {shlex.quote(CLI)} usb-mode on"
+USB_MODE_OFF = ("USB mode is off. Turn it on in the plugin, or in a console with "
+                f"`{USB_MODE_ON_COMMAND}`, then restart the Deck. "
+                "Or set USB Dual Role Device to DRD in the BIOS.")
+
+# Enumeration watch (poll()). Seen on the Deck: the host stopped in "default" (dwc3: "wait for
+# SETUP phase timed out") until the cable was replugged. All timings are UNVERIFIED on the
+# device, in particular what the Deck sees while macOS shows "Allow accessory to connect?".
+ENUM_FIRST_TIMEOUT = 45.0  # seconds before the first reconnect: time to answer that prompt
+ENUM_TIMEOUT = 15.0  # seconds before each later reconnect
+ENUM_RECONNECTS = 2
+ENUM_HINT_AFTER = 3.0  # seconds stuck before the state shows ALLOW_HINT (a normal setup is faster)
+RECONNECT_PAUSE = 1.0  # seconds disconnected
+UNPLUGGED_FOR = 5.0  # "not attached" this long is a real unplug, not the Deck's own reconnect
+# A host is there but hasn't addressed the gadget. Not "addressed": a host that deconfigures
+# the gadget on purpose (sleep, a Linux host's authorized=0) leaves it there.
+STUCK_STATES = ("attached", "powered", "default")
+ALLOW_HINT = ("Waiting for the computer to set up the USB device. If the Mac asks \"Allow "
+              "accessory to connect?\", click Allow.")
+ENUM_GAVE_UP = ("The computer didn't set up the USB device, and reconnecting from the Deck "
+                "didn't help. Unplug the cable and plug it in again. If the Mac asks \"Allow "
+                "accessory to connect?\", click Allow.")
+PORT_OFF = ("The Deck's USB port stayed switched off after a reconnect; deckwire keeps trying to "
+            "switch it on. If this stays, turn \"Cable to the computer\" off and on "
+            "(or `deckwire-gadget down`, then `up`).")
+DHCP_QUIET = 20.0  # seconds with the link up and no DHCP request before status warns
 
 
 class CableBusy(RuntimeError):
@@ -191,6 +218,17 @@ class WiredStack:
         self.leases: LeaseServer | None = None
         self.dhcp: DhcpService | None = None
         self.carrier = False
+        self.clock = time.monotonic
+        self.carrier_since: float | None = None
+        self.requests_at_carrier = 0
+        self.stuck_since: float | None = None  # the host attached but not addressing us since
+        self.detached_since: float | None = None
+        self.reconnects = 0
+        self.enum_hint: str | None = None
+        self.enum_warning: str | None = None
+        self.port_off = False  # a reconnect switched the port off and couldn't switch it on
+        self.firewall_rechecked = False
+        self.written_status: dict | None = None
         self.state_lock = threading.Lock()
         # what this instance did, so stop() undoes exactly that and nothing of anyone else's
         self.claimed = self.built = self.net_prepared = self.wrote_state = False
@@ -287,16 +325,105 @@ class WiredStack:
                 self.claimed = False
 
     def poll(self):
-        """Call every so often: notices the Mac bringing the link up or down."""
+        """Call every so often: notices the Mac bringing the link up or down, and a host
+        that hangs before enumerating the gadget."""
+        self._watch_enumeration()
         if not self.net_enabled:
             return
         carrier = self.usbnet.carrier()
-        if carrier == self.carrier:
+        if carrier != self.carrier:
+            self.carrier = carrier
+            self.carrier_since = self.clock() if carrier else None
+            self.firewall_rechecked = False
+            if not carrier and self.leases:
+                # On down, not up: polled every 0.5 s, a reset on up could erase a fast
+                # client's lease.
+                self.leases.reset()
+                self.requests_at_carrier = self.leases.requests
+            log.info("USB network link %s", "up" if carrier else "down")
+            self._changed()
+        ifname = self.usbnet.ifname
+        if ifname and not self.firewall_rechecked and self._dhcp_quiet():
+            self.firewall_rechecked = True  # once per connection: it runs firewall-cmd
+            self.usbnet.firewall.recheck(ifname)
+            self._changed()
+
+    def _watch_enumeration(self):
+        """A host stuck before addressing the gadget for ENUM_TIMEOUT: disconnect and connect
+        from the Deck's side, at most ENUM_RECONNECTS times, then ask for a replug. The count
+        starts over once the host configures the gadget or the cable is out for UNPLUGGED_FOR."""
+        udc = self.udc  # stop() may clear it meanwhile
+        if not udc:
             return
-        self.carrier = carrier
-        if carrier and self.leases:
-            self.leases.reset()  # a new connection: whoever asks first gets the address
-        log.info("USB network link %s", "up" if carrier else "down")
+        if self.port_off:
+            self._switch_port_on(udc)
+            return
+        state = gadget_mod.udc_attr(udc, "state", self.sysfs)
+        now = self.clock()
+        if state != "not attached":
+            self.detached_since = None
+        elif self.detached_since is None:
+            self.detached_since = now
+        if state not in STUCK_STATES:
+            self.stuck_since = None
+            if self.enum_hint:
+                self.enum_hint = None
+                self._changed()
+            unplugged = (self.detached_since is not None
+                         and now - self.detached_since >= UNPLUGGED_FOR)
+            if (state == "configured" or unplugged) and (self.reconnects or self.enum_warning):
+                if state == "configured":
+                    log.info("the computer set up the USB device after %d reconnect(s)",
+                             self.reconnects)
+                self.reconnects, self.enum_warning = 0, None
+                self._changed()
+            return
+        if self.stuck_since is None:
+            self.stuck_since = now
+        stuck_for = now - self.stuck_since
+        if not self.reconnects and not self.enum_hint and stuck_for >= ENUM_HINT_AFTER:
+            self.enum_hint = ALLOW_HINT
+            self._changed()
+        timeout = ENUM_TIMEOUT if self.reconnects else ENUM_FIRST_TIMEOUT
+        if stuck_for < timeout or self.enum_warning:
+            return
+        if self.reconnects >= ENUM_RECONNECTS:
+            self._give_up(state)
+            return
+        self.reconnects += 1
+        self.enum_hint = None
+        log.warning("the computer hasn't set up the USB device in %.0f s (state %s); "
+                    "reconnecting from the Deck (%d of %d)", stuck_for, state,
+                    self.reconnects, ENUM_RECONNECTS)
+        try:
+            gadget_mod.soft_connect(udc, False, self.sysfs)
+        except OSError as e:
+            log.warning("disconnecting through %s/soft_connect failed: %s", udc, e)
+            self._give_up(state)
+            return
+        time.sleep(RECONNECT_PAUSE)
+        self.stuck_since = None
+        self._switch_port_on(udc)
+        self._changed()
+
+    def _switch_port_on(self, udc: str):
+        """The second half of a reconnect; tried again on every poll until it works."""
+        try:
+            gadget_mod.soft_connect(udc, True, self.sysfs)
+        except OSError as e:
+            if not self.port_off:
+                self.port_off, self.enum_warning = True, PORT_OFF
+                log.warning("switching %s on again failed: %s. %s", udc, e, PORT_OFF)
+                self._changed()
+            return
+        if self.port_off:
+            log.info("the Deck's USB port is switched on again")
+            self.port_off, self.enum_warning = False, None
+            self._changed()
+
+    def _give_up(self, state: str):
+        self.enum_warning = ENUM_GAVE_UP
+        log.warning("USB host stuck in state %s: %s", state, self.enum_warning)
         self._changed()
 
     def _changed(self):
@@ -327,11 +454,50 @@ class WiredStack:
             net = {**self.usbnet.status(), "up": self.carrier,
                    "leased": bool(lease.get("client_ip")),
                    "client_mac": lease.get("client_mac")}
-        return {"gadget": self.spec.summary(), "udc": udc,
-                "udc_state": gadget_mod.udc_attr(udc, "state", self.sysfs),
-                "speed": gadget_mod.udc_attr(udc, "current_speed", self.sysfs),
-                "udc_max_speed": gadget_mod.udc_attr(udc, "maximum_speed", self.sysfs),
-                "net": net}
+            net["warning"] = self._net_warning(net)
+        state = gadget_mod.udc_attr(udc, "state", self.sysfs)
+        speed = gadget_mod.udc_attr(udc, "current_speed", self.sysfs)
+        max_speed = gadget_mod.udc_attr(udc, "maximum_speed", self.sysfs)
+        speed_warning = (gadget_mod.slow_link_warning(speed, self.spec.speed, max_speed)
+                         if state == "configured" else None)
+        return {"gadget": self.spec.summary(), "udc": udc, "udc_state": state, "speed": speed,
+                "udc_max_speed": max_speed, "speed_warning": speed_warning,
+                "enumeration": {"reconnects": self.reconnects, "hint": self.enum_hint,
+                                "warning": self.enum_warning},
+                "net": net,
+                "warnings": [w for w in (self.enum_hint, self.enum_warning, speed_warning,
+                                         net and net["warning"]) if w]}
+
+    def _dhcp_quiet(self) -> bool:
+        """The link has been up DHCP_QUIET, nothing is leased and not one DHCP request came
+        (what a firewall rejecting them looks like)."""
+        since, leases = self.carrier_since, self.leases  # other threads may clear them
+        return (self.carrier and since is not None and leases is not None
+                and not leases.lease()["client_ip"]
+                and leases.requests == self.requests_at_carrier
+                and self.clock() - since >= DHCP_QUIET)
+
+    def _net_warning(self, net: dict) -> str | None:
+        """The firewall couldn't be opened, or no DHCP request arrives (_dhcp_quiet)."""
+        fw = net["firewall"]
+        ifname = net["ifname"]
+        if fw.get("error"):
+            return (f"Couldn't open {ifname} in the Deck's firewall, so the computer may "
+                    f"get no address: {fw['error']}")
+        if not self._dhcp_quiet():
+            return None
+        text = f"The computer's link is up, but no DHCP request arrived in {DHCP_QUIET:.0f} s."
+        if fw.get("reopened"):
+            return (text + f" {ifname} had left the Deck's trusted firewall zone (a firewall "
+                    "reload?); deckwire put it back. Replug the cable if the computer doesn't "
+                    "ask again.")
+        if fw.get("zone") == "trusted":
+            return (text + f" {ifname} is in the Deck's trusted firewall zone: check that the "
+                    "computer's network service for this link uses DHCP, or other firewall "
+                    "rules (`sudo nft list ruleset`).")
+        return (text + " A firewall on the Deck may be rejecting it (`sudo nft list ruleset` "
+                "shows the rules), or the computer's network service for this link doesn't "
+                "use DHCP.")
 
     def write_state(self):
         """Called from several threads (the USB loop, the DHCP server, the daemon): one at a
@@ -348,8 +514,15 @@ class WiredStack:
                     json.dump({**status, "pid": os.getpid(), "written": time.time()}, f)
                 os.replace(tmp, self.state_file)
                 self.wrote_state = True
+                self.written_status = status
             except OSError as e:
                 log.debug("couldn't write %s: %s", self.state_file, e)
+
+    def refresh_state(self):
+        """Write the state file if status() changed since the last write: some of it changes
+        with time alone (the DHCP warning), with no event to write it."""
+        if self.status() != self.written_status:
+            self.write_state()
 
 
 def read_state(state_file: str | None = None) -> dict | None:

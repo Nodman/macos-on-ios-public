@@ -70,9 +70,10 @@ def pytest_collection_modifyitems(config, items):
 def _real_run_dir(monkeypatch):
     """The suite's top conftest points the plugin's /run files at a temp dir for in-process
     unit tests; here the plugin runs for real, so put them back."""
-    from sdcd import wired
+    from sdcd import firewall, wired
     monkeypatch.setattr(wired, "OWNER_FILE", os.path.join(wired.STATE_DIR, "owner.json"))
     monkeypatch.setattr(wired, "STATE_FILE", os.path.join(wired.STATE_DIR, "link.json"))
+    monkeypatch.setattr(firewall, "RECORD_FILE", os.path.join(wired.STATE_DIR, "firewall.json"))
 
 
 @pytest.fixture(autouse=True)

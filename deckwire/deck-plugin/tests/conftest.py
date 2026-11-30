@@ -29,9 +29,10 @@ def _time_limit(request):
 @pytest.fixture(autouse=True)
 def _no_real_run_dir(tmp_path, monkeypatch):
     """No test may claim or write the real /run/deckwire files."""
-    from sdcd import wired
+    from sdcd import firewall, wired
     monkeypatch.setattr(wired, "OWNER_FILE", str(tmp_path / "default-run/owner.json"))
     monkeypatch.setattr(wired, "STATE_FILE", str(tmp_path / "default-run/link.json"))
+    monkeypatch.setattr(firewall, "RECORD_FILE", str(tmp_path / "default-run/firewall.json"))
 
 
 @pytest.fixture

@@ -160,7 +160,7 @@ def assert_clean():
         leftovers.append("configfs gadget")
     if os.path.exists(NM_CONF):
         leftovers.append(NM_CONF)
-    for name in ("owner.json", "link.json"):
+    for name in ("owner.json", "link.json", "firewall.json"):
         if os.path.exists(os.path.join(RUN_DIR, name)):
             leftovers.append(os.path.join(RUN_DIR, name))
     addrs = sh("ip", "-br", "addr", check=False).stdout
@@ -169,6 +169,12 @@ def assert_clean():
     if glob.glob("/dev/hidg*") and not os.path.exists(os.path.join(CONFIGFS, "deckwire_it_deck")):
         leftovers.append("hidg nodes: " + " ".join(glob.glob("/dev/hidg*")))
     assert not leftovers, f"left behind: {leftovers}"
+
+
+def firewall_zone(ifname: str) -> str | None:
+    """The firewalld zone `ifname` is bound to (runtime), None if none."""
+    out = sh("firewall-cmd", f"--get-zone-of-interface={ifname}", check=False).stdout.strip()
+    return None if out == "no zone" else out
 
 
 # ---- the host side: what the USB host stack enumerated ---------------------------------

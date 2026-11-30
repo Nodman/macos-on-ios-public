@@ -29,6 +29,8 @@ AMDSETUP_SIZE = 1474  # 4 attribute bytes + data
 DRD_OFFSETS = {"F7G0114": 224}
 BIOS_VERSION = Path("/sys/class/dmi/id/bios_version")
 UDC = Path("/sys/class/udc")
+BACKUP_NAME = "AmdSetup.original"
+FALLBACK_BACKUP_DIR = "/var/lib/deckwire"  # not on a Deck (no /home/deck)
 
 FS_IOC_GETFLAGS, FS_IOC_SETFLAGS, FS_IMMUTABLE_FL = 0x80086601, 0x40086602, 0x10
 
@@ -70,6 +72,16 @@ def drd_status() -> dict:
             "configured": bool(found[0][found[1]]) if found else None}
 
 
+def default_backup_dir() -> str:
+    """Where the AmdSetup backup goes when no dir is given: the plugin's Decky settings dir
+    (what the plugin passes too, so both use one copy). /home survives reboots and updates."""
+    user = os.environ.get("SUDO_USER")
+    for home in (os.path.expanduser(f"~{user}") if user and user != "root" else None, "/home/deck"):
+        if home and os.path.isdir(home):
+            return os.path.join(home, "homebrew", "settings", "deckwire")
+    return FALLBACK_BACKUP_DIR
+
+
 def set_drd(enabled: bool, backup_dir: str) -> dict:
     """Set the DRD byte for the next boot. Keeps a copy of the original variable in backup_dir."""
     found = _drd_byte()
@@ -77,7 +89,7 @@ def set_drd(enabled: bool, backup_dir: str) -> dict:
         raise RuntimeError(f"switching USB mode isn't supported on BIOS {bios_version() or 'unknown'}")
     data, index = found
     os.makedirs(backup_dir, exist_ok=True)
-    backup = os.path.join(backup_dir, "AmdSetup.original")
+    backup = os.path.join(backup_dir, BACKUP_NAME)
     if not os.path.exists(backup):
         shutil.copyfile(AMDSETUP, backup)
     new = bytearray(data)
@@ -99,7 +111,7 @@ def set_drd(enabled: bool, backup_dir: str) -> dict:
     status = drd_status()
     if status["configured"] != enabled:
         raise RuntimeError("the firmware didn't keep the change")
-    return status
+    return {**status, "backup": backup}
 
 
 # ---- the DualSense function ------------------------------------------------

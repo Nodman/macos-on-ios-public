@@ -5,6 +5,7 @@
                      [--identity sony|neutral] [--net | --no-net] [--grab] [--pad-mode MODE]
   deckwire-gadget down
   deckwire-gadget status [--json]
+  deckwire-gadget usb-mode [status|on|off]
 
 `up` builds and binds the gadget (and with --net, the default, gives the USB network
 interface its address and serves DHCP to the Mac), then stays in the foreground until
@@ -15,7 +16,8 @@ the Deck controller drives the DualSense and mouse functions while a computer is
 (hold ⋯ for 2 seconds to stop, as in the plugin).
 
 `down` stops a running `up` and removes whatever is left (gadget, network config), and
-gives the controller back to Steam. `status` prints the link state.
+gives the controller back to Steam. `status` prints the link state. `usb-mode` shows or
+sets USB device mode (BIOS USB Dual Role Device) for the next boot, as the plugin's switch.
 
 Exit codes: 0 ok, 1 failed, 2 bad arguments.
 """
@@ -58,7 +60,7 @@ def parse_args(argv):
     up.add_argument("--functions", type=_functions, default=DEFAULT_OPTIONS["usb_functions"],
                     help="any of ncm,dualsense,mousekbd (default: all three)")
     up.add_argument("--speed", choices=tuple(gadget_mod.SPEEDS), default=gadget_mod.DEFAULT_SPEED,
-                    help="max_speed of the gadget (default: %(default)s; SuperSpeed on the Deck is unverified)")
+                    help="max_speed of the gadget (default: %(default)s)")
     up.add_argument("--identity", choices=gadget_mod.IDENTITIES, default=gadget_mod.DEFAULT_IDENTITY,
                     help="sony: the DualSense's VID/PID (as Deck as Controller); "
                          "neutral: 1d6b:0104 (default: %(default)s)")
@@ -75,6 +77,10 @@ def parse_args(argv):
     sub.add_parser("down", help="stop `up` and remove the gadget and its network setup")
     st = sub.add_parser("status", help="show the gadget and link state")
     st.add_argument("--json", action="store_true", help="print JSON")
+    um = sub.add_parser("usb-mode", help="show or set USB device mode for the next boot")
+    um.add_argument("action", nargs="?", choices=("status", "on", "off"), default="status")
+    um.add_argument("--backup-dir", help="where the original AmdSetup variable is kept "
+                                         "(default: the plugin's Decky settings dir)")
     return p.parse_args(argv)
 
 
@@ -190,7 +196,8 @@ def cmd_down(_args) -> int:
 
 
 def link_status() -> dict:
-    """What sysfs says now, plus what the running owner last wrote (the DHCP lease)."""
+    """What sysfs says now, plus what the running owner last wrote (the DHCP lease, the
+    firewall, the enumeration watch)."""
     g = gadget_mod.Gadget()
     udc = g.bound_udc() if g.exists() else ""
     state = wired.read_state() or {}
@@ -203,15 +210,22 @@ def link_status() -> dict:
                 net = {**net, "up": f.read().strip() == "1"}
         except OSError:
             net = {**net, "up": False}
+    udc_state = gadget_mod.udc_attr(udc, "state")
+    speed = gadget_mod.udc_attr(udc, "current_speed")
+    max_speed = _read(os.path.join(g.root, "max_speed")) if g.exists() else None
+    udc_max_speed = gadget_mod.udc_attr(gadget_mod.udc_name(), "maximum_speed")
+    speed_warning = (gadget_mod.slow_link_warning(speed, max_speed, udc_max_speed)
+                     if udc_state == "configured" else None)
+    enum = (state.get("enumeration") or {}) if alive else {}
     return {"gadget": g.exists(), "functions": g.linked_functions(), "udc": udc or None,
-            "udc_state": gadget_mod.udc_attr(udc, "state"),
-            "speed": gadget_mod.udc_attr(udc, "current_speed"),
-            "max_speed": _read(os.path.join(g.root, "max_speed")) if g.exists() else None,
-            "udc_max_speed": gadget_mod.udc_attr(gadget_mod.udc_name(), "maximum_speed"),
+            "udc_state": udc_state, "speed": speed, "max_speed": max_speed,
+            "udc_max_speed": udc_max_speed, "speed_warning": speed_warning,
             "ncm_ifname": g.ncm_ifname() if g.exists() else None,
             "net": net, "owner_pid": owner["pid"] if owner else None,
             "owner": owner.get("who") if owner else None,
-            "usb_mode": gadget_mod.udc_name() is not None}
+            "usb_mode": gadget_mod.udc_name() is not None,
+            "warnings": [w for w in (enum.get("hint"), enum.get("warning"), speed_warning,
+                                     net and net.get("warning")) if w]}
 
 
 def _read(path: str) -> str | None:
@@ -228,7 +242,8 @@ def cmd_status(args) -> int:
         print(json.dumps(s, indent=2))
         return 0
     if not s["usb_mode"]:
-        print("USB mode: off (no USB device controller; set USB Dual Role Device to DRD)")
+        print(f"USB mode: off (no USB device controller). Turn it on with "
+              f"`{wired.USB_MODE_ON_COMMAND}`, then restart the Deck.")
     if not s["gadget"]:
         print("gadget: not present")
         return 0
@@ -241,15 +256,48 @@ def cmd_status(args) -> int:
         print(f"network: {net.get('ifname')} {'up' if net.get('up') else 'down'}; "
               f"Deck {net.get('deck_ip')}, Mac {net.get('mac_ip')} "
               f"({'leased to ' + net['client_mac'] if net.get('leased') else 'not leased yet'})")
+        fw = net.get("firewall") or {}
+        if fw.get("firewalld") == "running":
+            print(f"firewall: {net.get('ifname')} in zone {fw.get('zone') or 'none'}"
+                  f"{' (opened by deckwire)' if fw.get('opened') else ''}"
+                  f"{'; error: ' + fw['error'] if fw.get('error') else ''}")
+        elif fw.get("firewalld"):
+            print(f"firewall: firewalld {fw['firewalld']}")
     elif s["ncm_ifname"]:
         print(f"network: {s['ncm_ifname']} (not configured by deckwire)")
+    for warning in s["warnings"]:
+        print(f"WARNING: {warning}")
+    return 0
+
+
+def cmd_usb_mode(args) -> int:
+    from sdcd import usb
+    if args.action == "status":
+        status = usb.drd_status()
+    elif os.geteuid() != 0:
+        print("deckwire-gadget: run as root (sudo)", file=sys.stderr)
+        return 1
+    else:
+        try:
+            status = usb.set_drd(args.action == "on", args.backup_dir or usb.default_backup_dir())
+        except (RuntimeError, OSError) as e:
+            print(f"deckwire-gadget: {e}", file=sys.stderr)
+            return 1
+    configured = {True: "on", False: "off", None: "unknown"}[status["configured"]]
+    print(f"USB mode now: {'on' if status['active'] else 'off'}; at the next boot: {configured} "
+          f"(BIOS {status['bios'] or 'unknown'})")
+    if status.get("backup"):
+        print(f"original AmdSetup variable kept in {status['backup']}")
+    if status["configured"] is not None and status["configured"] != status["active"]:
+        print("Restart the Deck to apply.")
     return 0
 
 
 def main(argv=None) -> int:
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(name)s: %(message)s")
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    return {"up": cmd_up, "down": cmd_down, "status": cmd_status}[args.command](args)
+    return {"up": cmd_up, "down": cmd_down, "status": cmd_status,
+            "usb-mode": cmd_usb_mode}[args.command](args)
 
 
 if __name__ == "__main__":

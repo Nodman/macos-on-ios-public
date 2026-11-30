@@ -11,7 +11,7 @@ and also checks the arrival interface of every packet (IP_PKTINFO).
 Lease rules:
 - One lease. The first client to ask gets it; another client is ignored (DISCOVER) or
   refused (NAK) while that lease is held, until it expires, is released, or the link
-  comes up again (reset(), called on every cable connect).
+  goes down (reset(), called on every cable disconnect).
 - An OFFER reserves the address for OFFER_HOLD seconds.
 - REQUEST with another server's identifier: the client picked someone else; stay quiet.
 - INIT-REBOOT / RENEW / REBIND for an address that isn't the client's: NAK, so a Mac that
@@ -163,6 +163,7 @@ class LeaseServer:
         self.netmask = str(network.netmask)
         self.lease_seconds = lease_seconds
         self.ifindex = ifindex
+        self.requests = 0  # DHCP requests received on the interface: are any arriving at all?
         self.reset()
 
     def reset(self):
@@ -192,6 +193,7 @@ class LeaseServer:
         p = parse(data)
         if p is None or p.op != BOOTREQUEST or p.htype != HTYPE_ETHER or p.hlen != 6:
             return []
+        self.requests += 1
         if p.giaddr != ZERO:
             return []  # relayed: never on a point-to-point USB link
         kind = p.message_type
@@ -318,4 +320,7 @@ class DhcpService:
                 except OSError as e:
                     log.warning("DHCP send to %s failed: %s", reply.address, e)
             if self.on_change and self.server.lease_key() != before:
-                self.on_change()
+                try:
+                    self.on_change()
+                except Exception:
+                    log.exception("DHCP lease change handler failed; still serving")

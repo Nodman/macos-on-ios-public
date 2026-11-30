@@ -19,9 +19,10 @@ BOOTSTRAP="archlinux-bootstrap-${ARCHIVE_DATE}-x86_64.tar.zst"
 BOOTSTRAP_URL="https://archive.archlinux.org/iso/${ARCHIVE_DATE}/${BOOTSTRAP}"
 BOOTSTRAP_SHA256="655bc99849b80859173fa39338a6c910185e952173f6a1a61526cfa34ab8339c"
 REPO_URL="https://archive.archlinux.org/repos/${ARCHIVE_DATE//.//}/\$repo/os/\$arch"
-# base: systemd, iproute2, util-linux, ... ; the rest is what the tests drive or read
+# base: systemd, iproute2, util-linux, ... ; the rest is what the tests drive or read.
+# firewalld (with nftables) as on SteamOS: not enabled at boot, the firewall tests start it.
 PACKAGES=(base linux mkinitcpio python python-pytest python-dbus python-gobject
-          networkmanager dhcpcd usbutils iputils iproute2 kmod procps-ng)
+          networkmanager dhcpcd usbutils iputils iproute2 kmod procps-ng firewalld)
 IMAGE_SIZE="2G"
 
 out="${1:?usage: build-rootfs.sh OUT_DIR}"
@@ -71,7 +72,7 @@ chroot "$root" /bin/bash -euc '
 	pacman-key --init >/dev/null
 	pacman-key --populate archlinux >/dev/null
 	pacman -Sy --noconfirm --needed '"${PACKAGES[*]}"' >/dev/null
-	pacman -Q linux python systemd networkmanager dhcpcd python-pytest
+	pacman -Q linux python systemd networkmanager dhcpcd python-pytest firewalld
 '
 
 # ---- configure the guest ------------------------------------------------------------------
@@ -105,6 +106,7 @@ systemd-machine-id-setup --root="$root" >/dev/null 2>&1 || true
 mkdir -p "$root/etc/systemd/system-preset"
 printf '%s\n' "disable systemd-networkd.service" "disable systemd-networkd.socket" \
 	"disable systemd-networkd-varlink.socket" "disable systemd-resolved.service" \
+	"disable firewalld.service" \
 	"enable NetworkManager.service" "enable deckwire-it.service" \
 	> "$root/etc/systemd/system-preset/10-deckwire-it.preset"
 rm -rf "$root/var/cache/pacman/pkg/"* "$root/etc/resolv.conf"

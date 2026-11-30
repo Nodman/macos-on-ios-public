@@ -44,6 +44,7 @@ def test_usbnet_up_and_down(tmp_path):
         ("ip", "addr", "flush", "dev", "usb0"),
         ("ip", "addr", "add", "10.77.90.1/30", "dev", "usb0"),
         ("ip", "link", "set", "usb0", "up"),
+        ("firewall-cmd", "--state"),  # no firewalld here: nothing more
     ]
     assert n.carrier() is False
     (sysfs / "class/net/usb0/carrier").write_text("1\n")
@@ -109,9 +110,9 @@ def stack_env(tmp_path):
     run = Runner()
     nm_dir = str(tmp_path / "nm")
 
-    def make(functions="ncm,dualsense,mousekbd", use_net=True):
+    def make(functions="ncm,dualsense,mousekbd", use_net=True, commands=None):
         spec = g.build_spec(functions, "super-speed-plus", "sony", EDGE, "SERIAL", "FVAA1")
-        usbnet = net.UsbNet(spec.dev_mac, run=run, sysfs=sysfs, nm_conf_dir=nm_dir)
+        usbnet = net.UsbNet(spec.dev_mac, run=commands or run, sysfs=sysfs, nm_conf_dir=nm_dir)
         changes = []
         stack = wired.WiredStack(spec, net=use_net, gadget=gadget, usbnet=usbnet,
                                  state_file=str(tmp_path / "run/link.json"), sysfs=sysfs,
@@ -205,10 +206,17 @@ def test_stack_link_up_down_resets_lease(stack_env):
     set_udc(sysfs, "current_speed", "high-speed")
     stack.poll()
     assert changes == [1]
-    assert leases.owner is None  # new connection: the lease starts over
+    # kept on link up: a fast client may already hold it (INIT-REBOOT before this poll)
+    assert leases.owner == b"\x0a" * 6
     status = stack.status()
     assert status["net"]["up"] is True and status["speed"] == "high-speed"
     assert stack.host_connected()
+    with open(os.path.join(sysfs, "class/net/usb0/carrier"), "w") as f:
+        f.write("0\n")
+    stack.poll()
+    assert changes == [1, 1]
+    assert leases.owner is None  # link down: the next connection starts over
+    assert stack.status()["net"]["up"] is False
 
 
 def test_stack_stop_cleans_everything(stack_env):

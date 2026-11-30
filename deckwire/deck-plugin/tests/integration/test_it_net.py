@@ -9,6 +9,8 @@ macOS's own client can't be tested here.
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import time
 
@@ -300,3 +302,88 @@ def test_control_without_deckwire_networkmanager_takes_the_interface(nm_rule_ove
         up.wait_started()
         assert kit.wait_for(lambda: nm_state("usb0") not in (None, "unmanaged"), 15), nm_state("usb0")
         kit.save("nm-control.txt", kit.sh("nmcli", "device", "show", "usb0", check=False).stdout)
+
+
+# ---- firewalld, as on SteamOS (product item 2) ---------------------------------------------
+# Found on the Deck: firewalld's default zone rejects what it doesn't allow (the input chain
+# ends in `reject with icmpx admin-prohibited`), DHCP server traffic included, so the Mac got
+# no address. `up` must put usb0 in the trusted zone and take it out again.
+
+@pytest.fixture
+def firewalld():
+    """firewalld started for one test (the image has it, not enabled at boot)."""
+    assert shutil.which("firewall-cmd"), \
+        "firewalld is missing from the VM image (build-rootfs.sh installs it)"
+    kit.sh("systemctl", "start", "firewalld")
+    try:
+        assert kit.wait_for(lambda: kit.sh("firewall-cmd", "--state", check=False)
+                            .stdout.strip() == "running", 60), "firewalld didn't start"
+        kit.save("firewalld-ruleset.txt", kit.sh("nft", "list", "ruleset", check=False).stdout)
+        default = kit.sh("firewall-cmd", "--get-default-zone").stdout.strip()
+        services = kit.sh("firewall-cmd", f"--zone={default}", "--list-services").stdout
+        assert "dhcp" not in services.split(), f"zone {default} allows DHCP: no test"
+        yield
+    finally:
+        kit.sh("systemctl", "stop", "firewalld", check=False)
+
+
+def test_firewalld_up_opens_the_interface_and_dhcp_works(firewalld, link):
+    assert kit.firewall_zone("usb0") == "trusted"
+    fw = link["status"]["net"]["firewall"]
+    assert fw == {"firewalld": "running", "zone": "trusted", "opened": True, "error": None}, fw
+    assert "firewall.json" in os.listdir(kit.RUN_DIR)
+    client = Dhcpcd(link, link["if"])
+    try:
+        assert client.leased(), client.output()
+        kit.ns("mac", "ping", "-c", "2", "-W", "2", "10.77.90.1")
+    finally:
+        client.stop()
+    assert link["up"].stop() == 0
+    assert kit.firewall_zone("usb0") is None  # undone, also with usb0 gone
+
+
+def test_firewalld_control_rejects_dhcp_then_deckwire_puts_usb0_back(firewalld, link):
+    """The control for the test above: usb0 taken out of the trusted zone again (as on the
+    Deck before the fix; a `firewall-cmd --reload` can do the same). No lease. After
+    DHCP_QUIET without a request deckwire checks the zone, puts usb0 back and says so in
+    the warning, and a client gets its lease again."""
+    kit.sh("firewall-cmd", "--zone=trusted", "--remove-interface=usb0")
+    assert kit.firewall_zone("usb0") is None
+    up = link["up"]
+    client = Dhcpcd(link, link["if"])
+    try:
+        assert not client.leased(timeout=10), "the firewall let DHCP through: control failed"
+    finally:
+        client.stop()
+    hint = "had left the Deck's trusted firewall zone"
+    try:
+        assert kit.wait_for(lambda: any(hint in w for line in up.poll_lines()
+                                        for w in line.get("warnings", [])), 40), up.lines[-1]
+        assert kit.firewall_zone("usb0") == "trusted"
+        assert "opening it again" in up.stderr()
+        warnings = kit.status()["warnings"]
+        assert any(hint in w for w in warnings), warnings
+    finally:
+        kit.save("firewalld-control-up.log", up.stderr())
+    client = Dhcpcd(link, link["if"])
+    try:
+        assert client.leased(), client.output()
+    finally:
+        client.stop()
+
+
+def test_firewalld_down_restores_the_zone_after_a_killed_up(firewalld):
+    """A zone the interface had before comes back, also when `up` was killed and `down`
+    cleans up after it."""
+    kit.sh("firewall-cmd", "--zone=home", "--change-interface=usb0")
+    try:
+        with kit.Up("--functions", "ncm", "--identity", "neutral") as up:
+            up.wait_started()
+            assert kit.firewall_zone("usb0") == "trusted"
+            up.stop(signal.SIGKILL)
+        assert kit.firewall_zone("usb0") == "trusted"  # nobody cleaned up yet
+        assert kit.cli("down").returncode == 0
+        assert kit.firewall_zone("usb0") == "home"
+        assert not os.path.exists(os.path.join(kit.RUN_DIR, "firewall.json"))
+    finally:
+        kit.sh("firewall-cmd", "--zone=home", "--remove-interface=usb0", check=False)

@@ -51,6 +51,8 @@ type WiredStatus = {
     udc_state: string | null;
     speed: string | null;
     udc_max_speed: string | null;
+    // set when the link is USB 2 or slower although USB 3 was asked for (a USB 2 only cable)
+    speed_warning?: string | null;
     net: {
         ifname: string | null;
         up: boolean;
@@ -58,7 +60,11 @@ type WiredStatus = {
         mac_ip: string;
         leased: boolean;
         client_mac: string | null;
+        firewall?: { firewalld: string | null; zone: string | null; opened: boolean; error: string | null };
+        warning?: string | null;
     } | null;
+    // every problem above in one list, for display
+    warnings?: string[];
 };
 
 type PadMode = "touchpad" | "mouse";
@@ -376,6 +382,11 @@ function CableStatusRows({ s }: { s: State }) {
             <PanelSectionRow>
                 <Field label="USB link" description={link} />
             </PanelSectionRow>
+            {(w.warnings ?? []).map((text) => (
+                <PanelSectionRow key={text}>
+                    <Field label="⚠ Check" description={text} />
+                </PanelSectionRow>
+            ))}
             {net && (
                 <>
                     <PanelSectionRow>
@@ -450,7 +461,7 @@ function CableOptionRows({
                     layout="below"
                     description={
                         later ??
-                        "The fastest the Deck asks for. Whether it reaches USB 3 speed as a device is untested; the link above shows what it got."
+                        "The fastest the Deck asks for. The Deck reaches 5 and 10 Gbit/s with a USB 3 cable; the link above shows what it got."
                     }
                     disabled={busy}
                     rgOptions={SPEEDS}

@@ -188,3 +188,94 @@ def test_up_grab_real_signal_gives_controller_back(spawn, sig):
     assert os.listdir(os.path.join(root, "config/usb_gadget")) == []
     assert not os.path.exists(os.path.join(root, "nm/90-deckwire-usb.conf"))
     assert not os.path.exists(os.path.join(root, "run/owner.json"))
+
+
+# ---- `status` text and `usb-mode` ------------------------------------------------------------
+
+def status_dict(**over):
+    s = {"gadget": True, "functions": ["ncm"], "udc": "dwc3.1.auto", "udc_state": "configured",
+         "speed": "high-speed", "max_speed": "super-speed-plus", "udc_max_speed": "super-speed-plus",
+         "speed_warning": "The cable link is high-speed ...", "ncm_ifname": "usb0",
+         "net": {"ifname": "usb0", "up": True, "deck_ip": "10.77.90.1", "mac_ip": "10.77.90.2",
+                 "leased": False, "firewall": {"firewalld": "running", "zone": "trusted",
+                                               "opened": True, "error": None}},
+         "owner_pid": 1, "owner": "deckwire-gadget", "usb_mode": True,
+         "warnings": ["The cable link is high-speed ..."]}
+    return {**s, **over}
+
+
+def test_status_prints_the_firewall_and_warnings(cli, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "link_status", status_dict)
+    assert cli.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "firewall: usb0 in zone trusted (opened by deckwire)" in out
+    assert "WARNING: The cable link is high-speed ..." in out
+
+
+def test_status_names_the_usb_mode_command(cli, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "link_status", lambda: status_dict(usb_mode=False, gadget=False))
+    cli.main(["status"])
+    out = capsys.readouterr().out
+    assert "usb-mode on" in out and "restart" in out
+
+
+def test_link_status_warns_about_a_usb2_link(cli, monkeypatch):
+    """`status` reads sysfs itself (another process may own the cable)."""
+    class G:
+        root = "/nonexistent"
+
+        def exists(self):
+            return True
+
+        def bound_udc(self):
+            return "u"
+
+        def linked_functions(self):
+            return ["ncm"]
+
+        def ncm_ifname(self):
+            return None
+    attrs = {"state": "configured", "current_speed": "high-speed",
+             "maximum_speed": "super-speed-plus"}
+    monkeypatch.setattr(cli.gadget_mod, "Gadget", G)
+    monkeypatch.setattr(cli.gadget_mod, "udc_attr", lambda udc, name, *a: attrs.get(name))
+    monkeypatch.setattr(cli.gadget_mod, "udc_name", lambda *a: "u")
+    monkeypatch.setattr(cli, "_read", lambda path: "super-speed-plus")
+    s = cli.link_status()
+    assert "USB 2 only" in s["speed_warning"] and s["warnings"] == [s["speed_warning"]]
+    attrs["current_speed"] = "super-speed-plus"
+    assert cli.link_status()["speed_warning"] is None
+
+
+def test_usb_mode_parse(cli):
+    assert cli.parse_args(["usb-mode"]).action == "status"
+    assert cli.parse_args(["usb-mode", "on"]).action == "on"
+    with pytest.raises(SystemExit):
+        cli.parse_args(["usb-mode", "sideways"])
+
+
+def test_usb_mode_on_keeps_the_backup_where_a_reboot_does_not_delete_it(cli, monkeypatch, capsys):
+    from sdcd import usb
+    seen = []
+    monkeypatch.setattr(usb, "default_backup_dir", lambda: "/home/deck/homebrew/settings/deckwire")
+    monkeypatch.setattr(usb, "set_drd", lambda on, d: seen.append((on, d)) or {
+        "bios": "F7G0114", "active": False, "configured": True,
+        "backup": d + "/AmdSetup.original"})
+    assert cli.main(["usb-mode", "on"]) == 0
+    assert seen == [(True, "/home/deck/homebrew/settings/deckwire")]
+    out = capsys.readouterr().out
+    assert "at the next boot: on" in out and "Restart the Deck" in out
+    assert "/home/deck/homebrew/settings/deckwire/AmdSetup.original" in out
+
+
+def test_usb_mode_on_needs_root_and_a_known_bios(cli, monkeypatch, capsys):
+    from sdcd import usb
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    assert cli.main(["usb-mode", "on"]) == 1
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    def unknown(on, d):
+        raise RuntimeError("switching USB mode isn't supported on BIOS F7G0999")
+    monkeypatch.setattr(usb, "set_drd", unknown)
+    assert cli.main(["usb-mode", "on"]) == 1
+    assert "F7G0999" in capsys.readouterr().err

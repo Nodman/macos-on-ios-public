@@ -46,8 +46,8 @@ FUNCTION_PRESETS = {
 # max_speed value -> bcdUSB. The kernel rewrites bcdUSB in the device descriptor to
 # match the speed it actually connects at, so this is what we ask for, not a promise.
 SPEEDS = {"high-speed": 0x0200, "super-speed": 0x0300, "super-speed-plus": 0x0320}
-# Fastest first. Whether the Deck's dwc3 trains at SuperSpeed in device mode at all is
-# UNVERIFIED (one of the project's key open questions); current_speed in the status shows it.
+# Fastest first. The Deck's dwc3 trains at 5 and 10 Gbit/s in device mode (owner's Deck,
+# 30 Nov 2026, read on the Mac); current_speed in the status shows what a link got.
 DEFAULT_SPEED = "super-speed-plus"
 
 IDENTITIES = ("sony", "neutral")
@@ -255,6 +255,39 @@ def udc_attr(udc: str | None, name: str, sysfs: str = SYSFS) -> str | None:
             return f.read().strip()
     except OSError:
         return None
+
+
+# Link speeds slowest first, as the kernel names them (current_speed, maximum_speed, max_speed).
+SPEED_ORDER = ("low-speed", "full-speed", "high-speed", "super-speed", "super-speed-plus")
+SLOW_NAMES = {"low-speed": "USB 1 (1.5 Mbit/s)", "full-speed": "USB 1 (12 Mbit/s)",
+              "high-speed": "USB 2 (480 Mbit/s)"}
+
+
+def slow_link_warning(current: str | None, asked: str | None, controller: str | None) -> str | None:
+    """A warning when the link came up at USB 2 or slower although both the gadget and the
+    controller could go faster: almost always a USB 2 only cable."""
+    rank = {name: i for i, name in enumerate(SPEED_ORDER)}
+    usb3 = rank["super-speed"]
+    if (current not in rank or rank[current] >= usb3 or rank.get(asked, -1) < usb3
+            or rank.get(controller, -1) < usb3):
+        return None
+    return (f"The link is {SLOW_NAMES[current]}; the cable is probably USB 2 only. "
+            "A USB 3 cable gives 5 or 10 Gbit/s.")
+
+
+def soft_connect(udc: str, connect: bool, sysfs: str = SYSFS):
+    """Switch the port's pull-up on or off: off and on again looks like a replug to the host.
+    The gadget stays bound, so /dev/hidgN and the network interface are kept. Raises OSError."""
+    write_sysfs(os.path.join(sysfs, "class/udc", udc, "soft_connect"),
+                "connect" if connect else "disconnect")
+
+
+def write_sysfs(path: str, value: str):
+    fd = os.open(path, os.O_WRONLY | os.O_TRUNC)  # no O_CREAT: a missing attribute is an error
+    try:
+        os.write(fd, value.encode())
+    finally:
+        os.close(fd)
 
 
 class Gadget:

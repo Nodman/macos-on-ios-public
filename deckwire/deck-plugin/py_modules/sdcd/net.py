@@ -14,10 +14,14 @@ client on it. It's told to leave the interface alone twice: a runtime-only confi
 gadget is bound so the interface is unmanaged from the moment it appears, and
 `nmcli device set <if> managed no` once it exists. Both are best effort: without
 NetworkManager there's nothing to keep away.
+
+The interface is also opened in firewalld (firewall.py) once it is up, and closed in down().
 """
 import logging
 import os
 import subprocess
+
+from .firewall import Firewall
 
 log = logging.getLogger("sdcd.net")
 
@@ -44,12 +48,13 @@ def run_command(*args: str) -> tuple[int, str]:
 class UsbNet:
     def __init__(self, dev_mac: str, deck_ip: str = DECK_IP, mac_ip: str = MAC_IP,
                  prefix: int = PREFIX, run=run_command, sysfs: str = SYSFS,
-                 nm_conf_dir: str = NM_CONF_DIR):
+                 nm_conf_dir: str = NM_CONF_DIR, firewall: Firewall | None = None):
         self.dev_mac = dev_mac.lower()
         self.deck_ip, self.mac_ip, self.prefix = deck_ip, mac_ip, prefix
         self.run = run
         self.sysfs = sysfs
         self.nm_conf = os.path.join(nm_conf_dir, NM_CONF_NAME)
+        self.firewall = firewall or Firewall(run)
         self.ifname: str | None = None
 
     def nm_conf_text(self) -> str:
@@ -79,12 +84,14 @@ class UsbNet:
             if code:
                 raise RuntimeError(f"`{' '.join(args)}` failed: {out}")
         log.info("%s is %s/%s", ifname, self.deck_ip, self.prefix)
+        self.firewall.open(ifname)
 
     def down(self):
         """Undo prepare() and up(). Safe to call when they never ran."""
         if self.ifname and os.path.exists(os.path.join(self.sysfs, "class/net", self.ifname)):
             self.run("ip", "addr", "flush", "dev", self.ifname)
         self.ifname = None
+        self.firewall.close()
         if os.path.exists(self.nm_conf):
             try:
                 os.remove(self.nm_conf)
@@ -113,4 +120,5 @@ class UsbNet:
     def status(self) -> dict:
         return {"ifname": self.ifname, "carrier": self.carrier(),
                 "operstate": self._read("operstate"),
-                "deck_ip": self.deck_ip, "mac_ip": self.mac_ip, "prefix": self.prefix}
+                "deck_ip": self.deck_ip, "mac_ip": self.mac_ip, "prefix": self.prefix,
+                "firewall": dict(self.firewall.state)}

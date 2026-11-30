@@ -12,7 +12,7 @@ an Apple Silicon Mac: the Deck's port becomes one composite USB device with
 - the **DualSense** controller that Deck as Controller already presents;
 - a **mouse and keyboard** on one HID interface, with the **trackpads usable as a mouse**.
 
-**Nothing here has run on a Steam Deck or a Mac yet.** The gadget, its HID functions, the network
+**First run on the owner's Deck and Mac: 30 November 2026** (console mode, `bin/deckwire-gadget`). The link trained at 5 and 10 Gbit/s, the Mac got its address and the DualSense worked; see `../STATUS.md`, test 3. The firewall handling, the enumeration recovery, the warnings and the `usb-mode` command were written after that run and have **not** run on a Deck. The plugin has not been loaded in Decky. The gadget, its HID functions, the network
 link with real DHCP clients, NetworkManager and the controller grab have run against a **real Linux
 kernel** (7.2, USB loopback through `dummy_hcd`, see
 [Verified against a real kernel](#verified-against-a-real-kernel-dummy_hcd)), which is not a Deck and
@@ -88,9 +88,32 @@ in userspace. Function set, speed and identity are saved when changed and apply 
   `max_speed`. The plugin also writes a matching `bcdUSB`, but the kernel (composite.c) replaces it
   with what the link really is: on a SuperSpeed-capable controller (dwc3, dummy_hcd) the host sees
   0x0320 at SuperSpeed and 0x0210 at high speed (checked with dummy_hcd).
-  **Whether the Deck's dwc3 trains at SuperSpeed in device mode at all is unverified**, and it is one
-  of the project's key open questions. The status shows `current_speed` (what was negotiated) and
-  `maximum_speed` (what the controller claims) from `/sys/class/udc/<udc>/`.
+  **The Deck's dwc3 trains at SuperSpeed in device mode:** 5 and 10 Gbit/s on the owner's Deck
+  (30 November 2026, read on the Mac, with a 10 Gbit/s cable). The status shows `current_speed`
+  (what was negotiated) and `maximum_speed` (what the controller claims) from
+  `/sys/class/udc/<udc>/`.
+  **Slow link warning:** when the host has configured the gadget at `high-speed` or slower although
+  SuperSpeed or faster was asked for and the controller can do it, `speed_warning` says "The link is
+  USB 2 (480 Mbit/s); the cable is probably USB 2 only." Three of the owner's four USB-C cables
+  gave 480 Mbit/s. The panel and `deckwire-gadget status` show it.
+- **Enumeration watch** (found on the Deck: once in three tries the Mac never enumerated the gadget,
+  the UDC stayed in `default`, dwc3 logged "wait for SETUP phase timed out", only a replug helped).
+  While the gadget is bound, `poll()` reads the UDC state. If it stays `attached`, `powered` or
+  `default` (a host is there but hasn't addressed the gadget):
+  - after 3 s, `enumeration.hint` says to click Allow if the Mac asks "Allow accessory to
+    connect?" (gone once the state moves on; not a lasting warning);
+  - after 45 s the Deck writes `disconnect`, then `connect` to `/sys/class/udc/<udc>/soft_connect`
+    (1 s apart). The first wait is long so a reconnect doesn't withdraw that prompt while the user
+    reads it; a second reconnect follows 15 s later;
+  - then it stops and `enumeration.warning` asks for a replug.
+  If `connect` fails after `disconnect` worked, the port is off and a replug can't help: every poll
+  tries `connect` again and `enumeration.warning` says to turn the cable off and on in the plugin.
+  The count starts over once the state is `configured` or `not attached` for 5 s. `configured`,
+  `addressed` (a host that deconfigured the gadget, e.g. asleep), `suspended` and `not attached`
+  are never touched. Unbinding and rebinding the UDC is not used: it recreates `/dev/hidgN` and
+  `usb0`. **Not verified on the Deck, timings included** (what the Deck sees while macOS shows its
+  prompt is unknown); dummy_hcd can't test it (its soft-disconnect leaves the host unable to
+  enumerate again).
 - With `ncm` in the set the device descriptor says Miscellaneous / Common Class / IAD (0xEF/0x02/0x01),
   since NCM uses an interface association. Without it, class stays 0 as upstream.
 - `/dev/hidgN` for each HID function comes from the function's `dev` attribute (major:minor) via
@@ -166,14 +189,37 @@ scrolling, keys mapped to controller buttons.
   unmanaged (and without deckwire NetworkManager takes it). Caveat: a file in
   `/etc/NetworkManager/conf.d` that sets `unmanaged-devices=` with a plain `=` replaces deckwire's
   `+=` entry (`/etc` is read after `/run`); `nmcli device set … managed no` still applies then.
+- **Firewall** (`firewall.py`). Found on the Deck: SteamOS runs firewalld, whose input chain ends in
+  `reject with icmpx admin-prohibited`, so the Mac's DHCP DISCOVER never reached the server. Once
+  the address is set, deckwire runs `firewall-cmd --zone=trusted --change-interface=usb0` (runtime
+  only; the command checked on the Deck). The whole interface is trusted: it is a cable to the
+  user's own computer, and the stream needs more than DHCP. The earlier zone (or none) is written
+  to `/run/deckwire/firewall.json` first; `down`, stop, a failed start and `--restore` put it back
+  (`--change-interface` to the earlier zone, or `--remove-interface`), also after a crash. firewalld
+  keeps the binding by name while `usb0` is gone, so this works after the gadget is removed.
+  Without firewalld (not installed: exit 127; not running: exit 252) nothing is done. Any other
+  failure (a timeout, a D-Bus error) is an error, not "not running": the link still comes up,
+  `net.firewall.error` and `net.warning` say why, and on clean-up the record is kept for the next
+  try. Output is read from its last line, since warnings on stderr come first. A record left for
+  another interface is undone before a new one is written, never overwritten. If something else
+  moved the interface meanwhile, deckwire leaves it.
+- **No DHCP request** (`net.warning`): the link has been up for 20 s, nothing is leased and not one
+  DHCP request has reached the server. That is what a rejecting firewall looks like from the Deck.
+  At that moment deckwire checks the zone once per connection: `firewall-cmd --reload` drops
+  runtime bindings, so if `usb0` left the trusted zone it is put back, logged, and the warning says
+  so. The warning always names the firewall, and the Mac's network service settings when the zone
+  is fine. The daemon rewrites `link.json` on its 2 s tick when the status changed, so `status`
+  shows this time-based warning in plugin mode too.
 - DHCP server (`dhcp.py`): UDP 67 on the NCM interface only (`SO_BINDTODEVICE`, plus an `IP_PKTINFO`
   check per packet). One lease, 24 h, renewal at 12 h. It sends only the subnet mask and lease times:
   **no router and no DNS server**, so the Mac keeps its own internet connection. The first client gets
-  the lease; another is ignored or NAKed while it is held; a new cable connection (carrier up) starts
-  over. Requests for other addresses are NAKed so a Mac remembering an old address starts over
+  the lease; another is ignored or NAKed while it is held; the link going down (carrier lost) starts
+  over. Not on carrier up: the poll runs every 0.5 s, and a fast client's lease (INIT-REBOOT) could
+  be granted first and then erased. Requests for other addresses are NAKed so a Mac remembering an old address starts over
   immediately; requests naming another server are left alone.
 - Clean-up: on stop the DHCP server ends, then the gadget (and with it the interface and its
-  address) is removed, and only then is the NetworkManager file removed and NM reloaded, so NM never
+  address) is removed, and only then is the firewall zone put back and the NetworkManager file
+  removed and NM reloaded, so NM never
   sees a usb0 it may manage. Each process undoes only what it set up itself. Unplugging the cable keeps
   everything in place; the interface just loses carrier, and the next connect starts a new lease.
 
@@ -186,10 +232,20 @@ The daemon's state event carries `wired`:
             "identity": "sony", "vendor_id": "054c", "product_id": "0df2",
             "host_mac": "…", "dev_mac": "…"},
  "udc": "dwc3.1.auto", "udc_state": "configured",
- "speed": "high-speed", "udc_max_speed": "super-speed",
+ "speed": "high-speed", "udc_max_speed": "super-speed-plus",
+ "speed_warning": "The link is USB 2 (480 Mbit/s); the cable is probably USB 2 only. …",
+ "enumeration": {"reconnects": 0, "hint": null, "warning": null},
  "net": {"ifname": "usb0", "up": true, "deck_ip": "10.77.90.1", "mac_ip": "10.77.90.2",
-         "prefix": 30, "carrier": true, "operstate": "up", "leased": true, "client_mac": "…"}}
+         "prefix": 30, "carrier": true, "operstate": "up", "leased": true, "client_mac": "…",
+         "firewall": {"firewalld": "running", "zone": "trusted", "opened": true, "error": null},
+         "warning": null},
+ "warnings": ["The link is USB 2 (480 Mbit/s); the cable is probably USB 2 only. …"]}
 ```
+
+- `warnings` collects `enumeration.hint`, `enumeration.warning`, `speed_warning` and `net.warning`; the panel shows
+  each one under **USB link**.
+- `net.firewall.firewalld` is `running`, `not running` or `not installed`; `opened` is true when
+  deckwire moved the interface (false when it already was trusted).
 
 plus `mouse_available`, `keyboard_leds` and `controller_wanted` (whether the controller is taken
 when a computer is attached; the panel's **Use as controller**). The same status (with the owner's pid) is written to
@@ -209,6 +265,7 @@ sudo bin/deckwire-gadget up [--functions ncm,dualsense,mousekbd] \
      [--net | --no-net] [--grab] [--pad-mode touchpad|mouse] [--profile dualsense|dualsense_edge]
 sudo bin/deckwire-gadget status [--json]
 sudo bin/deckwire-gadget down
+sudo bin/deckwire-gadget usb-mode [status|on|off] [--backup-dir DIR]
 ```
 
 - `up` builds and binds the gadget, preloads the DualSense's feature reports, and with `--net`
@@ -225,7 +282,13 @@ sudo bin/deckwire-gadget down
 - `down` stops the cable's owner (a running `up`, or the plugin's daemon), waits until it has
   **exited**, then gives the controller back to usbhid and removes anything a crashed owner left
   behind. If the owner doesn't stop within 10 s it leaves its gadget alone and exits 1.
-- `status` reads sysfs live, the owner and the lease from the files below.
+- `status` reads sysfs live, the owner, lease, firewall and enumeration watch from the files
+  below, and prints each warning on a `WARNING:` line.
+- `usb-mode on|off` is the plugin's USB mode switch from a console (Deck OLED BIOS F7G0114 only);
+  restart the Deck after it. The original `AmdSetup` variable is copied once, before the first
+  change, to the plugin's Decky settings dir (`~deck/homebrew/settings/deckwire/AmdSetup.original`,
+  the same place the plugin uses; `/var/lib/deckwire` where there is no `/home/deck`). It used to go
+  to `/tmp/deckwire`, which the needed restart deletes. `up` without USB mode names this command.
 
 Ownership: one process owns the cable at a time. It holds an exclusive `flock` on
 `/run/deckwire/owner.json.lock` for its lifetime (the kernel drops it when the process dies, however
@@ -286,7 +349,8 @@ Then on the Deck, in Gaming Mode (menu names from Decky Loader 3.x; **not verifi
 1. **⋯ → Decky (plug icon) → ⚙ Settings → General → Developer mode** on.
 2. **⚙ Settings → Developer → Install Plugin from ZIP File → Browse**, pick `deckwire.zip`, confirm.
 3. Turn on USB mode from the plugin (same switch as upstream: Deck OLED BIOS F7G0114 only; other BIOS
-   versions show the manual BIOS steps). The Deck restarts.
+   versions show the manual BIOS steps). The Deck restarts. From a console instead:
+   `sudo python3 ~/homebrew/plugins/deckwire/bin/deckwire-gadget usb-mode on`, then restart.
 4. Open deckwire, check the "Cable" options, turn on **Cable to the computer**, plug in the Mac.
 
 **Build it yourself instead:** on any machine with Node 22 and pnpm 11.0.8 (`package.json`'s
@@ -354,9 +418,15 @@ dmesg per test). What it showed:
   `deck_power_log.sh` runs and summarises (with a fake power-supply tree: the VM has no battery;
   it had the same `HOME` problem).
 
+**Added since, not yet run in CI:** three firewall tests (`test_firewalld_*` in `test_it_net.py`).
+The VM image now has firewalld (not enabled at boot); the tests start it, check that `up` puts
+`usb0` in the trusted zone and dhcpcd gets its lease, run the control (usb0 taken out again: no
+lease until deckwire notices after 20 s, puts usb0 back and says so in `status`; then a lease),
+and check that `down` after a killed `up` puts back the zone `usb0` had before.
+
 What dummy_hcd **cannot** tell us, still for the Deck and the Mac: the Deck's dwc3 controller in
-device mode (its endpoint and FIFO budget for this composite, SuperSpeed link training, cable and
-port behaviour, DRD switching); real throughput; macOS's USB, HID, game-controller and NCM/DHCP
+device mode (its endpoint and FIFO budget for this composite, cable and port behaviour, DRD
+switching; SuperSpeed training is now known to work on the Deck, see [The USB gadget](#the-usb-gadget)); real throughput; macOS's USB, HID, game-controller and NCM/DHCP
 stacks (does it accept the composite, the DualSense with extra interfaces, the mouse/keyboard under
 the Sony identity, the "Allow accessory" prompt); the real Deck controller's firmware (lizard mode,
 haptics, report timing); SteamOS's own NetworkManager configuration and its older kernel (6.16 /
@@ -419,7 +489,16 @@ which uses this CLI, `deck_snapshot.sh` and `nettest.py`; they are not repeated 
 
 **Network on the Mac** (`sudo bin/deckwire-gadget up`)
 
-- [ ] A new network service appears on the Mac and gets 10.77.90.2 by DHCP with no configuration.
+- [ ] A new network service appears on the Mac and gets 10.77.90.2 by DHCP with no configuration
+      and **without** the manual `firewall-cmd` command; `status` shows `firewall: usb0 in zone
+      trusted (opened by deckwire)`; after `down`, `sudo firewall-cmd --get-zone-of-interface=usb0`
+      says `no zone`.
+- [ ] With a USB 2 only cable: `status` and the panel show the slow link warning; with the USB 3
+      cable they don't.
+- [ ] If the Mac doesn't enumerate after `up` (UDC `default`): `status` shows the "Allow accessory"
+      hint after a few seconds; the log shows "reconnecting from the Deck" after 45 s, and either the
+      Mac enumerates or the replug message appears. Note what UDC state the Deck shows while macOS's
+      "Allow accessory to connect?" prompt is open.
 - [ ] The Mac's default route and DNS stay on Wi-Fi/Ethernet (`route get default`, `scutil --dns`).
 - [ ] NetworkManager on SteamOS leaves `usb0` alone (`nmcli device` shows it unmanaged; no "Wired
       connection").
@@ -453,6 +532,8 @@ which uses this CLI, `deck_snapshot.sh` and `nettest.py`; they are not repeated 
 - [ ] Unplug mid-session, stop from the panel, kill the daemon: the controller always returns to Steam.
 - [ ] Plugin reload after a crash (`--restore`) removes a leftover gadget and NM file.
 - [ ] Turning USB mode off and on from the plugin still works exactly as upstream.
+- [ ] `sudo bin/deckwire-gadget usb-mode on` from Konsole, restart: USB mode is on, and
+      `AmdSetup.original` is still in `~/homebrew/settings/deckwire` after the restart.
 
 ## Licence
 
