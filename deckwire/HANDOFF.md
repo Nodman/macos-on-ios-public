@@ -103,8 +103,9 @@ owner asked that every console workaround found in testing is added there at onc
 
 1. **Test 4, Deck half:** decode the Mac's streams on the Deck's own GPU driver (`phase0/README.md`).
    The owner reports (1 December, not measured by us) that PyroWave decoding already worked on this
-   Deck before, in their words "with steam own implementation"; which host and client that was is
-   not recorded, ask. So decoding as such is low risk. What this test still adds: streams from the
+   Deck before, with Steam's own game streaming, which they say got PyroWave in the SteamOS beta
+   channel. Not verified by us; which host sent that stream is not recorded. So decoding as such is
+   low risk. Not checked: whether Steam's streaming can send PyroWave from a Mac host. What this test still adds: streams from the
    Mac's Metal encoder, on the Deck's GPU driver.
 2. **`README.md` section C:** the patched host over Wi-Fi. Also check there whether the patched host
    accepts the Punktfunk client's mouse, keyboard and controller input.
