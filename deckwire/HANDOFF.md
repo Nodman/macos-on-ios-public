@@ -102,6 +102,10 @@ owner asked that every console workaround found in testing is added there at onc
 ## Next steps, in order
 
 1. **Test 4, Deck half:** decode the Mac's streams on the Deck's own GPU driver (`phase0/README.md`).
+   The owner reports (1 December, not measured by us) that PyroWave decoding already worked on this
+   Deck before, in their words "with steam own implementation"; which host and client that was is
+   not recorded, ask. So decoding as such is low risk. What this test still adds: streams from the
+   Mac's Metal encoder, on the Deck's GPU driver.
 2. **`README.md` section C:** the patched host over Wi-Fi. Also check there whether the patched host
    accepts the Punktfunk client's mouse, keyboard and controller input.
 3. **Decide the input split** (product item 9). Leading candidate, the owner's idea: Sony identity
