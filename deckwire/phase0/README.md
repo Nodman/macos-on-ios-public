@@ -295,8 +295,8 @@ should get **10.77.90.2**. The neutral identity is USB id `1d6b:0104`. Without `
 controls are not taken, which is right for enumeration and speed tests.
 
 **Mac side:** `phase0/test3-gadget/mac_usb_check.sh LABEL [--deck-ip 10.77.90.1] [--vid 0x1d6b]` records
-the USB entry and negotiated link speed (ioreg `USBSpeed`: 2 = high speed 480 Mbit/s, 3 =
-SuperSpeed 5 Gbit/s, 4 = SuperSpeed+ 10 Gbit/s), the HID interfaces (gamepad, mouse, keyboard),
+the USB entry and negotiated link speed (ioreg `UsbLinkSpeed` in bit/s, and `USBSpeed`: 3 = high speed 480 Mbit/s, 4 =
+SuperSpeed 5 Gbit/s, 5 = SuperSpeed+ 10 Gbit/s; the older `Device Speed` is one lower: 2, 3, 4), the HID interfaces (gamepad, mouse, keyboard),
 whether a new network interface appeared and what address and DHCP server it got, a ping, and the
 GameController framework's view (`gc_list`: vendor name, product category, DualSense or not).
 It changes nothing.
@@ -357,7 +357,7 @@ stay controller buttons by default). Hold ⋯ for 2 s to stop.
 | Question | PASS | FAIL |
 |---|---|---|
 | Combination accepted | Row 6: the Mac shows the DualSense in `gc_list` (and a game or Steam sees it), the network got 10.77.90.2, mouse and keyboard HID interfaces present | Controller missing or network missing; then run row 7 |
-| Link speed | Rows 2-3 report SuperSpeed (USBSpeed 3 or 4, `status` speed `super-speed[-plus]`) | Stays at high speed (480 Mbit/s): record it; this is plan problem 1 |
+| Link speed | Rows 2-3 report SuperSpeed (USBSpeed 4 or 5, `status` speed `super-speed[-plus]`) | Stays at high speed (480 Mbit/s): record it; this is plan problem 1 |
 | Throughput (video direction) | Mac to Deck UDP *frames* clean (under 0.1 % loss) at 300 Mbit/s or more: default-quality PyroWave at 90 Hz (147 Mbit/s) with 2x headroom | **Marginal**: clean at 150 but not 300. **Fail**: not clean at 150 |
 | Power | Recorded either way: "charges at N W" or "drains N %/h" | - |
 

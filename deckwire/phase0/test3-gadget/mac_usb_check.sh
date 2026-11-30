@@ -132,6 +132,9 @@ except ValueError:
 names_re = re.compile(r"deck|dualsense|wireless controller|gadget|deckwire|valve|sony", re.I)
 SPEEDS = {0: "low (1.5 Mbit/s)", 1: "full (12 Mbit/s)", 2: "high (480 Mbit/s, USB 2.0)",
           3: "SuperSpeed (5 Gbit/s)", 4: "SuperSpeed+ (10 Gbit/s)", 5: "SuperSpeed+ 2x2 (20 Gbit/s)"}
+USBSPEED_TO_DEVICE_SPEED = {2: 0, 1: 1, 3: 2, 4: 3, 5: 4, 6: 5}
+BPS_TO_DEVICE_SPEED = {1500000: 0, 12000000: 1, 480000000: 2, 5000000000: 3,
+                       10000000000: 4, 20000000000: 5}
 
 def load_plist(path):
     try:
@@ -158,12 +161,23 @@ for o in objs:
     if v != vid and not names_re.search("%s %s" % (name, vendor_name)):
         continue
     found_usb = True
-    spd = o.get("USBSpeed", o.get("Device Speed"))
+    # "Device Speed" counts from low = 0; "USBSpeed" is tIOUSBHostConnectionSpeed (high = 3).
+    bps = o.get("UsbLinkSpeed")
+    if "Device Speed" in o:
+        spd = o["Device Speed"]
+    elif "USBSpeed" in o:
+        spd = USBSPEED_TO_DEVICE_SPEED.get(o["USBSpeed"])
+    else:
+        spd = BPS_TO_DEVICE_SPEED.get(bps)
     print("  %s / %s  VID:PID %04x:%04x" % (name, vendor_name, v or 0, o.get("idProduct") or 0))
-    print("    USBSpeed: %s -> %s" % (spd, SPEEDS.get(spd, "?")))
+    print("    link: %s (Device Speed %s, USBSpeed %s, UsbLinkSpeed %s bit/s)" % (
+        SPEEDS.get(spd, "?"), o.get("Device Speed"), o.get("USBSpeed"), bps))
+    if bps and BPS_TO_DEVICE_SPEED.get(bps) not in (None, spd):
+        print("    WARNING: UsbLinkSpeed disagrees with the speed code; trust UsbLinkSpeed")
+        spd = BPS_TO_DEVICE_SPEED[bps]
     speeds.append(SPEEDS.get(spd, "unknown (%s)" % spd))
     for k in sorted(o):
-        if "speed" in k.lower() and k not in ("USBSpeed", "Device Speed"):
+        if "speed" in k.lower() and k not in ("USBSpeed", "Device Speed", "UsbLinkSpeed"):
             print("    %s: %s" % (k, o[k]))
     for k in ("locationID", "kUSBCurrentConfiguration", "bcdUSB", "UsbPowerSinkAllocation",
               "kUSBMaxPower", "USB Serial Number"):
