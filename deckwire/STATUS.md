@@ -132,6 +132,13 @@ So patches 10 and 11 have no CI run yet. Client is the stock Flatpak, started fr
     3.5 to 4.6 ms with WoW running (`submit_us` p50 3.6 to 4.8 ms, p99 6.8 ms). It fits the 11.1 ms
     frame but adds delay. Open: run it without the wait.
   - Deck-side decode time and presented fps at this rate: not read yet.
+- **Patch 14 (no CPU wait in the 4:4:4 conversion) runs: device-verified, gain smaller than hoped.**
+  Host `~/Applications/deckwire-14`, cable, 4:4:4 at 599 Mbit/s, loss 0.00%, sent 578 to 585 Mbit/s.
+  - `submit_us` p50 0.23 to 0.25 ms (patch 12: 3.6 to 4.8 ms). Conversion `cpu_us` about 0.2 ms.
+  - The delay moved to the GPU queue: `wait_us` p50 1.8 to 4.9 ms (patch 12: 0.6 ms), p99 7 to 9 ms.
+    Typical encode total about 2.3 to 5 ms against 4.3 to 5.4 ms before. Worst cases unchanged.
+  - `new_fps` 86 to 90 with WoW showing 90 fps. Lower values (46 to 81) early in the session went
+    away by themselves; taken as the game, not proven.
 - **Boot service installed and running: device-verified as "installs and starts"** (135e98c).
   `deckwire-cable` enabled and active, code root-owned in `/var/lib/deckwire/app`, flags in
   `/etc/deckwire/cable.env`, the manual unit stopped, link and lease back with no replug. **Not yet
