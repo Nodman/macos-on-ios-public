@@ -37,7 +37,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # HOME can be unset (a systemd unit, `env -i`, some sudo setups): fall back to the passwd entry
 user_home="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"
 if [ -n "${SUDO_USER:-}" ]; then user_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"; fi
-[ -n "$out_root" ] || out_root="$user_home/deckwire-phase0/test3"
+default_parent=""
+[ -n "$out_root" ] || { out_root="$user_home/deckwire-phase0/test3"; default_parent="$user_home/deckwire-phase0"; }
 dir="$out_root/$(date +%Y%m%d-%H%M%S)-$label-deck"
 mkdir -p "$dir" || exit 1
 
@@ -138,5 +139,7 @@ dump_dir() { # print every readable regular file directly in a directory
 } > "$dir/summary.txt" 2>&1
 
 if [ -n "${SUDO_USER:-}" ]; then chown -R "$SUDO_USER" "$out_root" 2>/dev/null; fi
+# under sudo mkdir -p makes the parent root-owned; test 4 writes there as the user
+if [ -n "${SUDO_USER:-}" ] && [ -n "$default_parent" ]; then chown "$SUDO_USER" "$default_parent" 2>/dev/null; fi
 cat "$dir/summary.txt"
 echo "Evidence: $dir"

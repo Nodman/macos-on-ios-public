@@ -92,11 +92,13 @@ Details and numbers are in `STATUS.md`, Phase 0 table.
   `054c:0df2` the controller works and the trackpad mouse is ignored. As neutral `1d6b:0104` the
   mouse works and there is no controller.
 - **Test 4, Mac half: passes** (29 November). With WoW running, 150 Mbit/s at 90 fps: median 1.20 ms,
-  slowest 1% 2.07 ms (limit 5 ms). Deck half not run.
+  slowest 1% 2.07 ms (limit 5 ms).
+- **Test 4, Deck half: passes** (1 December). The Mac's streams decode on the Deck's GPU (RADV) at the
+  reference quality at all five bitrates; decoder GPU time about 0.5 ms per frame. So test 4 is a PASS.
 - **Stock host and PyroWave:** the stock host's web console lists PyroWave, but the Deck's overlay
   still says HEVC. The patched host is needed.
 
-`STATUS.md` has a table "Found on the real hardware: the product must handle these" (9 items). The
+`STATUS.md` has a table "Found on the real hardware: the product must handle these" (11 items). The
 owner asked that every console workaround found in testing is added there at once.
 
 ## Built overnight on 1 December (not run on a Deck)
@@ -115,12 +117,7 @@ owner asked that every console workaround found in testing is added there at onc
 
 ## Next steps, in order
 
-1. **Test 4, Deck half:** decode the Mac's streams on the Deck's own GPU driver (`phase0/README.md`).
-   The owner reports (1 December, not measured by us) that PyroWave decoding already worked on this
-   Deck before, with Steam's own game streaming, which they say got PyroWave in the SteamOS beta
-   channel; the host was a Windows PC. Not verified by us. So decoding as such is
-   low risk. Not checked: whether Steam's streaming can send PyroWave from a Mac host. What this test still adds: streams from the
-   Mac's Metal encoder, on the Deck's GPU driver.
+1. ~~Test 4, Deck half~~ done on 1 December, PASS (`STATUS.md`).
 2. **`README.md` section C:** the patched host over Wi-Fi. Also check there whether the patched host
    accepts the Punktfunk client's mouse, keyboard and controller input.
 3. **Decide the input split** (product item 9). Leading candidate, the owner's idea: Sony identity
@@ -138,6 +135,16 @@ sudo firewall-cmd --zone=trusted --change-interface=usb0
 
 Without it the Deck's firewall rejects the Mac's DHCP request (product item 2). It is a runtime
 setting. If the Mac shows no device after `up`, replug the cable (product item 3).
+
+## Working on the Deck from the Mac (since 1 December)
+
+- SSH is on: `ssh deck@<deck-address>` from the Mac, key login. Ask the owner for the address (DHCP);
+  `sshd` was started, not enabled, so it is off after a restart of the Deck.
+- `sudo` on the Deck needs the owner's password: the session cannot run root commands there.
+- `~/deckwire-phase0` on the Deck is root-owned (product item 11); test 4 is in `~/deckwire-test4`.
+- The `pwbuild` distrobox on the Deck has the compiler and upstream's PyroWave tools
+  (`~/deckwire-test4/pyrowave-build/build`). Enter without a terminal: `distrobox enter -T pwbuild -- <cmd>`.
+- `archive.ubuntu.com` is unreachable from the owner's network; use `de.archive.ubuntu.com` (item 10).
 
 ## Open problems
 
