@@ -11,6 +11,9 @@
 // plane shows as a PSNR far below the floor.
 //
 //   decode_check <dir> <width> <height> <min luma dB> <min chroma dB>
+//   decode_check --p010 <dir> <width> <height> <min luma dB> <min chroma dB>
+//       the HDR smoke test's dump (`<dir>/hdr`): `in-<n>.p010` holds little-endian 16-bit
+//       words, 10-bit codes in the high bits. Decodes to r16Unorm, PSNR on 10-bit codes.
 //   decode_check --stream <file> [max frames] [window bytes]
 //       a concatenated PyroWave stream (a client dump, e.g. punktfunk-probe --out): counts the
 //       frames that parse and decode. With [window bytes], the AUs are Punktfunk's
@@ -68,6 +71,20 @@ double psnr(const uint8_t *a, const uint8_t *b, size_t n, size_t stride_b = 1)
 	return 10.0 * std::log10(255.0 * 255.0 / (sse / double(n)));
 }
 
+// `a` is the decoder's r16Unorm output, `b` the P010 input; both compared as 10-bit codes.
+double psnr10(const uint16_t *a, const uint16_t *b, size_t n, size_t stride_b = 1)
+{
+	double sse = 0.0;
+	for (size_t i = 0; i < n; i++)
+	{
+		double d = std::round(double(a[i]) * 1023.0 / 65535.0) - double(b[i * stride_b] >> 6);
+		sse += d * d;
+	}
+	if (sse == 0.0)
+		return 99.0;
+	return 10.0 * std::log10(1023.0 * 1023.0 / (sse / double(n)));
+}
+
 struct Decoder
 {
 	id<MTLDevice> mtl = nil;
@@ -77,11 +94,13 @@ struct Decoder
 	id<MTLTexture> planes[3] = {};
 	id<MTLBuffer> readback[3] = {};
 	int w = 0, h = 0;
+	size_t sample = 1;
 
-	bool init(int width, int height)
+	bool init(int width, int height, bool sixteen = false)
 	{
 		w = width;
 		h = height;
+		sample = sixteen ? 2 : 1;
 		mtl = MTLCreateSystemDefaultDevice();
 		if (!mtl)
 		{
@@ -113,14 +132,15 @@ struct Decoder
 		{
 			int pw = i ? w / 2 : w, ph = i ? h / 2 : h;
 			MTLTextureDescriptor *d = [MTLTextureDescriptor
-					texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+					texture2DDescriptorWithPixelFormat:sixteen ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm
 					                             width:NSUInteger(pw)
 					                            height:NSUInteger(ph)
 					                         mipmapped:NO];
 			d.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
 			d.storageMode = MTLStorageModePrivate;
 			planes[i] = [mtl newTextureWithDescriptor:d];
-			readback[i] = [mtl newBufferWithLength:NSUInteger(pw * ph) options:MTLResourceStorageModeShared];
+			readback[i] = [mtl newBufferWithLength:NSUInteger(size_t(pw * ph) * sample)
+			                                options:MTLResourceStorageModeShared];
 			if (!planes[i] || !readback[i])
 			{
 				fprintf(stderr, "error: cannot allocate plane %d\n", i);
@@ -168,8 +188,8 @@ struct Decoder
 				           sourceSize:MTLSizeMake(pw, ph, 1)
 				             toBuffer:readback[i]
 				    destinationOffset:0
-				destinationBytesPerRow:pw
-				destinationBytesPerImage:pw * ph];
+				destinationBytesPerRow:pw * sample
+				destinationBytesPerImage:pw * ph * sample];
 			}
 			[blit endEncoding];
 			[cmd commit];
@@ -189,6 +209,11 @@ struct Decoder
 		return static_cast<const uint8_t *>(readback[i].contents);
 	}
 
+	const uint16_t *plane16(int i) const
+	{
+		return static_cast<const uint16_t *>(readback[i].contents);
+	}
+
 	~Decoder()
 	{
 		if (dec)
@@ -198,12 +223,14 @@ struct Decoder
 	}
 };
 
-int check_dir(const char *dir, int w, int h, double min_luma, double min_chroma)
+int check_dir(const char *dir, int w, int h, double min_luma, double min_chroma, bool p010)
 {
 	Decoder d;
-	if (!d.init(w, h))
+	if (!d.init(w, h, p010))
 		return 1;
 	const size_t luma = size_t(w) * size_t(h), chroma = luma / 4;
+	const size_t sample = p010 ? 2 : 1;
+	const std::string ext = p010 ? ".p010" : ".nv12";
 	int frames = 0, failures = 0;
 	for (int n = 0; n < 1000; n++)
 	{
@@ -211,9 +238,10 @@ int check_dir(const char *dir, int w, int h, double min_luma, double min_chroma)
 		const std::string base = std::string(dir) + "/";
 		if (!read_file(base + "au-" + std::to_string(n) + ".bin", au))
 			continue;
-		if (!read_file(base + "in-" + std::to_string(n) + ".nv12", in) || in.size() != luma + 2 * chroma)
+		if (!read_file(base + "in-" + std::to_string(n) + ext, in) || in.size() != (luma + 2 * chroma) * sample)
 		{
-			fprintf(stderr, "error: frame %d: in-%d.nv12 is missing or not %zu bytes\n", n, n, luma + 2 * chroma);
+			fprintf(stderr, "error: frame %d: in-%d%s is missing or not %zu bytes\n", n, n, ext.c_str(),
+			        (luma + 2 * chroma) * sample);
 			failures++;
 			continue;
 		}
@@ -224,12 +252,28 @@ int check_dir(const char *dir, int w, int h, double min_luma, double min_chroma)
 			continue;
 		}
 		frames++;
-		const uint8_t *u_in = in.data() + luma, *v_in = in.data() + luma + 1;
-		double y = psnr(d.plane(0), in.data(), luma);
-		double cb = psnr(d.plane(1), u_in, chroma, 2);
-		double cr = psnr(d.plane(2), v_in, chroma, 2);
-		double cb_swapped = psnr(d.plane(1), v_in, chroma, 2);
-		double cr_swapped = psnr(d.plane(2), u_in, chroma, 2);
+		double y, cb, cr, cb_swapped, cr_swapped;
+		if (p010)
+		{
+			std::vector<uint16_t> words(in.size() / 2);
+			for (size_t k = 0; k < words.size(); k++)
+				words[k] = uint16_t(in[2 * k] | in[2 * k + 1] << 8);
+			const uint16_t *u_in = words.data() + luma, *v_in = words.data() + luma + 1;
+			y = psnr10(d.plane16(0), words.data(), luma);
+			cb = psnr10(d.plane16(1), u_in, chroma, 2);
+			cr = psnr10(d.plane16(2), v_in, chroma, 2);
+			cb_swapped = psnr10(d.plane16(1), v_in, chroma, 2);
+			cr_swapped = psnr10(d.plane16(2), u_in, chroma, 2);
+		}
+		else
+		{
+			const uint8_t *u_in = in.data() + luma, *v_in = in.data() + luma + 1;
+			y = psnr(d.plane(0), in.data(), luma);
+			cb = psnr(d.plane(1), u_in, chroma, 2);
+			cr = psnr(d.plane(2), v_in, chroma, 2);
+			cb_swapped = psnr(d.plane(1), v_in, chroma, 2);
+			cr_swapped = psnr(d.plane(2), u_in, chroma, 2);
+		}
 		printf("frame %d: %zu B%s, PSNR Y %.2f dB, Cb %.2f dB, Cr %.2f dB "
 		       "(against swapped input: Cb %.2f dB, Cr %.2f dB)\n",
 		       n, au.size(), complete ? "" : " (partial)", y, cb, cr, cb_swapped, cr_swapped);
@@ -248,7 +292,7 @@ int check_dir(const char *dir, int w, int h, double min_luma, double min_chroma)
 	printf("%d frames decoded, %d failures\n", frames, failures);
 	if (frames == 0)
 	{
-		fprintf(stderr, "error: no au-<n>.bin with an in-<n>.nv12 in %s\n", dir);
+		fprintf(stderr, "error: no au-<n>.bin with an in-<n>%s in %s\n", ext.c_str(), dir);
 		return 1;
 	}
 	return failures ? 1 : 0;
@@ -402,12 +446,14 @@ int main(int argc, char **argv)
 		if (argc >= 3 && strcmp(argv[1], "--stream") == 0)
 			return check_stream(argv[2], argc >= 4 ? atoi(argv[3]) : 1000000,
 			                    argc >= 5 ? size_t(atoi(argv[4])) : 0);
-		if (argc != 6)
+		const bool p010 = argc == 7 && strcmp(argv[1], "--p010") == 0;
+		if (argc != 6 && !p010)
 		{
-			fprintf(stderr, "usage: %s <dir> <width> <height> <min luma dB> <min chroma dB>\n"
+			fprintf(stderr, "usage: %s [--p010] <dir> <width> <height> <min luma dB> <min chroma dB>\n"
 			                "       %s --stream <file> [max frames] [window bytes]\n", argv[0], argv[0]);
 			return 2;
 		}
-		return check_dir(argv[1], atoi(argv[2]), atoi(argv[3]), atof(argv[4]), atof(argv[5]));
+		char **a = argv + (p010 ? 1 : 0);
+		return check_dir(a[1], atoi(a[2]), atoi(a[3]), atof(a[4]), atof(a[5]), p010);
 	}
 }

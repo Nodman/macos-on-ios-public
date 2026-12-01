@@ -21,9 +21,9 @@ and [Still to verify on the Mac](#still-to-verify-on-the-mac).
 
 | Path | What |
 |---|---|
-| `patches/0001…0010-*.patch` | The series, from `git format-patch --zero-commit --no-signature`, in order |
+| `patches/0001…0011-*.patch` | The series, from `git format-patch --zero-commit --no-signature`, in order |
 | `apply.sh` | Applies the series onto a clean checkout of the pin, as commits on a branch. POSIX `sh`; on failure it puts the checkout back as it found it |
-| `ci/decode_check.mm`, `ci/build-decode-check.sh` | Decodes PyroWave AUs with upstream's Metal decoder and compares them with the input (PSNR per plane, and against swapped chroma). CI and owner tool, not part of the series |
+| `ci/decode_check.mm`, `ci/build-decode-check.sh` | Decodes PyroWave AUs with upstream's Metal decoder and compares them with the input (PSNR per plane, and against swapped chroma). `--p010` checks the HDR smoke test's 10-bit dump. CI and owner tool, not part of the series |
 | `ci/relax-gpu-family.sh` | **CI only:** lets a Mac2-family (paravirtual) GPU past upstream's Apple7 gate. Never in a build for a real Mac |
 | `ci/loopback.sh` | Host plus Punktfunk's reference client (`punktfunk-probe`) on one Mac, PyroWave asked for, received stream decoded |
 
@@ -41,6 +41,7 @@ and [Still to verify on the Mac](#still-to-verify-on-the-mac).
 | 8 | `fix(packaging/macos): build the menu bar UI with Swift 6.3` | Not PyroWave: the pinned menu bar UI (`packaging/macos/HostUI`) does not compile with Xcode 26.6 / Swift 6.3.3 (`System.swift`, `Reopen.afterExit`: in an untyped array literal `app.path` resolves to the method `path(percentEncoded:)`), so `bundle.sh` fails. Types the array as `[String]`. Found by the first CI bundle |
 | 9 | `feat(host): advertise the deckwire cable address over mDNS` | *Optional.* The host's mDNS advert also carries its address on the deckwire cable (10.77.90.0/30), after a Steam Frame adapter's, as stock Punktfunk does for that adapter. `punktfunk_core::discovery::side_link_ips_of` is pure and unit-tested, including how the stock client then ranks the cable against Wi-Fi. Nothing else needs it |
 | 10 | `feat(host): let PUNKTFUNK_PYROWAVE_BPP outrank the client's quality` | *Optional.* Upstream's `PUNKTFUNK_PYROWAVE_BPP` (row `pyrowave_bpp`, 0.25–4.0) applied only to clients that send no quality; the stock clients always send one, at most 2.0. Set in the environment (`host.env`), it now wins for every PyroWave session, up to 4.0. Unset, or set only in the web console, nothing changes. Logs `PyroWave quality from PUNKTFUNK_PYROWAVE_BPP, not the client's` once per session. 4.0 is the most the stock client's decode slot holds with headroom: it sizes one frame for 6 bits a pixel (`pf-client-video/src/video_pyrowave/payload.rs`, `au_capacity`) and drops a larger one |
+| 11 | `feat(host/encode): encode PyroWave HDR on macOS` | HDR: 10-bit 4:2:0, BT.2020 PQ, full range. `can_encode_10bit` says yes for PyroWave on Apple silicon. The backend opens 10-bit HDR sessions, takes the capture's white-lifted `xf20` (P010) buffers and stamps BT.2020 PQ on each sequence header. 10-bit SDR and 4:4:4 stay refused. SDR output is byte-identical to patch 10 (smoke test AUs compared). Adds the ignored smoke test `an_xf20_buffer_encodes_into_a_bt2020_pq_au` |
 
 ## On the Mac: get the app, run it, stream
 
@@ -112,6 +113,7 @@ against upstream PyroWave's own Metal decoder:
 ```sh
 sh ~/path/to/deckwire/mac-host/ci/build-decode-check.sh ~/path/to/deckwire/.upstream/pyrowave /tmp/dc
 /tmp/dc/decode_check /tmp/pw-dump 1280 800 30 35
+/tmp/dc/decode_check --p010 /tmp/pw-dump/hdr 1280 800 30 35   # the HDR test's frames
 ```
 
 ### 2. Get the stock host out of the way
@@ -175,6 +177,23 @@ To raise PyroWave quality past the client's 2.0 bits per pixel (patch 10):
 - Check the log: `PyroWave quality from PUNKTFUNK_PYROWAVE_BPP, not the client's`, then
   `encoder bitrate … resolved_kbps=276480 pyrowave_bpp=3.0`.
 - `PUNKTFUNK_PYROWAVE_MAX_MBPS` still caps the rate. Remove the line to go back.
+
+HDR (patch 11) is on by default once the client asks for it:
+
+- Deck: Steam → Settings → Display → **Enable HDR** on. Without it the client tone-maps the
+  PQ stream to SDR and logs "PQ (HDR10) stream tone-mapped to SDR".
+- Client: HDR on (it sends `VIDEO_CAP_HDR` from this switch). HDR wins over Full chroma: the
+  session stays 4:2:0.
+- Host: nothing. Row `ten_bit` (`PUNKTFUNK_10BIT`) is on by default. To stay SDR, set
+  `PUNKTFUNK_10BIT=0` in `host.env`, or turn HDR off in the client.
+- macOS: nothing. The host lights its virtual display in HDR itself (`capture_supports_hdr=true`
+  in the log). A mirrored physical display needs to be HDR-capable.
+- Rate: ×1.15 for 10-bit. 2.0 → 212 Mbit/s, `PUNKTFUNK_PYROWAVE_BPP=4` → 424 Mbit/s.
+- Log: `encode bit depth bit_depth=10 session_hdr=true display_hdr=true`, `pyrowave-metal
+  encoder open … bit_depth=10 colour="BT.2020 PQ"`, first buffer `format=xf20`,
+  `matrix=ITU_R_2020`.
+- Known: capture's lift writes centre-sited chroma; the stream says left and the client draws
+  left. Up to half a pixel of chroma shift in HDR only.
 
 `PYROWAVE_PRECISION` (upstream's shader precision switch) is not a `PUNKTFUNK_` variable, so
 `host.env` cannot set it; run the binary from a terminal for that:
@@ -240,7 +259,8 @@ listens on every interface, so the address works as soon as the link is up.
 
 - `pyrowave-metal device created` with `ms` (decode shaders), then `pyrowave-metal encoder
   open` with `create_ms` (encode shaders), the mode and the budget.
-- `pyrowave-metal first capture buffer` with the format (`420f`), matrix and siting tags.
+- `pyrowave-metal first capture buffer` with the format (`420f`; `xf20` in HDR), matrix and
+  siting tags.
 - No `pyrowave-metal` warnings. Those lines are PyroWave's own messages: shader compile
   failures, unsupported GPU, failed command buffers.
 - Every 2 s, `pyrowave-metal GPU timing` lines (`encode compute`, `encode command buffer` …)
@@ -391,7 +411,7 @@ Yes, as far as reading the source can tell. The parts are:
   (`pf-client-video/src/video_pyrowave.rs`, lines 9–10 and 694). Punktfunk always negotiates
   full range for PyroWave (`session_plan.rs`, `full_range()`). That makes macOS capture
   request `420f`, 8-bit 4:2:0 at full range under the BT.709 matrix (`pf-capture/src/macos/plan.rs`,
-  `request()`). The backend refuses any other buffer. ScreenCaptureKit's chroma siting is not
+  `request()`); HDR, `xf20` (patch 11). The backend refuses any other buffer. ScreenCaptureKit's chroma siting is not
   documented; the backend logs the first buffer's matrix and siting tags so it can be checked.
   On CI's VM (macOS 26.7.2) the first buffer was `420f`, matrix `ITU_R_709_2`, siting `Left`:
   what the stream signals.
@@ -449,11 +469,11 @@ The other patches do not apply to the Mac encoder:
   until the frame is packetized. A frame that `reset()` forfeits is held until the next
   packetize, which waits on the queue that runs it. `Drop` waits for an encode still in flight
   before releasing its buffer.
-- **Refused modes (terminal errors).** 4:4:4, any 10-bit or HDR session, studio range, odd
+- **Refused modes (terminal errors).** 4:4:4, 10-bit SDR, 8-bit HDR, studio range, odd
   sizes, and sizes past the 16-bit RDO block index are refused at `open`. Buffers that are not
-  full-range NV12 are refused at `submit`. Negotiation never offers these modes anyway:
-  `can_encode_444` and `can_encode_10bit` already return false for PyroWave on macOS, and the
-  backend's refusal is a second check. A buffer whose size differs from the session's is a
+  full-range NV12 (`xf20` P010 in an HDR session) are refused at `submit`. Negotiation never
+  offers these modes anyway: `can_encode_444` is false for PyroWave on macOS, macOS has no
+  10-bit SDR source for it, and the backend's refusal is a second check. A buffer whose size differs from the session's is a
   plain error, as on Linux.
 - **No cropping, scaling or cursor blending** (`EncoderCaps::default()`). When a mirrored head
   is framed, the host falls back to the captured size. ScreenCaptureKit draws the pointer.

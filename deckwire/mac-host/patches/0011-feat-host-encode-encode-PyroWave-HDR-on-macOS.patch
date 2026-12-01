@@ -1,0 +1,536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deckwire <deckwire@localhost>
+Date: Tue, 1 Dec 2026 16:27:00 +0000
+Subject: [PATCH 11/11] feat(host/encode): encode PyroWave HDR on macOS
+
+A macOS host offered PyroWave at 8-bit SDR only: can_encode_10bit said
+no, and the Metal backend refused 10-bit sessions and P010 buffers.
+Capture already makes the HDR buffer: ScreenCaptureKit's PQ RGB,
+white-lifted to 203 nits, as full-range 10-bit 4:2:0 (xf20). The Metal
+encoder reads such a P010 surface as it is.
+
+can_encode_10bit now answers yes for PyroWave on Apple silicon. The
+backend opens 10-bit HDR at 4:2:0, takes xf20 buffers in that session,
+and stamps BT.2020 PQ on each sequence header. 10-bit SDR and 4:4:4
+stay refused. An SDR session is unchanged.
+
+The client reads colour from the Welcome (BT.2020 PQ, full range) and
+decodes 10-bit into R16 planes of code << 6, the layout the lift
+writes. An HDR session costs 15 % more rate: 212 Mbit/s at 1280x800@90
+and bpp 2.0.
+---
+ .../pf-encode/src/enc/macos/pyrowave_metal.rs | 139 ++++++++++++++++--
+ .../src/enc/macos/pyrowave_metal_mode.rs      | 120 ++++++++++-----
+ crates/host/pf-encode/src/resolve.rs          |   5 +-
+ crates/host/pf-encode/src/resolve/macos.rs    |  13 +-
+ .../host/punktfunk-host/src/native/bitrate.rs |  35 +++++
+ 5 files changed, 256 insertions(+), 56 deletions(-)
+
+diff --git a/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs b/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
+index 099057d..1315abf 100644
+--- a/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
++++ b/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
+@@ -1,5 +1,6 @@
+ //! PyroWave host encoder on macOS: upstream's Metal port (`pyrowave-metal-sys`) reading the
+-//! IOSurface behind each ScreenCaptureKit buffer, with no copy and no conversion. Every frame is
++//! IOSurface behind each ScreenCaptureKit buffer, with no copy and no conversion. In an HDR
++//! session that buffer is the capture's white-lifted 10-bit copy (P010, BT.2020 PQ). Every frame is
+ //! intra, so keyframe requests and reference invalidation do nothing. Opened only for a session
+ //! that negotiated `CODEC_PYROWAVE`; [`super::pyrowave_metal_mode`] holds what it accepts.
+ //!
+@@ -19,7 +20,7 @@
+ //! creation compiles the decode shaders and the first encoder's the encode ones, from MSL source,
+ //! on the opening thread; both log how long they took.
+ 
+-use crate::pyrowave_metal_mode::{check_frame, check_open};
++use crate::pyrowave_metal_mode::{check_frame, check_open, pq};
+ use crate::pyrowave_wire::{build_au, packetize_frame, AuStream, EncodedFrameQuery, FrameBudget};
+ use crate::{EncodedFrame, Encoder, EncoderCaps, OpenParams, TerminalEncoderError};
+ use anyhow::{anyhow, bail, ensure, Result};
+@@ -194,6 +195,10 @@ pub(crate) struct PyroWaveMetalEncoder {
+     dev: pw::pyrowave_device,
+     width: u32,
+     height: u32,
++    /// The session's depth: P010 buffers at 10-bit, NV12 at 8-bit.
++    ten_bit: bool,
++    /// BT.2020 PQ, stamped on every frame's sequence header.
++    pq: bool,
+     budget: FrameBudget,
+     /// Boundary and streamed-AU cursor, as every PyroWave encoder holds.
+     stream: AuStream,
+@@ -236,19 +241,24 @@ impl PyroWaveMetalEncoder {
+         );
+         let fps = p.fps.max(1);
+         let budget = FrameBudget::new(p.bitrate_bps.max(1_000_000), fps);
++        let pq = pq(p);
+         tracing::info!(
+             width = p.width,
+             height = p.height,
+             fps,
++            bit_depth = p.bit_depth,
++            colour = if pq { "BT.2020 PQ" } else { "BT.709" },
+             budget_kib = budget.bytes / 1024,
+             create_ms,
+-            "pyrowave-metal encoder open (8-bit 4:2:0, full range)"
++            "pyrowave-metal encoder open (4:2:0, full range)"
+         );
+         Ok(PyroWaveMetalEncoder {
+             enc,
+             dev,
+             width: p.width,
+             height: p.height,
++            ten_bit: p.bit_depth >= 10,
++            pq,
+             budget,
+             stream: AuStream::default(),
+             bitstream: Vec::new(),
+@@ -269,10 +279,9 @@ impl PyroWaveMetalEncoder {
+         let mut query = Query(self.enc);
+         self.bitstream.resize(fr.cap, 0);
+         let bitstream = &mut self.bitstream;
+-        // No PQ bit: the session is SDR (`check_open`).
+-        let packed = autoreleasepool(|_| {
+-            packetize_frame(&mut query, bitstream, fr.cap, fr.wire_chunk, false)
+-        });
++        let pq = self.pq;
++        let packed =
++            autoreleasepool(|_| packetize_frame(&mut query, bitstream, fr.cap, fr.wire_chunk, pq));
+         // The queue ran every earlier encode before this one, so a forfeited frame is done.
+         self.abandoned = None;
+         let (packets, head) = packed?;
+@@ -318,8 +327,8 @@ impl PyroWaveMetalEncoder {
+             height = size.1,
+             %matrix,
+             %siting,
+-            "pyrowave-metal first capture buffer (the stream signals BT.709, full range, left \
+-             siting)"
++            signals = if self.pq { "BT.2020 PQ" } else { "BT.709" },
++            "pyrowave-metal first capture buffer (the stream signals full range, left siting)"
+         );
+     }
+ 
+@@ -362,7 +371,13 @@ impl Encoder for PyroWaveMetalEncoder {
+         );
+         let fourcc = CVPixelBufferGetPixelFormatType(buffer);
+         self.log_first(buffer, fourcc, size);
+-        check_frame(frame.format, fourcc, size, (self.width, self.height))?;
++        check_frame(
++            frame.format,
++            fourcc,
++            size,
++            (self.width, self.height),
++            self.ten_bit,
++        )?;
+         let surface = CVPixelBufferGetIOSurface(Some(buffer))
+             .ok_or_else(|| anyhow!("pyrowave-metal: the capture buffer has no IOSurface"))?;
+         // The next encode overwrites this one's result: packetize it first.
+@@ -474,7 +489,10 @@ mod tests {
+     use crate::pyrowave_wire::unwindow;
+     use crate::videotoolbox::{copy_into, new_pixel_buffer};
+     use crate::{ChromaFormat, Codec};
+-    use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
++    use objc2_core_video::{
++        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
++        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
++    };
+     use pf_frame::{PixelBufferFrame, PixelFormat};
+ 
+     const W: u32 = 1280;
+@@ -602,4 +620,103 @@ mod tests {
+         dump(4, &input, &blocks);
+         assert!(enc.poll().expect("poll").is_none(), "one AU per submit");
+     }
++
++    /// Frame `n` at 10-bit, as the capture's white lift writes it: P010 words holding
++    /// `code << 6`. The same pattern as [`planes`], spread over 10-bit codes.
++    fn planes10(n: u32) -> (Vec<u8>, Vec<u8>) {
++        let (w, h) = (W as usize, H as usize);
++        let word = |code: usize| ((code as u16) << 6).to_le_bytes();
++        let y = (0..w * h)
++            .flat_map(|i| word((((i % w) ^ (i / w)) + n as usize * 32) % 1024))
++            .collect();
++        let uv = (0..w * h / 2)
++            .flat_map(|i| match (i % w, i / w) {
++                (x, _) if x % 2 == 0 => word(256 + x * 512 / w),
++                (_, row) => word(768 - row * 512 / (h / 2)),
++            })
++            .collect();
++        (y, uv)
++    }
++
++    /// A full-range P010 (`xf20`) IOSurface buffer holding `planes10`.
++    fn frame10(n: u32, (y, uv): &(Vec<u8>, Vec<u8>)) -> CapturedFrame {
++        let (w, h) = (W as usize, H as usize);
++        let buffer = new_pixel_buffer(w, h, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
++            .expect("pixel buffer");
++        copy_into(&buffer, &[(y, w * 2, h), (uv, w * 2, h / 2)]).expect("fill");
++        CapturedFrame {
++            width: W,
++            height: H,
++            pts_ns: u64::from(n) * 11_111_111,
++            format: PixelFormat::P010,
++            payload: FramePayload::PixelBuffer(PixelBufferFrame(buffer)),
++            cursor: None,
++            provenance: Default::default(),
++        }
++    }
++
++    /// With `DECKWIRE_PYROWAVE_DUMP=<dir>`, the HDR frames go to `<dir>/hdr` as `in-<n>.p010`
++    /// and `au-<n>.bin`, for `decode_check --p010`.
++    fn dump10(n: u32, (y, uv): &(Vec<u8>, Vec<u8>), bitstream: &[u8]) {
++        let Some(dir) = std::env::var_os("DECKWIRE_PYROWAVE_DUMP") else {
++            return;
++        };
++        let dir = std::path::Path::new(&dir).join("hdr");
++        std::fs::create_dir_all(&dir).expect("dump dir");
++        std::fs::write(dir.join(format!("in-{n}.p010")), [&y[..], &uv[..]].concat())
++            .expect("dump input");
++        std::fs::write(dir.join(format!("au-{n}.bin")), bitstream).expect("dump AU");
++    }
++
++    /// An HDR session: `xf20` buffers encode, and every AU's sequence header says BT.2020, PQ,
++    /// BT.2020 matrix, full range, left siting. An NV12 buffer ends the session.
++    #[test]
++    #[ignore = "needs a Mac with a Metal GPU"]
++    fn an_xf20_buffer_encodes_into_a_bt2020_pq_au() {
++        let p = OpenParams {
++            format: PixelFormat::P010,
++            bit_depth: 10,
++            hdr: true,
++            bitrate_bps: 212_000_000,
++            ..params()
++        };
++        let mut enc = PyroWaveMetalEncoder::open(&p).expect("open");
++        let budget = enc.budget.bytes;
++        let mut sequences = Vec::new();
++        for n in 0..4 {
++            let input = planes10(n);
++            enc.submit(&frame10(n, &input)).expect("submit");
++            let au = enc.poll().expect("poll").expect("an AU per frame");
++            assert!(
++                au.data.len() <= budget,
++                "{} B over {budget} B",
++                au.data.len()
++            );
++            let (w, h, seq, c444, colour) = sequence_header(&au.data);
++            // Primaries, transfer and matrix BT.2020 PQ (0x07), range full, siting left (0x10).
++            assert_eq!((w, h, c444, colour), (W, H, false, 0x17), "frame {n}");
++            sequences.push(seq);
++            dump10(n, &input, &au.data);
++            println!(
++                "HDR frame {n}: {} B of {budget} B, sequence {seq}",
++                au.data.len()
++            );
++        }
++        for pair in sequences.windows(2) {
++            assert_eq!(pair[1], (pair[0] + 1) & 7, "sequences {sequences:?}");
++        }
++
++        enc.set_wire_chunking(1408);
++        let input = planes10(4);
++        enc.submit(&frame10(4, &input)).expect("submit chunked");
++        let au = enc.poll().expect("poll").expect("a chunked AU");
++        let blocks = unwindow(&au.data, 1408).expect("well-formed windows");
++        assert_eq!(sequence_header(&blocks).4, 0x17);
++        dump10(4, &input, &blocks);
++
++        let e = enc
++            .submit(&frame(5, &planes(5)))
++            .expect_err("NV12 in an HDR session");
++        assert!(e.downcast_ref::<TerminalEncoderError>().is_some(), "{e:#}");
++    }
+ }
+diff --git a/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs b/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
+index 26501cd..5909b46 100644
+--- a/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
++++ b/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
+@@ -2,12 +2,13 @@
+ //! encodes and the hosts that offer it. Pure, so its table runs on every target that builds
+ //! PyroWave; `pyrowave_metal` is the shell that calls it.
+ //!
+-//! The encoder reads ScreenCaptureKit's biplanar surface as it is, with no conversion of its
+-//! own, and the stream's colour comes from that surface: 8-bit 4:2:0 under the BT.709 matrix
+-//! (the capture plan's `matrix_709`) at full range (`420f`). PyroWave sessions are always full
+-//! range. A 4:4:4, 10-bit or HDR session would need a conversion this backend does not have,
+-//! so it is refused at open; negotiation never offers one (`can_encode_444` and
+-//! `can_encode_10bit` answer no for PyroWave on macOS).
++//! The encoder reads the capture's biplanar surface as it is, with no conversion of its own, and
++//! the stream's colour comes from that surface. SDR: 8-bit 4:2:0 under the BT.709 matrix (the
++//! capture plan's `matrix_709`) at full range (`420f`). HDR: 10-bit 4:2:0, BT.2020 PQ, full range
++//! (`xf20`), which the capture's white-lift pass writes as `code << 6`. PyroWave sessions are
++//! always full range. 4:4:4 and 10-bit SDR would need a conversion this backend does not have,
++//! so they are refused at open; negotiation never offers them (`can_encode_444` answers no for
++//! PyroWave on macOS, and macOS has no 10-bit SDR source for it).
+ 
+ use crate::{ChromaFormat, OpenParams, TerminalEncoderError};
+ use anyhow::{bail, Result};
+@@ -17,6 +18,15 @@ use pf_frame::PixelFormat;
+ /// plane, full range.
+ pub(crate) const NV12_FULL_RANGE: u32 = u32::from_be_bytes(*b"420f");
+ 
++/// `kCVPixelFormatType_420YpCbCr10BiPlanarFullRange`: P010 layout, 10-bit codes in the high bits
++/// of 16, full range.
++pub(crate) const P010_FULL_RANGE: u32 = u32::from_be_bytes(*b"xf20");
++
++/// The stream is BT.2020 PQ: an HDR session, which is always 10-bit here (`check_open`).
++pub(crate) fn pq(p: &OpenParams) -> bool {
++    p.hdr && p.bit_depth >= 10
++}
++
+ /// Whether a host offers PyroWave: built with the Metal encoder, on Apple silicon. Every Apple
+ /// silicon GPU is Apple7 or later with 32-wide SIMD groups, which the encoder needs; an Intel
+ /// Mac has neither. A GPU that still refuses fails the open, not the advertisement.
+@@ -37,9 +47,9 @@ pub(crate) fn check_open(p: &OpenParams) -> Result<()> {
+             "pyrowave-metal encodes 4:2:0 only, not the {w}x{h} 4:4:4 session"
+         )));
+     }
+-    if p.bit_depth > 8 || p.hdr {
++    if !matches!((p.bit_depth, p.hdr), (8, false) | (10, true)) {
+         return Err(terminal(format!(
+-            "pyrowave-metal encodes 8-bit SDR only, not a {}-bit {} session",
++            "pyrowave-metal encodes 8-bit SDR or 10-bit HDR, not a {}-bit {} session",
+             p.bit_depth,
+             if p.hdr { "HDR" } else { "SDR" }
+         )));
+@@ -63,20 +73,28 @@ pub(crate) fn check_open(p: &OpenParams) -> Result<()> {
+     Ok(())
+ }
+ 
+-/// Refuse a captured buffer that is not the session's own picture: full-range NV12 of exactly
+-/// `session` size, the size the encoder's IOSurface check demands. `buffer` is the pixel
+-/// buffer's own format type and size. A wrong layout or range is the capture's configuration,
+-/// so it is terminal; a wrong size is a capture still catching up with a mode change.
++/// Refuse a captured buffer that is not the session's own picture: full-range NV12 (8-bit) or
++/// P010 (`ten_bit`) of exactly `session` size, the size the encoder's IOSurface check demands.
++/// `buffer` is the pixel buffer's own format type and size. A wrong layout, depth or range is the
++/// capture's configuration, so it is terminal; a wrong size is a capture still catching up with
++/// a mode change.
+ pub(crate) fn check_frame(
+     format: PixelFormat,
+     buffer_format: u32,
+     buffer: (u32, u32),
+     session: (u32, u32),
++    ten_bit: bool,
+ ) -> Result<()> {
+-    if format != PixelFormat::Nv12 || buffer_format != NV12_FULL_RANGE {
++    let (want, code) = if ten_bit {
++        (PixelFormat::P010, P010_FULL_RANGE)
++    } else {
++        (PixelFormat::Nv12, NV12_FULL_RANGE)
++    };
++    if format != want || buffer_format != code {
+         return Err(terminal(format!(
+-            "pyrowave-metal takes full-range NV12 ('420f') capture buffers, not {format:?} \
+-             '{}'",
++            "pyrowave-metal takes full-range {want:?} ('{}') capture buffers in this session, \
++             not {format:?} '{}'",
++            fourcc_text(code),
+             fourcc_text(buffer_format)
+         )));
+     }
+@@ -134,19 +152,34 @@ mod tests {
+         e.downcast_ref::<TerminalEncoderError>().is_some()
+     }
+ 
+-    /// The Deck's own mode opens; each mode the encoder cannot honour is refused for good.
++    fn hdr() -> OpenParams {
++        OpenParams {
++            format: PixelFormat::P010,
++            bit_depth: 10,
++            hdr: true,
++            ..params()
++        }
++    }
++
++    /// The Deck's own mode opens, in SDR and in HDR; each mode the encoder cannot honour is
++    /// refused for good.
+     #[test]
+-    fn only_full_range_8_bit_420_opens() {
++    fn full_range_420_opens_at_8_bit_sdr_and_10_bit_hdr() {
+         assert!(check_open(&params()).is_ok());
++        assert!(check_open(&hdr()).is_ok());
++        assert!(!pq(&params()));
++        assert!(pq(&hdr()));
+         #[rustfmt::skip]
+         let refused = [
+-            ("4:4:4",        OpenParams { chroma: ChromaFormat::Yuv444, ..params() }),
+-            ("10-bit SDR",   OpenParams { bit_depth: 10, ..params() }),
+-            ("HDR",          OpenParams { bit_depth: 10, hdr: true, ..params() }),
+-            ("HDR at 8-bit", OpenParams { hdr: true, ..params() }),
+-            ("studio range", OpenParams { full_range: false, ..params() }),
+-            ("odd width",    OpenParams { width: 1279, ..params() }),
+-            ("odd height",   OpenParams { height: 801, ..params() }),
++            ("4:4:4",            OpenParams { chroma: ChromaFormat::Yuv444, ..params() }),
++            ("4:4:4 HDR",        OpenParams { chroma: ChromaFormat::Yuv444, ..hdr() }),
++            ("10-bit SDR",       OpenParams { hdr: false, ..hdr() }),
++            ("HDR at 8-bit",     OpenParams { hdr: true, ..params() }),
++            ("12-bit HDR",       OpenParams { bit_depth: 12, ..hdr() }),
++            ("studio range",     OpenParams { full_range: false, ..params() }),
++            ("studio range HDR", OpenParams { full_range: false, ..hdr() }),
++            ("odd width",        OpenParams { width: 1279, ..params() }),
++            ("odd height",       OpenParams { height: 801, ..params() }),
+         ];
+         for (what, p) in refused {
+             let e = check_open(&p).expect_err(what);
+@@ -171,30 +204,41 @@ mod tests {
+         assert!(check_open(&eight_k).is_ok());
+     }
+ 
+-    /// Only a full-range NV12 buffer of the session's size encodes. A studio-range or packed
+-    /// buffer would encode with the wrong colours, so it ends the session; a size mismatch
+-    /// during a mode change does not.
++    /// Only a full-range buffer of the session's depth and size encodes: NV12 at 8-bit, P010 at
++    /// 10-bit. A studio-range, packed or wrong-depth buffer would encode with the wrong colours,
++    /// so it ends the session; a size mismatch during a mode change does not.
+     #[test]
+-    fn only_the_sessions_own_full_range_nv12_buffer_encodes() {
++    fn only_the_sessions_own_full_range_buffer_encodes() {
+         let session = (1280, 800);
+-        assert!(check_frame(PixelFormat::Nv12, NV12_FULL_RANGE, session, session).is_ok());
++        let (sdr, ten) = (false, true);
++        assert!(check_frame(PixelFormat::Nv12, NV12_FULL_RANGE, session, session, sdr).is_ok());
++        assert!(check_frame(PixelFormat::P010, P010_FULL_RANGE, session, session, ten).is_ok());
+         let studio = u32::from_be_bytes(*b"420v");
+-        let p010 = u32::from_be_bytes(*b"xf20");
++        let studio10 = u32::from_be_bytes(*b"x420");
+         let bgra = u32::from_be_bytes(*b"BGRA");
+-        for (format, code) in [
+-            (PixelFormat::Nv12, studio),
+-            (PixelFormat::P010, p010),
+-            (PixelFormat::Bgra, bgra),
+-            (PixelFormat::Nv12, bgra),
+-            (PixelFormat::P010, NV12_FULL_RANGE),
++        let l10r = u32::from_be_bytes(*b"l10r");
++        for (format, code, ten_bit) in [
++            (PixelFormat::Nv12, studio, sdr),
++            (PixelFormat::P010, P010_FULL_RANGE, sdr),
++            (PixelFormat::Bgra, bgra, sdr),
++            (PixelFormat::Nv12, bgra, sdr),
++            (PixelFormat::P010, NV12_FULL_RANGE, sdr),
++            (PixelFormat::Nv12, NV12_FULL_RANGE, ten),
++            (PixelFormat::P010, studio10, ten),
++            (PixelFormat::P010, l10r, ten),
++            (PixelFormat::Nv12, P010_FULL_RANGE, ten),
+         ] {
+-            let e = check_frame(format, code, session, session).unwrap_err();
++            let e = check_frame(format, code, session, session, ten_bit).unwrap_err();
+             assert!(is_terminal(&e), "{format:?} {}", fourcc_text(code));
+             assert!(format!("{e:#}").contains(&fourcc_text(code)));
+         }
+         for size in [(1920, 1080), (2560, 1600), (1280, 802)] {
+-            let e = check_frame(PixelFormat::Nv12, NV12_FULL_RANGE, size, session).unwrap_err();
++            let e =
++                check_frame(PixelFormat::Nv12, NV12_FULL_RANGE, size, session, sdr).unwrap_err();
+             assert!(!is_terminal(&e), "{size:?}");
++            let e =
++                check_frame(PixelFormat::P010, P010_FULL_RANGE, size, session, ten).unwrap_err();
++            assert!(!is_terminal(&e), "{size:?} at 10-bit");
+         }
+         assert_eq!(fourcc_text(0x0000_0020), "????");
+     }
+diff --git a/crates/host/pf-encode/src/resolve.rs b/crates/host/pf-encode/src/resolve.rs
+index 48e5e4a..57964a1 100644
+--- a/crates/host/pf-encode/src/resolve.rs
++++ b/crates/host/pf-encode/src/resolve.rs
+@@ -284,8 +284,11 @@ impl Resolved {
+             // Wavelet is depth-agnostic; the CSC runs on the encoder's own Vulkan device, so
+             // 10-bit needs no encode-profile probe — just the `pyrowave` backend existing on
+             // this OS. See `design/pyrowave-444-hdr.md`.
++            // macOS: the Metal encoder reads the capture's 10-bit HDR buffer (P010) as it is.
+             return cfg!(target_os = "windows")
+-                || (cfg!(target_os = "linux") && self.inputs.features.pyrowave);
++                || (cfg!(target_os = "linux") && self.inputs.features.pyrowave)
++                || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
++                    && self.inputs.features.pyrowave);
+         }
+         let Some(slot) = codec_slot(codec) else {
+             return false;
+diff --git a/crates/host/pf-encode/src/resolve/macos.rs b/crates/host/pf-encode/src/resolve/macos.rs
+index c83faf9..a6a7a1c 100644
+--- a/crates/host/pf-encode/src/resolve/macos.rs
++++ b/crates/host/pf-encode/src/resolve/macos.rs
+@@ -1,8 +1,8 @@
+ //! macOS backend selection: VideoToolbox encodes H.264 and HEVC, whatever the Encoder row says,
+ //! and upstream's Metal port encodes a session that negotiated PyroWave. Each VideoToolbox
+ //! answer comes from asking it once and keeping it: the codec set from its hardware encoder
+-//! list, 10-bit and 4:4:4 from whether it opens a session at that profile. PyroWave is 8-bit
+-//! 4:2:0 only here, so neither of those answers names it.
++//! list, 10-bit and 4:4:4 from whether it opens a session at that profile. PyroWave is 4:2:0
++//! only here, 8-bit SDR or 10-bit HDR; its 10-bit answer needs no probe.
+ 
+ use super::*;
+ use crate::env_knobs::Knobs;
+@@ -157,15 +157,15 @@ mod tests {
+         assert_eq!(none.wire_caps() & !CODEC_PYROWAVE, CODEC_H264 | CODEC_HEVC);
+     }
+ 
+-    /// PyroWave is offered by a build with the Metal encoder on Apple silicon, at 8-bit 4:2:0
+-    /// only: neither 10-bit nor 4:4:4 resolves for it. AV1 is never offered.
++    /// PyroWave is offered by a build with the Metal encoder on Apple silicon, at 4:2:0 only:
++    /// 10-bit resolves for it wherever it is offered, 4:4:4 never. AV1 is never offered.
+     #[test]
+-    fn pyrowave_is_offered_at_8_bit_420_only() {
++    fn pyrowave_is_offered_at_420_with_10_bit() {
+         let r = resolved();
+         let offered = cfg!(feature = "pyrowave") && cfg!(target_arch = "aarch64");
+         assert_eq!(r.wire_caps() & CODEC_PYROWAVE != 0, offered);
+         assert_eq!(r.wire_caps() & CODEC_AV1, 0);
+-        assert!(!r.can_encode_10bit(Codec::PyroWave));
++        assert_eq!(r.can_encode_10bit(Codec::PyroWave), offered);
+         assert!(!r.can_encode_10bit(Codec::Av1));
+         assert!(!r.can_encode_444(Codec::PyroWave));
+         assert!(!r.can_encode_444(Codec::H264));
+@@ -177,6 +177,7 @@ mod tests {
+             ..r.inputs.clone()
+         });
+         assert_eq!(without.wire_caps() & CODEC_PYROWAVE, 0);
++        assert!(!without.can_encode_10bit(Codec::PyroWave));
+     }
+ 
+     /// One resolution asks VideoToolbox and opens the encoder it advertises.
+diff --git a/crates/host/punktfunk-host/src/native/bitrate.rs b/crates/host/punktfunk-host/src/native/bitrate.rs
+index bf17277..30cb1b7 100644
+--- a/crates/host/punktfunk-host/src/native/bitrate.rs
++++ b/crates/host/punktfunk-host/src/native/bitrate.rs
+@@ -803,6 +803,41 @@ mod tests {
+         );
+     }
+ 
++    /// An HDR session pays 15 % more for its 10-bit planes, on top of the override. At 4.0 a
++    /// frame still fits the stock client's decode slot: 6 bits a pixel at 4:2:0
++    /// (`pf-client-video` `au_capacity`).
++    #[test]
++    fn the_override_composes_with_ten_bit() {
++        use crate::encode::{ChromaFormat, Codec};
++        let (w, h, hz) = (1280, 800, 90);
++        let deck = Picture::of(punktfunk_core::config::Mode {
++            width: w,
++            height: h,
++            refresh_hz: hz,
++            refresh_mhz: 0,
++        });
++        let pin = |forced, depth| {
++            resolve_bitrate_kbps_for(
++                Codec::PyroWave,
++                0,
++                &deck,
++                ChromaFormat::Yuv420,
++                depth,
++                pick_pyrowave_bpp(200, 1.6, forced),
++                None,
++            )
++        };
++        assert_eq!(pin(None, 8), 184_320);
++        assert_eq!(pin(None, 10), 211_967);
++        assert_eq!(pin(Some(4.0), 10), 423_935);
++        let frame_bytes = u64::from(pin(Some(4.0), 10)) * 1000 / 8 / u64::from(hz);
++        let slot = u64::from(w * h) * 3 / 4;
++        assert!(
++            frame_bytes * 5 < slot * 4,
++            "{frame_bytes} B against a {slot} B slot"
++        );
++    }
++
+     /// A mode switch re-pins at the session's quality, not the host's row.
+     #[test]
+     fn a_mode_switch_keeps_the_session_quality() {
