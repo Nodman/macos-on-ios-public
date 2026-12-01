@@ -3,8 +3,8 @@
 A Steam Deck as a plug-and-play wired display and controller for an Apple Silicon Mac, over one USB-C cable.
 The Mac renders; the Deck shows the picture (PyroWave codec) and sends its controls back as real USB devices.
 
-This is a separate pet project that lives in this repository only because it was the one available.
-It shares nothing with the `macos-on-ios` code in the other top-level folders.
+The work happens in the `deckwire/` folder of another repository (`macos-on-ios-public`, a different
+project it shares nothing with). `github.com/Nodman/deckwire` is a mirror of that folder alone.
 
 `STATUS.md` records what has been verified and how. `docs/plan.md` has the phases and the ranked risks.
 `HANDOFF.md` is the summary for picking the work up in a new session.
