@@ -28,6 +28,7 @@ log = logging.getLogger("sdcd.wired")
 STATE_DIR = "/run/deckwire"
 STATE_FILE = os.path.join(STATE_DIR, "link.json")
 OWNER_FILE = os.path.join(STATE_DIR, "owner.json")
+PLUGIN_WHO = "the deckwire plugin"  # the Decky plugin's daemon, as owner.json names it
 CLAIM_WAIT = 3.0  # seconds a starter waits for a lock held by a clean-up (restore) to go
 
 CLI = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",

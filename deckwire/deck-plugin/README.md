@@ -295,6 +295,17 @@ sudo bin/deckwire-gadget usb-mode [status|on|off] [--backup-dir DIR]
   the same place the plugin uses; `/var/lib/deckwire` where there is no `/home/deck`). It used to go
   to `/tmp/deckwire`, which the needed restart deletes. `up` without USB mode names this command.
 
+**As a boot service** (no console after a restart):
+`sudo python3 scripts/deckwire-service.py install` copies `bin/` and `py_modules/` to
+`/var/lib/deckwire/app` (root-owned), writes `/etc/systemd/system/deckwire-cable.service` and
+`/etc/deckwire/cable.env` (`DECKWIRE_UP_ARGS=--functions ncm,dualsense --shared --mask
+l4,r4,l5,r5`), enables and starts it. Run it again after a `git pull` to update the copy.
+Change the arguments in `cable.env`, then `sudo systemctl restart deckwire-cable`. Remove with
+`sudo python3 scripts/deckwire-service.py uninstall [--purge]`. The unit stops with
+`down --keep-plugin`, which never stops the Decky plugin's daemon. While the plugin owns the
+cable the service's `up` is refused and retried every 10 s, so it takes the cable once the
+plugin lets go. Use one of the two.
+
 Ownership: one process owns the cable at a time. It holds an exclusive `flock` on
 `/run/deckwire/owner.json.lock` for its lifetime (the kernel drops it when the process dies, however
 it dies); `owner.json` next to it only says who that is. Clean-up after a crash (`down`, the

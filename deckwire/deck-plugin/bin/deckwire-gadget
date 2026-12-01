@@ -91,7 +91,9 @@ def parse_args(argv):
                     help="with --grab: trackpads as the DualSense touchpad or as a mouse")
     up.add_argument("--profile", choices=[x["id"] for x in profile_list() if x["usb"]],
                     default=DEFAULT_OPTIONS["profile"], help="DualSense type (default: %(default)s)")
-    sub.add_parser("down", help="stop `up` and remove the gadget and its network setup")
+    dn = sub.add_parser("down", help="stop `up` and remove the gadget and its network setup")
+    dn.add_argument("--keep-plugin", action="store_true",
+                    help="leave the cable alone while the Decky plugin owns it (for the service)")
     st = sub.add_parser("status", help="show the gadget and link state")
     st.add_argument("--json", action="store_true", help="print JSON")
     um = sub.add_parser("usb-mode", help="show or set USB device mode for the next boot")
@@ -187,7 +189,7 @@ def _up_with_controller(options: dict) -> int:
     return 1 if daemon.stop_reason.startswith("error") else 0
 
 
-def cmd_down(_args) -> int:
+def cmd_down(args) -> int:
     if os.geteuid() != 0:
         print("deckwire-gadget: run as root (sudo)", file=sys.stderr)
         return 1
@@ -196,6 +198,9 @@ def cmd_down(_args) -> int:
     while owner and owner.get("pid") is None and time.monotonic() < deadline:
         time.sleep(0.1)  # it is between taking the cable and saying who it is
         owner = wired.live_owner()
+    if getattr(args, "keep_plugin", False) and owner and owner.get("who") == wired.PLUGIN_WHO:
+        log.info("the Decky plugin owns the cable; leaving it alone")
+        return 0
     if owner:
         pid, start = owner.get("pid"), owner.get("start")
         if pid:
