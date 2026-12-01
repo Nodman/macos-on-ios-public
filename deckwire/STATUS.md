@@ -123,7 +123,15 @@ So patches 10 and 11 have no CI run yet. Client is the stock Flatpak, started fr
   local build, ad-hoc). Cable session, HDR 10-bit 4:2:0: `new_fps` 89 to 90 with `repeat_fps` 0 for 28 s
   in a row, 181 encodes per 2 s. Before: 84 to 85. Loss 0.00%. Wait p99 1.1 to 1.7 ms, GPU 0.33 ms.
   The first 35 s of that session were lower (6 to 70); the owner was not yet in the game world then (not confirmed).
-- **Patch 12 (4:4:4 SDR): unit-tested, GPU-tested on the Mac, not yet run against the Deck.**
+- **Patch 12 (4:4:4 SDR) works: device-verified.** Same host and cable, client HDR off, Full chroma on.
+  Log: encoder open `bit_depth=8 chroma="4:4:4" colour="BT.709"`, `resolved_kbps=599040`, sent up to
+  594 Mbit/s, loss 0.00% over two full minutes, no warnings. Owner: "this looks the best so far".
+  - `new_fps` 87 to 90 for long runs, with stretches at 75 to 84 and two short dips; cause of the
+    stretches not known (game load or the host).
+  - **Cost on the Mac:** the BGRA to Y'CbCr pass with its CPU wait takes 0.6 ms on an idle GPU and
+    3.5 to 4.6 ms with WoW running (`submit_us` p50 3.6 to 4.8 ms, p99 6.8 ms). It fits the 11.1 ms
+    frame but adds delay. Open: run it without the wait.
+  - Deck-side decode time and presented fps at this rate: not read yet.
 - **Seen once, cause unknown:** the first plug-in stayed in USB state `default` (attached, not set up)
   with no Mac prompt. A replug fixed it.
 - **Seen, cause unknown:** the host logs "client connected" from the Deck every 10 s during the stream.
