@@ -115,29 +115,50 @@ owner asked that every console workaround found in testing is added there at onc
   Recommended: keep the Sony identity and the grab, and let the plugin make a uinput mouse on the
   Deck that the Punktfunk client sends to the Mac. It lists a three-step hardware test.
 
+## State after the evening of 1 December (read this first)
+
+All of this ran on the real Deck over the cable, in Game Mode. Details and log lines: `STATUS.md`,
+"Quality override in Game Mode".
+
+- **Video:** 14 host patches. 4:4:4 SDR at 599 Mbit/s (patches 10, 12), HDR 10-bit 4:2:0 at 424
+  (patch 11), 90 new fps (patch 13). All device-verified, loss 0.00%. Overlay: end-to-end 26.5 ms,
+  Deck decode 1.5 ms. Patch 14 (4:4:4 conversion without the CPU wait): built, **not yet run**.
+- **Hosts on the Mac** (local builds, ad-hoc signed; CI had no macOS runner all day, so patches
+  10 to 14 have **no CI run**): `~/Applications/deckwire-13` (in use), `deckwire-14` (patch 14),
+  `deckwire-next` (old). `PUNKTFUNK_PYROWAVE_BPP=4` is in `~/.config/punktfunk/host.env`.
+  Each new copy needs Screen Recording and Accessibility again.
+- **Controller:** shared mode works (`deckwire-gadget up --functions ncm,dualsense --shared`). Sticks
+  and buttons go over USB as a DualSense; Steam keeps trackpads, STEAM and QAM. The client needs
+  "Forward controllers" off. `--mask l4,r4,l5,r5` keeps the back buttons off USB: unit-tested only.
+- **Input split is decided** (product item 9): controller over USB, mouse over the stream.
+- **Firewall auto-open is proven.** No manual `firewall-cmd` any more.
+- **HDR:** needs the game itself to output HDR (the owner uses a WoW addon); else the picture is flat.
+  HDR with 4:4:4 is not possible with macOS capture today.
+
 ## Next steps, in order
 
-1. ~~Test 4, Deck half~~ done on 1 December, PASS (`STATUS.md`).
-2. ~~Section C~~ and the cable stream of section D: done on 1 December. 85 fps PyroWave over the cable
-   with WoW, no loss (`STATUS.md`). The patched host accepts the client's mouse and keyboard
-   (Accessibility granted, injector ready); moving the pointer from the Deck is not yet tried.
-   **Next there:** raise PyroWave quality past the client's 2.0 bpp limit (host-side override), then
-   4:4:4 and 10-bit/HDR in the Metal backend. The owner asked for all three.
-3. **Decide the input split** (product item 9). Leading candidate, the owner's idea: Sony identity
-   for the controller over USB, Punktfunk's own mouse from the trackpads. It needs step 2 to pass and
-   a grab that takes sticks and buttons but leaves the trackpads to the client; that grab is not
-   built and not checked for feasibility.
-4. **Sections D and E:** the stream over the cable, then the plugin.
-5. Test 3 leftovers: the power log, optionally row 4 and row 8.
+1. **Owner runs the boot service installer** (unit-tested, never run on a Deck):
+   `sudo python3 ~/deckwire-src/deckwire/deck-plugin/scripts/deckwire-service.py install`.
+   Then check: starts at boot, charging, dock, sleep and wake.
+2. **"Cable" preset and the "Deckwire" Steam shortcut** (product item 15). Client closed, then write
+   the preset to `client-presets.json` (PyroWave, 4:4:4, forwarding off); the shortcut runs
+   `flatpak run io.unom.punktfunk --connect 10.77.90.2:9777 --fp <pin> --preset Cable --fullscreen`.
+   Not verified: a hand-written preset id, and this launch inside Game Mode. Steps:
+   `deck-plugin/README.md`.
+3. **Test `deckwire-14`:** `submit_us` should fall from 3.6 to 4.8 ms towards 0.1 ms.
+4. **Back buttons as client shortcuts** in Steam Input (product item 16): Ctrl+Alt+Shift+S stats,
+   +O menu, +Q release, +D leave. Until then: three-finger tap = stats, two-finger twist = menu
+   (from the source, not confirmed by the owner).
+5. **Signing:** the owner picks an own bundle ID; switch to Developer ID so grants survive builds
+   (fixes item 12). The owner may file the "HID Virtual Device" capability request; not needed for
+   the cable product.
+6. **CI:** get one green `deckwire mac-host` run for patches 10 to 14 when GitHub has runners.
+   `deckwire gadget`: race fix 16bcaf2 pushed, result not read yet.
+7. Latency: host pacing 4.2 ms and client display pace 8.3 ms are the next places to look.
+8. First try of the Decky plugin in Game Mode; later the panel should drive the boot service.
 
-Before any cable test on the Deck, after each restart:
-
-```sh
-sudo firewall-cmd --zone=trusted --change-interface=usb0
-```
-
-Without it the Deck's firewall rejects the Mac's DHCP request (product item 2). It is a runtime
-setting. If the Mac shows no device after `up`, replug the cable (product item 3).
+If the Mac shows no device after the gadget starts, replug the cable (product item 3; seen again
+once on 1 December).
 
 ## Working on the Deck from the Mac (since 1 December)
 
