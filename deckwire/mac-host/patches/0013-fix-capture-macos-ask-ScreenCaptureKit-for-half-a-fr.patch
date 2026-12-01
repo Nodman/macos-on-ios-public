@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deckwire <deckwire@localhost>
+Date: Tue, 1 Dec 2026 19:38:25 +0000
+Subject: [PATCH 13/13] fix(capture/macos): ask ScreenCaptureKit for half a
+ frame interval
+
+The stream asked for a minimum frame interval of exactly one session
+period. ScreenCaptureKit then skips a frame that lands a little early,
+so a 90 Hz virtual display gave the host 84 to 85 new frames a second
+and the picture judders when the camera turns.
+
+The minimum interval is now half a period. The display still makes at
+most its own rate. The host's capture credit grabs at the session rate
+and keeps the latest frame, so a faster source costs no extra encodes.
+---
+ crates/host/pf-capture/src/macos/mod.rs  |  9 +++++----
+ crates/host/pf-capture/src/macos/plan.rs | 18 ++++++++++++++++++
+ 2 files changed, 23 insertions(+), 4 deletions(-)
+
+diff --git a/crates/host/pf-capture/src/macos/mod.rs b/crates/host/pf-capture/src/macos/mod.rs
+index 46e919d..81fab73 100644
+--- a/crates/host/pf-capture/src/macos/mod.rs
++++ b/crates/host/pf-capture/src/macos/mod.rs
+@@ -157,21 +157,22 @@ pub(crate) fn open(opts: DisplayCaptureOpts) -> Result<Box<dyn Capturer>> {
+     }))
+ }
+ 
+-/// The stream's configuration: the session's size and rate, a short queue, no audio, the
+-/// requested buffer and the colour that matches what the encoder signals.
++/// The stream's configuration: the session's size, a minimum interval under its period
++/// ([`plan::interval_timescale`]), a short queue, no audio, the requested buffer and the colour
++/// that matches what the encoder signals.
+ fn configure(
+     opts: &DisplayCaptureOpts,
+     request: &plan::Request,
+     shows_cursor: bool,
+ ) -> Retained<SCStreamConfiguration> {
+-    let hz = opts.stream_hz.clamp(1, i32::MAX as u32) as i32;
++    let timescale = plan::interval_timescale(opts.stream_hz);
+     // SAFETY: setters on a configuration this function owns. The colour names are static
+     // strings, so they outlive it as the unretained setters require.
+     unsafe {
+         let config = SCStreamConfiguration::new();
+         config.setWidth(opts.width as usize);
+         config.setHeight(opts.height as usize);
+-        config.setMinimumFrameInterval(CMTime::new(1, hz));
++        config.setMinimumFrameInterval(CMTime::new(1, timescale));
+         config.setQueueDepth(QUEUE_DEPTH);
+         config.setPixelFormat(request.fourcc);
+         config.setPreservesAspectRatio(true);
+diff --git a/crates/host/pf-capture/src/macos/plan.rs b/crates/host/pf-capture/src/macos/plan.rs
+index 61d713d..188365a 100644
+--- a/crates/host/pf-capture/src/macos/plan.rs
++++ b/crates/host/pf-capture/src/macos/plan.rs
+@@ -109,6 +109,15 @@ pub(crate) fn delivered(code: u32) -> Option<PixelFormat> {
+     }
+ }
+ 
++/// The stream's minimum frame interval for a `hz` session, as a timescale: half a period.
++/// At exactly one period ScreenCaptureKit skips a frame that lands a little early, and a 90 Hz
++/// display then gives 84 to 85. The display still makes at most its own rate, and the host's
++/// capture credit grabs at the session rate.
++pub(crate) fn interval_timescale(hz: u32) -> i32 {
++    let hz = i32::try_from(hz.max(1)).unwrap_or(i32::MAX);
++    hz.saturating_mul(2)
++}
++
+ /// A rectangle, `x, y, w, h`.
+ pub(crate) type Rect = [f64; 4];
+ 
+@@ -149,6 +158,15 @@ pub(crate) fn unpremultiply(rgba: &mut [u8]) {
+ mod tests {
+     use super::*;
+ 
++    /// Half the session's period, so jitter cannot cost a frame; no zero and no overflow.
++    #[test]
++    fn the_minimum_interval_is_half_a_period() {
++        assert_eq!(interval_timescale(90), 180);
++        assert_eq!(interval_timescale(60), 120);
++        assert_eq!(interval_timescale(0), 2);
++        assert_eq!(interval_timescale(u32::MAX), i32::MAX);
++    }
++
+     fn out(hdr: bool, ten_bit_sdr: bool, chroma_444: bool, full_range: bool) -> OutputFormat {
+         OutputFormat {
+             hdr,

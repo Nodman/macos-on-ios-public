@@ -14,6 +14,9 @@
 //   decode_check --p010 <dir> <width> <height> <min luma dB> <min chroma dB>
 //       the HDR smoke test's dump (`<dir>/hdr`): `in-<n>.p010` holds little-endian 16-bit
 //       words, 10-bit codes in the high bits. Decodes to r16Unorm, PSNR on 10-bit codes.
+//   decode_check --yuv444 <dir> <width> <height> <min luma dB> <min chroma dB>
+//       the 4:4:4 smoke test's dump (`<dir>/444`): `in-<n>.yuv444` holds full-size Y', Cb and
+//       Cr planes, one after another. Decodes at 4:4:4.
 //   decode_check --stream <file> [max frames] [window bytes]
 //       a concatenated PyroWave stream (a client dump, e.g. punktfunk-probe --out): counts the
 //       frames that parse and decode. With [window bytes], the AUs are Punktfunk's
@@ -96,7 +99,7 @@ struct Decoder
 	int w = 0, h = 0;
 	size_t sample = 1;
 
-	bool init(int width, int height, bool sixteen = false)
+	bool init(int width, int height, bool sixteen = false, bool c444 = false)
 	{
 		w = width;
 		h = height;
@@ -121,7 +124,7 @@ struct Decoder
 		dinfo.device = dev;
 		dinfo.width = w;
 		dinfo.height = h;
-		dinfo.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
+		dinfo.chroma = c444 ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420;
 		r = pyrowave_decoder_create(&dinfo, &dec);
 		if (r != PYROWAVE_SUCCESS)
 		{
@@ -130,7 +133,7 @@ struct Decoder
 		}
 		for (int i = 0; i < 3; i++)
 		{
-			int pw = i ? w / 2 : w, ph = i ? h / 2 : h;
+			int pw = i && !c444 ? w / 2 : w, ph = i && !c444 ? h / 2 : h;
 			MTLTextureDescriptor *d = [MTLTextureDescriptor
 					texture2DDescriptorWithPixelFormat:sixteen ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm
 					                             width:NSUInteger(pw)
@@ -223,14 +226,22 @@ struct Decoder
 	}
 };
 
-int check_dir(const char *dir, int w, int h, double min_luma, double min_chroma, bool p010)
+enum class Layout
 {
+	Nv12,
+	P010,
+	Yuv444,
+};
+
+int check_dir(const char *dir, int w, int h, double min_luma, double min_chroma, Layout layout)
+{
+	const bool p010 = layout == Layout::P010, c444 = layout == Layout::Yuv444;
 	Decoder d;
-	if (!d.init(w, h, p010))
+	if (!d.init(w, h, p010, c444))
 		return 1;
-	const size_t luma = size_t(w) * size_t(h), chroma = luma / 4;
+	const size_t luma = size_t(w) * size_t(h), chroma = c444 ? luma : luma / 4;
 	const size_t sample = p010 ? 2 : 1;
-	const std::string ext = p010 ? ".p010" : ".nv12";
+	const std::string ext = p010 ? ".p010" : c444 ? ".yuv444" : ".nv12";
 	int frames = 0, failures = 0;
 	for (int n = 0; n < 1000; n++)
 	{
@@ -264,6 +275,15 @@ int check_dir(const char *dir, int w, int h, double min_luma, double min_chroma,
 			cr = psnr10(d.plane16(2), v_in, chroma, 2);
 			cb_swapped = psnr10(d.plane16(1), v_in, chroma, 2);
 			cr_swapped = psnr10(d.plane16(2), u_in, chroma, 2);
+		}
+		else if (c444)
+		{
+			const uint8_t *u_in = in.data() + luma, *v_in = in.data() + 2 * luma;
+			y = psnr(d.plane(0), in.data(), luma);
+			cb = psnr(d.plane(1), u_in, chroma);
+			cr = psnr(d.plane(2), v_in, chroma);
+			cb_swapped = psnr(d.plane(1), v_in, chroma);
+			cr_swapped = psnr(d.plane(2), u_in, chroma);
 		}
 		else
 		{
@@ -446,14 +466,18 @@ int main(int argc, char **argv)
 		if (argc >= 3 && strcmp(argv[1], "--stream") == 0)
 			return check_stream(argv[2], argc >= 4 ? atoi(argv[3]) : 1000000,
 			                    argc >= 5 ? size_t(atoi(argv[4])) : 0);
-		const bool p010 = argc == 7 && strcmp(argv[1], "--p010") == 0;
-		if (argc != 6 && !p010)
+		Layout layout = Layout::Nv12;
+		if (argc == 7 && strcmp(argv[1], "--p010") == 0)
+			layout = Layout::P010;
+		else if (argc == 7 && strcmp(argv[1], "--yuv444") == 0)
+			layout = Layout::Yuv444;
+		else if (argc != 6)
 		{
-			fprintf(stderr, "usage: %s [--p010] <dir> <width> <height> <min luma dB> <min chroma dB>\n"
+			fprintf(stderr, "usage: %s [--p010 | --yuv444] <dir> <width> <height> <min luma dB> <min chroma dB>\n"
 			                "       %s --stream <file> [max frames] [window bytes]\n", argv[0], argv[0]);
 			return 2;
 		}
-		char **a = argv + (p010 ? 1 : 0);
-		return check_dir(a[1], atoi(a[2]), atoi(a[3]), atof(a[4]), atof(a[5]), p010);
+		char **a = argv + (argc == 7 ? 1 : 0);
+		return check_dir(a[1], atoi(a[2]), atoi(a[3]), atof(a[4]), atof(a[5]), layout);
 	}
 }

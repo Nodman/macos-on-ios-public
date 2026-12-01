@@ -1,0 +1,1211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deckwire <deckwire@localhost>
+Date: Tue, 1 Dec 2026 19:32:02 +0000
+Subject: [PATCH 12/12] feat(host/encode): encode PyroWave 4:4:4 on macOS
+
+A macOS host offered PyroWave at 4:2:0 only. Capture already gives a
+4:4:4 session BGRA; the Metal encoder takes 4:4:4 as three 8-bit
+planes. One Metal compute pass now converts the BGRA into three
+IOSurface planes, Y', Cb and Cr, BT.709 full range, with the
+coefficients of the Linux rgb2yuv444.comp. It waits for the GPU before
+the encode, since PyroWave's Metal API takes no event.
+
+can_encode_444 answers yes for PyroWave on Apple silicon. The backend
+opens 8-bit SDR 4:4:4 and takes BGRA buffers in that session. 10-bit
+4:4:4 stays refused; a 10-bit session on macOS stays 4:2:0.
+
+Local patch 0002 sizes the Metal encoder's payload buffer for 4:4:4,
+as pyrowave-sys patch 0001 does for Vulkan: wavelet_quant writes it
+with no bounds check, and the 4:2:0 size is half what 4:4:4 needs.
+
+4:2:0 sessions are unchanged: their smoke-test AUs are byte-identical.
+---
+ Cargo.lock                                    |   3 +
+ .../0002-payload-data-444-sizing.patch        |  27 ++
+ .../vendor/pyrowave-metal/DECKWIRE-VENDOR.txt |   5 +-
+ .../vendor/pyrowave-metal/pyrowave_encoder.mm |   6 +-
+ crates/host/pf-encode/Cargo.toml              |   7 +
+ .../pf-encode/src/enc/macos/pyrowave_metal.rs | 190 ++++++++--
+ .../src/enc/macos/pyrowave_metal_csc.rs       | 346 ++++++++++++++++++
+ .../src/enc/macos/pyrowave_metal_mode.rs      | 168 +++++++--
+ crates/host/pf-encode/src/lib.rs              |   7 +-
+ crates/host/pf-encode/src/resolve.rs          |   8 +-
+ crates/host/pf-encode/src/resolve/macos.rs    |  13 +-
+ .../host/punktfunk-host/src/native/bitrate.rs |  34 ++
+ 12 files changed, 737 insertions(+), 77 deletions(-)
+ create mode 100644 crates/codec/pyrowave-metal-sys/patches/0002-payload-data-444-sizing.patch
+ create mode 100644 crates/host/pf-encode/src/enc/macos/pyrowave_metal_csc.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 760d8a6..3ad0c56 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3807,6 +3807,9 @@ dependencies = [
+  "objc2-core-foundation",
+  "objc2-core-media",
+  "objc2-core-video",
++ "objc2-foundation",
++ "objc2-io-surface",
++ "objc2-metal",
+  "objc2-video-toolbox",
+  "openh264",
+  "pf-bitstream",
+diff --git a/crates/codec/pyrowave-metal-sys/patches/0002-payload-data-444-sizing.patch b/crates/codec/pyrowave-metal-sys/patches/0002-payload-data-444-sizing.patch
+new file mode 100644
+index 0000000..cab0014
+--- /dev/null
++++ b/crates/codec/pyrowave-metal-sys/patches/0002-payload-data-444-sizing.patch
+@@ -0,0 +1,27 @@
++Size payload_data for 4:4:4 — DECKWIRE LOCAL PATCH, a fix.
++
++Not upstream. The Metal twin of crates/codec/pyrowave-sys/patches/0001-payload-data-444-sizing.patch.
++create_encode_buffers sizes payload_data at aligned_width * aligned_height * 2 bytes for any
++chroma. 4:4:4 carries 3 samples a pixel against 4:2:0's 1.5, so the same headroom needs twice
++the bytes. wavelet_quant claims its space with an atomic add on payload_data.counter and writes
++it with no bounds check, so busy 4:4:4 content can overrun the buffer on the GPU whatever the
++rate target. Punktfunk found and validated the Vulkan twin on real 4:4:4 content.
++
++diff --git a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm
++index 512c3fd..e9d3db4 100644
++--- a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm
+++++ b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm
++@@ -425,8 +425,12 @@ bool create_encode_buffers(pyrowave_encoder encoder)
++ 		  size_t(layout.block_count_8x8) * sizeof(BlockMeta), "pyrowave-block-meta" },
++ 		// Worst case estimate, same as the Vulkan encoder's. The first two words are
++ 		// allocation counters and the coefficient payload starts at byte 8.
+++		// DECKWIRE PATCH 0002: 4:4:4 has twice 4:2:0's samples, so twice the bytes, as
+++		// pyrowave-sys patch 0001 does; wavelet_quant writes here without a bounds check.
++ 		{ &encoder->payload_data,
++-		  size_t(layout.aligned_width) * size_t(layout.aligned_height) * 2, "pyrowave-payload" },
+++		  size_t(layout.aligned_width) * size_t(layout.aligned_height) *
+++		          (layout.chroma == ChromaSubsampling::Chroma444 ? 4 : 2),
+++		  "pyrowave-payload" },
++ 		{ &encoder->quant_buffer,
++ 		  size_t(layout.block_count_32x32) * sizeof(uint32_t), "pyrowave-quant" },
++ 		{ &encoder->bucket_buffer, bucket_buffer_size(layout), "pyrowave-buckets" },
+diff --git a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt
+index 6cbe1a9..3be0037 100644
+--- a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt
++++ b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt
+@@ -32,9 +32,10 @@ Local patches (crates/codec/pyrowave-metal-sys/patches/, re-applied on re-vendor
+     words (16 ushort 8x8 costs) and never rises with the quant level, so the
+     subtraction never wraps. The clamp keeps the Metal shader equal to the
+     Vulkan one Punktfunk ships, should either assumption change upstream.
++  0002-payload-data-444-sizing.patch — the Metal twin of pyrowave-sys patch 0001, a
++    fix. payload_data is sized for 4:2:0 (width * height * 2); 4:4:4 needs twice that,
++    and wavelet_quant writes it with no bounds check. Doubled for 4:4:4.
+ 
+ Upstream issues this fork works around in Rust instead of patching:
+-  - payload_data is sized for 4:2:0 (pyrowave-sys patch 0001 fixes the Vulkan
+-    twin). The Mac host refuses 4:4:4, so the unpatched size is never used.
+   - The sequence header's colour bits are zero (full range, BT.709, centre
+     siting). The host stamps left siting, as the Linux and Windows hosts do.
+diff --git a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm
+index 512c3fd..e9d3db4 100644
+--- a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm
++++ b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm
+@@ -425,8 +425,12 @@ bool create_encode_buffers(pyrowave_encoder encoder)
+ 		  size_t(layout.block_count_8x8) * sizeof(BlockMeta), "pyrowave-block-meta" },
+ 		// Worst case estimate, same as the Vulkan encoder's. The first two words are
+ 		// allocation counters and the coefficient payload starts at byte 8.
++		// DECKWIRE PATCH 0002: 4:4:4 has twice 4:2:0's samples, so twice the bytes, as
++		// pyrowave-sys patch 0001 does; wavelet_quant writes here without a bounds check.
+ 		{ &encoder->payload_data,
+-		  size_t(layout.aligned_width) * size_t(layout.aligned_height) * 2, "pyrowave-payload" },
++		  size_t(layout.aligned_width) * size_t(layout.aligned_height) *
++		          (layout.chroma == ChromaSubsampling::Chroma444 ? 4 : 2),
++		  "pyrowave-payload" },
+ 		{ &encoder->quant_buffer,
+ 		  size_t(layout.block_count_32x32) * sizeof(uint32_t), "pyrowave-quant" },
+ 		{ &encoder->bucket_buffer, bucket_buffer_size(layout), "pyrowave-buckets" },
+diff --git a/crates/host/pf-encode/Cargo.toml b/crates/host/pf-encode/Cargo.toml
+index a0210f7..f32c3a7 100644
+--- a/crates/host/pf-encode/Cargo.toml
++++ b/crates/host/pf-encode/Cargo.toml
+@@ -86,6 +86,10 @@ objc2-video-toolbox = { workspace = true }
+ # pool every call into it runs in. Only under `pyrowave`.
+ pyrowave-metal-sys = { path = "../../codec/pyrowave-metal-sys", optional = true }
+ objc2 = { workspace = true, optional = true }
++# 4:4:4 PyroWave input: one Metal pass from BGRA to three planes (pyrowave_metal_csc.rs).
++objc2-foundation = { workspace = true, optional = true }
++objc2-io-surface = { workspace = true, optional = true }
++objc2-metal = { workspace = true, optional = true }
+ 
+ [features]
+ default = []
+@@ -99,6 +103,9 @@ pyrowave = [
+     "dep:pyrowave-sys",
+     "dep:pyrowave-metal-sys",
+     "dep:objc2",
++    "dep:objc2-foundation",
++    "dep:objc2-io-surface",
++    "dep:objc2-metal",
+     "pf-encode-core/pyrowave",
+     "pf-encode-win/pyrowave",
+ ]
+diff --git a/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs b/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
+index 1315abf..5c55ea2 100644
+--- a/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
++++ b/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
+@@ -20,7 +20,8 @@
+ //! creation compiles the decode shaders and the first encoder's the encode ones, from MSL source,
+ //! on the opening thread; both log how long they took.
+ 
+-use crate::pyrowave_metal_mode::{check_frame, check_open, pq};
++use crate::pyrowave_metal_csc::Csc;
++use crate::pyrowave_metal_mode::{check_frame, check_open, pq, Input};
+ use crate::pyrowave_wire::{build_au, packetize_frame, AuStream, EncodedFrameQuery, FrameBudget};
+ use crate::{EncodedFrame, Encoder, EncoderCaps, OpenParams, TerminalEncoderError};
+ use anyhow::{anyhow, bail, ensure, Result};
+@@ -185,9 +186,9 @@ struct InFlight {
+     /// Submit-time cap and chunking; a later retarget cannot change this frame's AU.
+     cap: usize,
+     wire_chunk: Option<usize>,
+-    /// Keeps the captured buffer, and the IOSurface the GPU reads, out of the capture pool
+-    /// until the encode completes.
+-    _buffer: CFRetained<CVPixelBuffer>,
++    /// Keeps the captured buffer and any 4:4:4 planes, the IOSurfaces the GPU reads, out of
++    /// their pools until the encode completes.
++    _held: Vec<CFRetained<CVPixelBuffer>>,
+ }
+ 
+ pub(crate) struct PyroWaveMetalEncoder {
+@@ -195,8 +196,10 @@ pub(crate) struct PyroWaveMetalEncoder {
+     dev: pw::pyrowave_device,
+     width: u32,
+     height: u32,
+-    /// The session's depth: P010 buffers at 10-bit, NV12 at 8-bit.
+-    ten_bit: bool,
++    /// The capture buffer the session takes.
++    input: Input,
++    /// BGRA to three planes, in a 4:4:4 session.
++    csc: Option<Csc>,
+     /// BT.2020 PQ, stamped on every frame's sequence header.
+     pq: bool,
+     budget: FrameBudget,
+@@ -206,7 +209,7 @@ pub(crate) struct PyroWaveMetalEncoder {
+     inflight: Option<InFlight>,
+     /// A frame `reset` forfeited while its encode may still be on the GPU, held until the next
+     /// packetize has waited for the queue that runs it.
+-    abandoned: Option<CFRetained<CVPixelBuffer>>,
++    abandoned: Option<Vec<CFRetained<CVPixelBuffer>>>,
+     pending: VecDeque<EncodedFrame>,
+     perf_at: Option<Instant>,
+     /// Whether the first capture buffer's colour tags have been logged.
+@@ -221,12 +224,18 @@ unsafe impl Send for PyroWaveMetalEncoder {}
+ impl PyroWaveMetalEncoder {
+     pub(crate) fn open(p: &OpenParams) -> Result<PyroWaveMetalEncoder> {
+         check_open(p)?;
++        let input = Input::of(p);
++        let csc = (input == Input::Bgra).then(Csc::new).transpose()?;
+         let dev = device()?;
+         let info = pw::pyrowave_encoder_create_info {
+             device: dev,
+             width: p.width as i32,
+             height: p.height as i32,
+-            chroma: pw::PYROWAVE_CHROMA_SUBSAMPLING_420,
++            chroma: if input == Input::Bgra {
++                pw::PYROWAVE_CHROMA_SUBSAMPLING_444
++            } else {
++                pw::PYROWAVE_CHROMA_SUBSAMPLING_420
++            },
+         };
+         let mut enc: pw::pyrowave_encoder = ptr::null_mut();
+         let t0 = Instant::now();
+@@ -247,17 +256,19 @@ impl PyroWaveMetalEncoder {
+             height = p.height,
+             fps,
+             bit_depth = p.bit_depth,
++            chroma = if csc.is_some() { "4:4:4" } else { "4:2:0" },
+             colour = if pq { "BT.2020 PQ" } else { "BT.709" },
+             budget_kib = budget.bytes / 1024,
+             create_ms,
+-            "pyrowave-metal encoder open (4:2:0, full range)"
++            "pyrowave-metal encoder open (full range)"
+         );
+         Ok(PyroWaveMetalEncoder {
+             enc,
+             dev,
+             width: p.width,
+             height: p.height,
+-            ten_bit: p.bit_depth >= 10,
++            input,
++            csc,
+             pq,
+             budget,
+             stream: AuStream::default(),
+@@ -332,8 +343,8 @@ impl PyroWaveMetalEncoder {
+         );
+     }
+ 
+-    /// `PUNKTFUNK_PERF`: PyroWave's GPU time per pass, every [`PERF_EVERY`]. The first report
+-    /// turns its collection on.
++    /// `PUNKTFUNK_PERF`: PyroWave's GPU time per pass, and the 4:4:4 conversion's, every
++    /// [`PERF_EVERY`]. The first report turns PyroWave's collection on.
+     fn report_perf(&mut self) {
+         if !pf_host_config::config().perf {
+             return;
+@@ -355,6 +366,12 @@ impl PyroWaveMetalEncoder {
+                 true,
+             )
+         });
++        if let Some(csc) = &mut self.csc {
++            tracing::info!(
++                mean_us = csc.take_mean_us(),
++                "pyrowave-metal 4:4:4 conversion per frame (GPU wait included)"
++            );
++        }
+     }
+ }
+ 
+@@ -376,24 +393,32 @@ impl Encoder for PyroWaveMetalEncoder {
+             fourcc,
+             size,
+             (self.width, self.height),
+-            self.ten_bit,
++            self.input,
+         )?;
+-        let surface = CVPixelBufferGetIOSurface(Some(buffer))
+-            .ok_or_else(|| anyhow!("pyrowave-metal: the capture buffer has no IOSurface"))?;
+         // The next encode overwrites this one's result: packetize it first.
+         self.retire()?;
+-        let input = pw::pyrowave_gpu_input {
+-            planes: [
+-                ptr::from_ref(&*surface).cast_mut().cast(),
+-                ptr::null_mut(),
+-                ptr::null_mut(),
+-            ],
+-        };
++        let mut held = vec![buffer.clone()];
++        if let Some(csc) = &mut self.csc {
++            held.extend(csc.convert(buffer)?);
++        }
++        let surfaces = held
++            .iter()
++            .skip(usize::from(self.csc.is_some()))
++            .map(|b| {
++                CVPixelBufferGetIOSurface(Some(b))
++                    .ok_or_else(|| anyhow!("pyrowave-metal: an input buffer has no IOSurface"))
++            })
++            .collect::<Result<Vec<_>>>()?;
++        let mut planes = [ptr::null_mut(); 3];
++        for (plane, surface) in planes.iter_mut().zip(&surfaces) {
++            *plane = ptr::from_ref(&**surface).cast_mut().cast();
++        }
++        let input = pw::pyrowave_gpu_input { planes };
+         let rc = pw::pyrowave_rate_control {
+             maximum_bitstream_size: self.budget.rate_control(self.stream.wire_chunk.is_some()),
+         };
+-        // SAFETY: a live encoder on this thread only. `surface` retains the IOSurface through
+-        // the call, which wraps it in textures the committed command buffer retains.
++        // SAFETY: a live encoder on this thread only. `surfaces` retains the IOSurfaces through
++        // the call, which wraps them in textures the committed command buffer retains.
+         let r =
+             autoreleasepool(|_| unsafe { pw::pyrowave_encoder_encode_gpu(self.enc, &input, &rc) });
+         check(r, "encode_gpu")?;
+@@ -401,7 +426,7 @@ impl Encoder for PyroWaveMetalEncoder {
+             pts_ns: frame.pts_ns,
+             cap: self.budget.bytes + BS_SLACK,
+             wire_chunk: self.stream.wire_chunk,
+-            _buffer: buffer.clone(),
++            _held: held,
+         });
+         Ok(())
+     }
+@@ -409,7 +434,10 @@ impl Encoder for PyroWaveMetalEncoder {
+     fn caps(&self) -> EncoderCaps {
+         // No RFI: every frame is intra. ScreenCaptureKit draws the pointer; this backend never
+         // reads `frame.cursor`, and it encodes the captured size as it is.
+-        EncoderCaps::default()
++        EncoderCaps {
++            chroma_444: self.csc.is_some(),
++            ..EncoderCaps::default()
++        }
+     }
+ 
+     fn poll(&mut self) -> Result<Option<EncodedFrame>> {
+@@ -441,7 +469,7 @@ impl Encoder for PyroWaveMetalEncoder {
+     fn reset(&mut self) -> bool {
+         self.stream.reset();
+         if let Some(fr) = self.inflight.take() {
+-            self.abandoned = Some(fr._buffer);
++            self.abandoned = Some(fr._held);
+         }
+         self.pending.clear();
+         true
+@@ -486,11 +514,12 @@ impl Drop for PyroWaveMetalEncoder {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::pyrowave_metal_mode::bt709_full;
+     use crate::pyrowave_wire::unwindow;
+     use crate::videotoolbox::{copy_into, new_pixel_buffer};
+     use crate::{ChromaFormat, Codec};
+     use objc2_core_video::{
+-        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
++        kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+         kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+     };
+     use pf_frame::{PixelBufferFrame, PixelFormat};
+@@ -719,4 +748,109 @@ mod tests {
+             .expect_err("NV12 in an HDR session");
+         assert!(e.downcast_ref::<TerminalEncoderError>().is_some(), "{e:#}");
+     }
++
++    /// Frame `n` for a 4:4:4 session, as RGB: an XOR texture in red that moves with `n`, green a
++    /// horizontal ramp, blue a falling vertical one, and one-pixel magenta stripes, the detail
++    /// 4:2:0 loses.
++    fn rgb444(n: u32) -> Vec<[u8; 3]> {
++        let (w, h) = (W as usize, H as usize);
++        (0..w * h)
++            .map(|i| {
++                let (x, y) = (i % w, i / w);
++                if x % 8 == 0 {
++                    return [255, 0, 255];
++                }
++                [
++                    (x ^ y).wrapping_add(n as usize * 8) as u8,
++                    (x * 255 / w) as u8,
++                    (255 - y * 255 / h) as u8,
++                ]
++            })
++            .collect()
++    }
++
++    /// A BGRA IOSurface buffer holding `rgb`, as capture delivers it for 4:4:4.
++    fn frame444(n: u32, rgb: &[[u8; 3]]) -> CapturedFrame {
++        let (w, h) = (W as usize, H as usize);
++        let bgra: Vec<u8> = rgb.iter().flat_map(|&[r, g, b]| [b, g, r, 255]).collect();
++        let buffer = new_pixel_buffer(w, h, kCVPixelFormatType_32BGRA).expect("pixel buffer");
++        copy_into(&buffer, &[(&bgra, w * 4, h)]).expect("fill");
++        CapturedFrame {
++            width: W,
++            height: H,
++            pts_ns: u64::from(n) * 11_111_111,
++            format: PixelFormat::Bgra,
++            payload: FramePayload::PixelBuffer(PixelBufferFrame(buffer)),
++            cursor: None,
++            provenance: Default::default(),
++        }
++    }
++
++    /// With `DECKWIRE_PYROWAVE_DUMP=<dir>`, the 4:4:4 frames go to `<dir>/444`: `in-<n>.yuv444`
++    /// (the CPU twin's Y', Cb and Cr planes, one after another) and `au-<n>.bin`, for
++    /// `decode_check --yuv444`. That checks the GPU conversion and the codec together.
++    fn dump444(n: u32, rgb: &[[u8; 3]], bitstream: &[u8]) {
++        let Some(dir) = std::env::var_os("DECKWIRE_PYROWAVE_DUMP") else {
++            return;
++        };
++        let dir = std::path::Path::new(&dir).join("444");
++        std::fs::create_dir_all(&dir).expect("dump dir");
++        let yuv: Vec<[u8; 3]> = rgb.iter().map(|&px| bt709_full(px)).collect();
++        let planes: Vec<u8> = (0..3)
++            .flat_map(|c| yuv.iter().map(move |px| px[c]))
++            .collect();
++        std::fs::write(dir.join(format!("in-{n}.yuv444")), planes).expect("dump input");
++        std::fs::write(dir.join(format!("au-{n}.bin")), bitstream).expect("dump AU");
++    }
++
++    /// A 4:4:4 session: BGRA buffers encode, and every AU's sequence header says 4:4:4, BT.709,
++    /// full range. An NV12 buffer ends the session.
++    #[test]
++    #[ignore = "needs a Mac with a Metal GPU"]
++    fn a_bgra_buffer_encodes_into_a_444_au() {
++        let p = OpenParams {
++            format: PixelFormat::Bgra,
++            chroma: ChromaFormat::Yuv444,
++            bitrate_bps: 300_000_000,
++            ..params()
++        };
++        let mut enc = PyroWaveMetalEncoder::open(&p).expect("open");
++        assert!(enc.caps().chroma_444);
++        let budget = enc.budget.bytes;
++        let mut sequences = Vec::new();
++        for n in 0..4 {
++            let rgb = rgb444(n);
++            enc.submit(&frame444(n, &rgb)).expect("submit");
++            let au = enc.poll().expect("poll").expect("an AU per frame");
++            assert!(
++                au.data.len() <= budget,
++                "{} B over {budget} B",
++                au.data.len()
++            );
++            let (w, h, seq, c444, colour) = sequence_header(&au.data);
++            assert_eq!((w, h, c444, colour), (W, H, true, 0x10), "frame {n}");
++            sequences.push(seq);
++            dump444(n, &rgb, &au.data);
++            println!(
++                "4:4:4 frame {n}: {} B of {budget} B, sequence {seq}",
++                au.data.len()
++            );
++        }
++        for pair in sequences.windows(2) {
++            assert_eq!(pair[1], (pair[0] + 1) & 7, "sequences {sequences:?}");
++        }
++
++        enc.set_wire_chunking(1408);
++        let rgb = rgb444(4);
++        enc.submit(&frame444(4, &rgb)).expect("submit chunked");
++        let au = enc.poll().expect("poll").expect("a chunked AU");
++        let blocks = unwindow(&au.data, 1408).expect("well-formed windows");
++        assert!(sequence_header(&blocks).3);
++        dump444(4, &rgb, &blocks);
++
++        let e = enc
++            .submit(&frame(5, &planes(5)))
++            .expect_err("NV12 in a 4:4:4 session");
++        assert!(e.downcast_ref::<TerminalEncoderError>().is_some(), "{e:#}");
++    }
+ }
+diff --git a/crates/host/pf-encode/src/enc/macos/pyrowave_metal_csc.rs b/crates/host/pf-encode/src/enc/macos/pyrowave_metal_csc.rs
+new file mode 100644
+index 0000000..51d352c
+--- /dev/null
++++ b/crates/host/pf-encode/src/enc/macos/pyrowave_metal_csc.rs
+@@ -0,0 +1,346 @@
++//! 4:4:4 input for the Metal PyroWave encoder. Capture delivers `BGRA` for a 4:4:4 session; one
++//! compute pass writes it as three full-size 8-bit planes, Y', Cb and Cr, BT.709 full range, with
++//! the coefficients of Linux's `rgb2yuv444.comp` (`pyrowave_metal_mode::bt709_full` is the CPU
++//! twin). Each plane is its own IOSurface: the encoder's three-plane input, read as `R8Unorm`.
++//!
++//! The pass runs on its own queue and waits for the GPU: PyroWave's Metal API takes no event to
++//! wait on, and the encoder reads the planes next. The planes come from a pool, so a frame the
++//! encoder may still read keeps its own set.
++
++use anyhow::{anyhow, bail, Context, Result};
++use objc2::rc::Retained;
++use objc2::runtime::ProtocolObject;
++use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
++use objc2_core_video::{
++    kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
++    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_OneComponent8,
++    CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetIOSurface, CVPixelBufferGetWidth,
++    CVPixelBufferPool,
++};
++use objc2_foundation::NSString;
++use objc2_io_surface::IOSurfaceRef;
++use objc2_metal::{
++    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
++    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
++    MTLLibrary, MTLPixelFormat, MTLSize, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
++};
++use std::ptr::NonNull;
++use std::sync::OnceLock;
++use std::time::Instant;
++
++const SHADER: &str = r#"
++#include <metal_stdlib>
++using namespace metal;
++
++kernel void csc444(texture2d<float, access::read> src [[texture(0)]],
++                   texture2d<float, access::write> y [[texture(1)]],
++                   texture2d<float, access::write> cb [[texture(2)]],
++                   texture2d<float, access::write> cr [[texture(3)]],
++                   uint2 gid [[thread_position_in_grid]]) {
++    if (gid.x >= y.get_width() || gid.y >= y.get_height()) { return; }
++    const uint2 last = uint2(src.get_width() - 1, src.get_height() - 1);
++    const float3 c = src.read(min(gid, last)).rgb;
++    y.write(float4(dot(c, float3(0.2126, 0.7152, 0.0722))), gid);
++    cb.write(float4(128.0 / 255.0 + dot(c, float3(-0.1146, -0.3854, 0.5000))), gid);
++    cr.write(float4(128.0 / 255.0 + dot(c, float3(0.5000, -0.4542, -0.0458))), gid);
++}
++"#;
++
++/// Threads a side in one group; the kernel returns for those past the picture.
++const GROUP: usize = 16;
++
++/// The compiled kernel and its queue, made once per process: compiling takes a few hundred
++/// milliseconds.
++struct Gpu {
++    device: Retained<ProtocolObject<dyn MTLDevice>>,
++    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
++    pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
++}
++
++// SAFETY: a Metal device, command queue and pipeline state may each be used from any thread;
++// this holds no command buffer or encoder.
++unsafe impl Send for Gpu {}
++// SAFETY: as above; nothing here changes after `new`.
++unsafe impl Sync for Gpu {}
++
++impl Gpu {
++    fn shared() -> Result<&'static Gpu> {
++        static GPU: OnceLock<std::result::Result<Gpu, String>> = OnceLock::new();
++        let made = GPU.get_or_init(|| Gpu::new().map_err(|e| format!("{e:#}")));
++        made.as_ref().map_err(|e| anyhow!("{e}"))
++    }
++
++    fn new() -> Result<Gpu> {
++        let device = MTLCreateSystemDefaultDevice().context("no Metal device")?;
++        let queue = device.newCommandQueue().context("make a Metal queue")?;
++        let library = device
++            .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
++            .map_err(|e| anyhow!("compile the 4:4:4 kernel: {}", e.localizedDescription()))?;
++        let function = library
++            .newFunctionWithName(&NSString::from_str("csc444"))
++            .context("find the 4:4:4 kernel")?;
++        let pipeline = device
++            .newComputePipelineStateWithFunction_error(&function)
++            .map_err(|e| anyhow!("build the 4:4:4 pipeline: {}", e.localizedDescription()))?;
++        Ok(Gpu {
++            device,
++            queue,
++            pipeline,
++        })
++    }
++}
++
++/// One encoder's conversion: its plane pool and timing.
++pub(crate) struct Csc {
++    gpu: &'static Gpu,
++    /// One-component 8-bit buffers of the last frame size.
++    pool: Option<(usize, usize, CFRetained<CVPixelBufferPool>)>,
++    /// Frames converted and the microseconds they took, since the last [`Self::take_mean_us`].
++    spent: (u64, u64),
++}
++
++impl Csc {
++    pub(crate) fn new() -> Result<Csc> {
++        Ok(Csc {
++            gpu: Gpu::shared()?,
++            pool: None,
++            spent: (0, 0),
++        })
++    }
++
++    /// The mean time one [`Self::convert`] took since the last call, in microseconds, GPU wait
++    /// included.
++    pub(crate) fn take_mean_us(&mut self) -> u64 {
++        let (frames, us) = std::mem::take(&mut self.spent);
++        us / frames.max(1)
++    }
++
++    /// `src` (BGRA) as three new full-size planes: Y', Cb, Cr. Returns once the GPU has written
++    /// them.
++    pub(crate) fn convert(
++        &mut self,
++        src: &CVPixelBuffer,
++    ) -> Result<[CFRetained<CVPixelBuffer>; 3]> {
++        let start = Instant::now();
++        let out = self.run(src)?;
++        self.spent.0 += 1;
++        self.spent.1 += start.elapsed().as_micros() as u64;
++        Ok(out)
++    }
++
++    fn run(&mut self, src: &CVPixelBuffer) -> Result<[CFRetained<CVPixelBuffer>; 3]> {
++        let (w, h) = (CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src));
++        let planes = [self.buffer(w, h)?, self.buffer(w, h)?, self.buffer(w, h)?];
++        let from =
++            CVPixelBufferGetIOSurface(Some(src)).context("the captured buffer has no surface")?;
++        let source = texture(
++            &self.gpu.device,
++            &from,
++            MTLPixelFormat::BGRA8Unorm,
++            (w, h),
++            false,
++        )?;
++        let mut targets = Vec::with_capacity(3);
++        for plane in &planes {
++            let to = CVPixelBufferGetIOSurface(Some(plane)).context("a plane has no surface")?;
++            targets.push(texture(
++                &self.gpu.device,
++                &to,
++                MTLPixelFormat::R8Unorm,
++                (w, h),
++                true,
++            )?);
++        }
++        let commands = (self.gpu.queue.commandBuffer()).context("make a command buffer")?;
++        let pass = commands
++            .computeCommandEncoder()
++            .context("make a compute pass")?;
++        pass.setComputePipelineState(&self.gpu.pipeline);
++        // SAFETY: four live textures at the indices the kernel declares, each retained past
++        // `waitUntilCompleted`.
++        unsafe {
++            for (index, t) in std::iter::once(&source).chain(&targets).enumerate() {
++                pass.setTexture_atIndex(Some(t), index);
++            }
++        }
++        let groups = MTLSize {
++            width: w.div_ceil(GROUP),
++            height: h.div_ceil(GROUP),
++            depth: 1,
++        };
++        let side = MTLSize {
++            width: GROUP,
++            height: GROUP,
++            depth: 1,
++        };
++        pass.dispatchThreadgroups_threadsPerThreadgroup(groups, side);
++        pass.endEncoding();
++        commands.commit();
++        commands.waitUntilCompleted();
++        if commands.status() != MTLCommandBufferStatus::Completed {
++            let why = commands
++                .error()
++                .map(|e| e.localizedDescription().to_string());
++            bail!(
++                "the 4:4:4 conversion did not complete: {}",
++                why.unwrap_or_default()
++            );
++        }
++        Ok(planes)
++    }
++
++    /// A plane of `w` by `h` from the pool, which is made again when the size changes.
++    fn buffer(&mut self, w: usize, h: usize) -> Result<CFRetained<CVPixelBuffer>> {
++        if !matches!(&self.pool, Some((pw, ph, _)) if (*pw, *ph) == (w, h)) {
++            self.pool = Some((w, h, new_pool(w, h)?));
++        }
++        let (_, _, pool) = self.pool.as_ref().context("no plane pool")?;
++        let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
++        // SAFETY: a live pool and a valid out pointer.
++        let status =
++            unsafe { CVPixelBufferPool::create_pixel_buffer(None, pool, NonNull::from(&mut out)) };
++        let buffer = NonNull::new(out).filter(|_| status == 0);
++        // SAFETY: a successful create hands over one retain.
++        buffer
++            .map(|b| unsafe { CFRetained::from_raw(b) })
++            .ok_or_else(|| anyhow!("take a {w}x{h} plane from the pool: CVReturn {status}"))
++    }
++}
++
++/// A pool of IOSurface-backed one-component 8-bit buffers (`L008`).
++fn new_pool(w: usize, h: usize) -> Result<CFRetained<CVPixelBufferPool>> {
++    // An empty dictionary asks for default IOSurface properties.
++    let surface = CFDictionary::<CFString, CFType>::empty();
++    let numbers = [
++        i64::from(kCVPixelFormatType_OneComponent8),
++        w as i64,
++        h as i64,
++    ]
++    .map(CFNumber::new_i64);
++    let surface: &CFType = surface.as_opaque().as_ref();
++    // SAFETY: immutable keys CoreVideo exports.
++    let keys = unsafe {
++        [
++            kCVPixelBufferPixelFormatTypeKey,
++            kCVPixelBufferWidthKey,
++            kCVPixelBufferHeightKey,
++            kCVPixelBufferIOSurfacePropertiesKey,
++        ]
++    };
++    let [format, width, height] = &numbers;
++    let values: [&CFType; 4] = [format.as_ref(), width.as_ref(), height.as_ref(), surface];
++    let attrs = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
++    let mut out: *mut CVPixelBufferPool = std::ptr::null_mut();
++    // SAFETY: an attributes dictionary of the documented types and a valid out pointer.
++    let status = unsafe {
++        CVPixelBufferPool::create(None, None, Some(attrs.as_opaque()), NonNull::from(&mut out))
++    };
++    let pool = NonNull::new(out).filter(|_| status == 0);
++    // SAFETY: a successful create hands over one retain.
++    pool.map(|p| unsafe { CFRetained::from_raw(p) })
++        .ok_or_else(|| anyhow!("make a {w}x{h} plane pool: CVReturn {status}"))
++}
++
++/// A 2D texture of `size` on plane 0 of `surface`. `write` lets the kernel write it.
++fn texture(
++    device: &ProtocolObject<dyn MTLDevice>,
++    surface: &IOSurfaceRef,
++    format: MTLPixelFormat,
++    size: (usize, usize),
++    write: bool,
++) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
++    // SAFETY: a plain descriptor for a 2D texture with no mipmaps.
++    let descriptor = unsafe {
++        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
++            format, size.0, size.1, false,
++        )
++    };
++    descriptor.setUsage(if write {
++        MTLTextureUsage::ShaderWrite
++    } else {
++        MTLTextureUsage::ShaderRead
++    });
++    device
++        .newTextureWithDescriptor_iosurface_plane(&descriptor, surface, 0)
++        .with_context(|| format!("make a {}x{} {format:?} texture", size.0, size.1))
++}
++
++/// Needs a Metal GPU, so it is ignored; it runs with the encoder smoke tests.
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::pyrowave_metal_mode::bt709_full;
++    use crate::videotoolbox::{copy_into, new_pixel_buffer};
++    use objc2_core_video::{
++        kCVPixelFormatType_32BGRA, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
++        CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
++    };
++
++    /// A plane's bytes, row padding dropped.
++    fn read(buffer: &CVPixelBuffer) -> Vec<u8> {
++        let (w, h) = (
++            CVPixelBufferGetWidth(buffer),
++            CVPixelBufferGetHeight(buffer),
++        );
++        // SAFETY: the buffer is locked read-only across the copy, which stays inside each row.
++        unsafe {
++            assert_eq!(
++                CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly),
++                0
++            );
++            let base = CVPixelBufferGetBaseAddress(buffer).cast::<u8>();
++            let pitch = CVPixelBufferGetBytesPerRow(buffer);
++            let out = (0..h)
++                .flat_map(|y| std::slice::from_raw_parts(base.add(y * pitch), w).to_vec())
++                .collect();
++            CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly);
++            out
++        }
++    }
++
++    /// Colour bars, then one-pixel stripes of saturated colour on grey: each plane within one
++    /// code of the CPU twin, so no channel is swapped and no pixel moves.
++    #[test]
++    #[ignore = "needs a Mac with a Metal GPU"]
++    fn bgra_converts_like_the_cpu_twin() {
++        let (w, h) = (64usize, 48usize);
++        let bars = [
++            [255, 255, 255],
++            [255, 255, 0],
++            [0, 255, 255],
++            [0, 255, 0],
++            [255, 0, 255],
++            [255, 0, 0],
++            [0, 0, 255],
++            [0, 0, 0],
++        ];
++        let rgb = |x: usize, y: usize| -> [u8; 3] {
++            if y < h / 2 {
++                bars[x * bars.len() / w]
++            } else if x % 2 == 0 {
++                bars[(x / 2 + y) % bars.len()]
++            } else {
++                [96, 160, 32]
++            }
++        };
++        let bgra: Vec<u8> = (0..w * h)
++            .flat_map(|i| {
++                let [r, g, b] = rgb(i % w, i / w);
++                [b, g, r, 255]
++            })
++            .collect();
++        let src = new_pixel_buffer(w, h, kCVPixelFormatType_32BGRA).expect("BGRA buffer");
++        copy_into(&src, &[(&bgra, w * 4, h)]).expect("fill");
++        let planes = Csc::new()
++            .expect("pipeline")
++            .convert(&src)
++            .expect("convert");
++        for (c, plane) in planes.iter().enumerate() {
++            for (i, &got) in read(plane).iter().enumerate() {
++                let want = bt709_full(rgb(i % w, i / w))[c];
++                let d = (i16::from(got) - i16::from(want)).abs();
++                assert!(d <= 1, "pixel {i} plane {c}: {got} against {want}");
++            }
++        }
++    }
++}
+diff --git a/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs b/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
+index 5909b46..79d8ee0 100644
+--- a/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
++++ b/crates/host/pf-encode/src/enc/macos/pyrowave_metal_mode.rs
+@@ -2,13 +2,13 @@
+ //! encodes and the hosts that offer it. Pure, so its table runs on every target that builds
+ //! PyroWave; `pyrowave_metal` is the shell that calls it.
+ //!
+-//! The encoder reads the capture's biplanar surface as it is, with no conversion of its own, and
+-//! the stream's colour comes from that surface. SDR: 8-bit 4:2:0 under the BT.709 matrix (the
+-//! capture plan's `matrix_709`) at full range (`420f`). HDR: 10-bit 4:2:0, BT.2020 PQ, full range
+-//! (`xf20`), which the capture's white-lift pass writes as `code << 6`. PyroWave sessions are
+-//! always full range. 4:4:4 and 10-bit SDR would need a conversion this backend does not have,
+-//! so they are refused at open; negotiation never offers them (`can_encode_444` answers no for
+-//! PyroWave on macOS, and macOS has no 10-bit SDR source for it).
++//! At 4:2:0 the encoder reads the capture's biplanar surface as it is, and the stream's colour
++//! comes from that surface. SDR: 8-bit under the BT.709 matrix (the capture plan's `matrix_709`)
++//! at full range (`420f`). HDR: 10-bit, BT.2020 PQ, full range (`xf20`), which the capture's
++//! white-lift pass writes as `code << 6`. At 4:4:4 capture delivers `BGRA` and
++//! `pyrowave_metal_csc` converts it to three BT.709 full-range 8-bit planes. PyroWave sessions
++//! are always full range. 10-bit 4:4:4 and 10-bit SDR are refused at open; negotiation never
++//! offers them (a 10-bit session on macOS stays 4:2:0, and macOS has no 10-bit SDR source).
+ 
+ use crate::{ChromaFormat, OpenParams, TerminalEncoderError};
+ use anyhow::{bail, Result};
+@@ -22,6 +22,52 @@ pub(crate) const NV12_FULL_RANGE: u32 = u32::from_be_bytes(*b"420f");
+ /// of 16, full range.
+ pub(crate) const P010_FULL_RANGE: u32 = u32::from_be_bytes(*b"xf20");
+ 
++/// `kCVPixelFormatType_32BGRA`: what capture delivers for a 4:4:4 session.
++pub(crate) const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
++
++/// The capture buffer a session's encoder takes.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Input {
++    /// 8-bit SDR 4:2:0, read as it is.
++    Nv12,
++    /// 10-bit HDR 4:2:0, read as it is.
++    P010,
++    /// 8-bit SDR 4:4:4, converted to three planes first.
++    Bgra,
++}
++
++impl Input {
++    /// The input of a session `check_open` accepted.
++    pub(crate) fn of(p: &OpenParams) -> Input {
++        match (p.chroma, p.bit_depth >= 10) {
++            (ChromaFormat::Yuv444, _) => Input::Bgra,
++            (_, true) => Input::P010,
++            (_, false) => Input::Nv12,
++        }
++    }
++
++    fn wants(self) -> (PixelFormat, u32) {
++        match self {
++            Input::Nv12 => (PixelFormat::Nv12, NV12_FULL_RANGE),
++            Input::P010 => (PixelFormat::P010, P010_FULL_RANGE),
++            Input::Bgra => (PixelFormat::Bgra, BGRA),
++        }
++    }
++}
++
++/// One sRGB-coded pixel as BT.709 full-range 8-bit Y', Cb, Cr: the CPU twin of
++/// `pyrowave_metal_csc`'s kernel, with the coefficients of Linux's `rgb2yuv444.comp`.
++#[cfg(test)]
++pub(crate) fn bt709_full([r, g, b]: [u8; 3]) -> [u8; 3] {
++    let [r, g, b] = [r, g, b].map(|v| f32::from(v) / 255.0);
++    let code = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
++    [
++        code(0.2126 * r + 0.7152 * g + 0.0722 * b),
++        code(128.0 / 255.0 - 0.1146 * r - 0.3854 * g + 0.5000 * b),
++        code(128.0 / 255.0 + 0.5000 * r - 0.4542 * g - 0.0458 * b),
++    ]
++}
++
+ /// The stream is BT.2020 PQ: an HDR session, which is always 10-bit here (`check_open`).
+ pub(crate) fn pq(p: &OpenParams) -> bool {
+     p.hdr && p.bit_depth >= 10
+@@ -42,9 +88,12 @@ fn terminal(what: String) -> anyhow::Error {
+ /// Refuse a session this encoder cannot encode as negotiated.
+ pub(crate) fn check_open(p: &OpenParams) -> Result<()> {
+     let (w, h) = (p.width, p.height);
+-    if p.chroma == ChromaFormat::Yuv444 {
++    let c444 = p.chroma == ChromaFormat::Yuv444;
++    if c444 && (p.bit_depth != 8 || p.hdr) {
+         return Err(terminal(format!(
+-            "pyrowave-metal encodes 4:2:0 only, not the {w}x{h} 4:4:4 session"
++            "pyrowave-metal encodes 4:4:4 at 8-bit SDR only, not the {w}x{h} {}-bit {} session",
++            p.bit_depth,
++            if p.hdr { "HDR" } else { "SDR" }
+         )));
+     }
+     if !matches!((p.bit_depth, p.hdr), (8, false) | (10, true)) {
+@@ -61,35 +110,33 @@ pub(crate) fn check_open(p: &OpenParams) -> Result<()> {
+     }
+     if w % 2 != 0 || h % 2 != 0 {
+         return Err(terminal(format!(
+-            "pyrowave 4:2:0 needs even dimensions (got {w}x{h})"
++            "pyrowave {} needs even dimensions (got {w}x{h})",
++            if c444 { "4:4:4" } else { "4:2:0" }
+         )));
+     }
+-    if !crate::pyrowave_mode_fits_rdo(w, h, false) {
++    if !crate::pyrowave_mode_fits_rdo(w, h, c444) {
+         return Err(terminal(format!(
+-            "pyrowave 4:2:0 at {w}x{h} exceeds the rate controller's 16-bit block index — \
+-             lower the resolution"
++            "pyrowave {} at {w}x{h} exceeds the rate controller's 16-bit block index — \
++             lower the resolution",
++            if c444 { "4:4:4" } else { "4:2:0" }
+         )));
+     }
+     Ok(())
+ }
+ 
+-/// Refuse a captured buffer that is not the session's own picture: full-range NV12 (8-bit) or
+-/// P010 (`ten_bit`) of exactly `session` size, the size the encoder's IOSurface check demands.
+-/// `buffer` is the pixel buffer's own format type and size. A wrong layout, depth or range is the
+-/// capture's configuration, so it is terminal; a wrong size is a capture still catching up with
+-/// a mode change.
++/// Refuse a captured buffer that is not the session's own picture: the session's [`Input`] of
++/// exactly `session` size, the size the encoder's IOSurface check demands. `buffer` is the pixel
++/// buffer's own format type and size. A wrong layout, depth or range is the capture's
++/// configuration, so it is terminal; a wrong size is a capture still catching up with a mode
++/// change.
+ pub(crate) fn check_frame(
+     format: PixelFormat,
+     buffer_format: u32,
+     buffer: (u32, u32),
+     session: (u32, u32),
+-    ten_bit: bool,
++    input: Input,
+ ) -> Result<()> {
+-    let (want, code) = if ten_bit {
+-        (PixelFormat::P010, P010_FULL_RANGE)
+-    } else {
+-        (PixelFormat::Nv12, NV12_FULL_RANGE)
+-    };
++    let (want, code) = input.wants();
+     if format != want || buffer_format != code {
+         return Err(terminal(format!(
+             "pyrowave-metal takes full-range {want:?} ('{}') capture buffers in this session, \
+@@ -161,18 +208,33 @@ mod tests {
+         }
+     }
+ 
+-    /// The Deck's own mode opens, in SDR and in HDR; each mode the encoder cannot honour is
+-    /// refused for good.
++    fn full() -> OpenParams {
++        OpenParams {
++            format: PixelFormat::Bgra,
++            chroma: ChromaFormat::Yuv444,
++            ..params()
++        }
++    }
++
++    /// The Deck's own mode opens in 4:2:0 SDR, 4:2:0 HDR and 4:4:4 SDR; each mode the encoder
++    /// cannot honour is refused for good.
+     #[test]
+-    fn full_range_420_opens_at_8_bit_sdr_and_10_bit_hdr() {
++    fn full_range_opens_at_420_sdr_420_hdr_and_444_sdr() {
+         assert!(check_open(&params()).is_ok());
+         assert!(check_open(&hdr()).is_ok());
++        assert!(check_open(&full()).is_ok());
+         assert!(!pq(&params()));
+         assert!(pq(&hdr()));
++        assert!(!pq(&full()));
++        assert_eq!(Input::of(&params()), Input::Nv12);
++        assert_eq!(Input::of(&hdr()), Input::P010);
++        assert_eq!(Input::of(&full()), Input::Bgra);
+         #[rustfmt::skip]
+         let refused = [
+-            ("4:4:4",            OpenParams { chroma: ChromaFormat::Yuv444, ..params() }),
+             ("4:4:4 HDR",        OpenParams { chroma: ChromaFormat::Yuv444, ..hdr() }),
++            ("4:4:4 10-bit SDR", OpenParams { bit_depth: 10, ..full() }),
++            ("4:4:4 studio",     OpenParams { full_range: false, ..full() }),
++            ("4:4:4 odd width",  OpenParams { width: 1279, ..full() }),
+             ("10-bit SDR",       OpenParams { hdr: false, ..hdr() }),
+             ("HDR at 8-bit",     OpenParams { hdr: true, ..params() }),
+             ("12-bit HDR",       OpenParams { bit_depth: 12, ..hdr() }),
+@@ -202,33 +264,51 @@ mod tests {
+             ..params()
+         };
+         assert!(check_open(&eight_k).is_ok());
++        let full_8k = OpenParams {
++            width: 7680,
++            height: 4320,
++            ..full()
++        };
++        assert!(is_terminal(&check_open(&full_8k).unwrap_err()));
++        let full_4k = OpenParams {
++            width: 3840,
++            height: 2160,
++            ..full()
++        };
++        assert!(check_open(&full_4k).is_ok());
+     }
+ 
+-    /// Only a full-range buffer of the session's depth and size encodes: NV12 at 8-bit, P010 at
+-    /// 10-bit. A studio-range, packed or wrong-depth buffer would encode with the wrong colours,
+-    /// so it ends the session; a size mismatch during a mode change does not.
++    /// Only a full-range buffer of the session's input and size encodes: NV12 at 4:2:0 8-bit,
++    /// P010 at 10-bit, BGRA at 4:4:4. A studio-range, packed, wrong-depth or wrong-chroma buffer
++    /// would encode with the wrong colours, so it ends the session; a size mismatch during a mode
++    /// change does not.
+     #[test]
+     fn only_the_sessions_own_full_range_buffer_encodes() {
+         let session = (1280, 800);
+-        let (sdr, ten) = (false, true);
++        let (sdr, ten, full) = (Input::Nv12, Input::P010, Input::Bgra);
+         assert!(check_frame(PixelFormat::Nv12, NV12_FULL_RANGE, session, session, sdr).is_ok());
+         assert!(check_frame(PixelFormat::P010, P010_FULL_RANGE, session, session, ten).is_ok());
++        assert!(check_frame(PixelFormat::Bgra, BGRA, session, session, full).is_ok());
+         let studio = u32::from_be_bytes(*b"420v");
+         let studio10 = u32::from_be_bytes(*b"x420");
+-        let bgra = u32::from_be_bytes(*b"BGRA");
+         let l10r = u32::from_be_bytes(*b"l10r");
+-        for (format, code, ten_bit) in [
++        for (format, code, input) in [
+             (PixelFormat::Nv12, studio, sdr),
+             (PixelFormat::P010, P010_FULL_RANGE, sdr),
+-            (PixelFormat::Bgra, bgra, sdr),
+-            (PixelFormat::Nv12, bgra, sdr),
++            (PixelFormat::Bgra, BGRA, sdr),
++            (PixelFormat::Nv12, BGRA, sdr),
+             (PixelFormat::P010, NV12_FULL_RANGE, sdr),
+             (PixelFormat::Nv12, NV12_FULL_RANGE, ten),
+             (PixelFormat::P010, studio10, ten),
+             (PixelFormat::P010, l10r, ten),
+             (PixelFormat::Nv12, P010_FULL_RANGE, ten),
++            (PixelFormat::Bgra, BGRA, ten),
++            (PixelFormat::Nv12, NV12_FULL_RANGE, full),
++            (PixelFormat::P010, P010_FULL_RANGE, full),
++            (PixelFormat::Bgra, l10r, full),
++            (PixelFormat::Nv12, BGRA, full),
+         ] {
+-            let e = check_frame(format, code, session, session, ten_bit).unwrap_err();
++            let e = check_frame(format, code, session, session, input).unwrap_err();
+             assert!(is_terminal(&e), "{format:?} {}", fourcc_text(code));
+             assert!(format!("{e:#}").contains(&fourcc_text(code)));
+         }
+@@ -239,10 +319,24 @@ mod tests {
+             let e =
+                 check_frame(PixelFormat::P010, P010_FULL_RANGE, size, session, ten).unwrap_err();
+             assert!(!is_terminal(&e), "{size:?} at 10-bit");
++            let e = check_frame(PixelFormat::Bgra, BGRA, size, session, full).unwrap_err();
++            assert!(!is_terminal(&e), "{size:?} at 4:4:4");
+         }
+         assert_eq!(fourcc_text(0x0000_0020), "????");
+     }
+ 
++    /// Neutral greys keep chroma at 128; primaries land where the client's full-range BT.709
++    /// rows (`pf-client-video` `csc_rows`) read them back.
++    #[test]
++    fn bt709_full_range_codes() {
++        assert_eq!(bt709_full([255, 255, 255]), [255, 128, 128]);
++        assert_eq!(bt709_full([0, 0, 0]), [0, 128, 128]);
++        assert_eq!(bt709_full([128, 128, 128]), [128, 128, 128]);
++        assert_eq!(bt709_full([255, 0, 0]), [54, 99, 255]);
++        assert_eq!(bt709_full([0, 255, 0]), [182, 30, 12]);
++        assert_eq!(bt709_full([0, 0, 255]), [18, 255, 116]);
++    }
++
+     #[test]
+     fn offered_on_apple_silicon_with_the_encoder_built() {
+         assert!(offered(true, true));
+diff --git a/crates/host/pf-encode/src/lib.rs b/crates/host/pf-encode/src/lib.rs
+index a069aef..9eef3d6 100644
+--- a/crates/host/pf-encode/src/lib.rs
++++ b/crates/host/pf-encode/src/lib.rs
+@@ -15,7 +15,8 @@
+ //! - `enc/linux/pyrowave` (shell), `pyrowave_open` (open plan), `pyrowave_remote` (host half),
+ //!   `worker` (the `punktfunk-encode-worker` half). `enc/linux/vaapi_native`: native VAAPI.
+ //! - `enc/macos/videotoolbox`: VideoToolbox, and `vt_au`, its access units as Annex-B.
+-//! - `enc/macos/pyrowave_metal` (shell), `pyrowave_metal_mode` (what it opens and encodes).
++//! - `enc/macos/pyrowave_metal` (shell), `pyrowave_metal_mode` (what it opens and encodes),
++//!   `pyrowave_metal_csc` (BGRA to three planes for 4:4:4).
+ //!
+ //! Model and shell: enum state, pure `step`, fix-named table rows; a model builds on every target.
+ //! Resolve once: `resolve()` per host entry, `open_video(&Resolved, ..)`; ADR 0002 in `docs/adr/`.
+@@ -252,6 +253,10 @@ mod vt_au;
+ #[cfg(all(target_os = "macos", feature = "pyrowave"))]
+ #[path = "enc/macos/pyrowave_metal.rs"]
+ mod pyrowave_metal;
++// 4:4:4 input for it: one Metal pass from BGRA to three 8-bit planes.
++#[cfg(all(target_os = "macos", feature = "pyrowave"))]
++#[path = "enc/macos/pyrowave_metal_csc.rs"]
++mod pyrowave_metal_csc;
+ // What the Metal PyroWave encoder opens and encodes. Pure, so its table runs on every target
+ // that builds PyroWave.
+ #[cfg(feature = "pyrowave")]
+diff --git a/crates/host/pf-encode/src/resolve.rs b/crates/host/pf-encode/src/resolve.rs
+index 57964a1..1e959c8 100644
+--- a/crates/host/pf-encode/src/resolve.rs
++++ b/crates/host/pf-encode/src/resolve.rs
+@@ -243,8 +243,12 @@ impl Resolved {
+     pub fn can_encode_444(&self, codec: Codec) -> bool {
+         match codec {
+             // Own RGB→YCbCr CSC from a full-chroma source — no GPU encode probe.
+-            // See `design/pyrowave-444-hdr.md`.
+-            Codec::PyroWave => cfg!(any(target_os = "linux", target_os = "windows")),
++            // See `design/pyrowave-444-hdr.md`. macOS: one Metal pass from capture's BGRA.
++            Codec::PyroWave => {
++                cfg!(any(target_os = "linux", target_os = "windows"))
++                    || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
++                        && self.inputs.features.pyrowave)
++            }
+             Codec::H265
+                 if cfg!(any(
+                     target_os = "linux",
+diff --git a/crates/host/pf-encode/src/resolve/macos.rs b/crates/host/pf-encode/src/resolve/macos.rs
+index a6a7a1c..7d910ca 100644
+--- a/crates/host/pf-encode/src/resolve/macos.rs
++++ b/crates/host/pf-encode/src/resolve/macos.rs
+@@ -1,8 +1,8 @@
+ //! macOS backend selection: VideoToolbox encodes H.264 and HEVC, whatever the Encoder row says,
+ //! and upstream's Metal port encodes a session that negotiated PyroWave. Each VideoToolbox
+ //! answer comes from asking it once and keeping it: the codec set from its hardware encoder
+-//! list, 10-bit and 4:4:4 from whether it opens a session at that profile. PyroWave is 4:2:0
+-//! only here, 8-bit SDR or 10-bit HDR; its 10-bit answer needs no probe.
++//! list, 10-bit and 4:4:4 from whether it opens a session at that profile. PyroWave takes 8-bit
++//! SDR 4:2:0 or 4:4:4, and 10-bit HDR 4:2:0; its answers need no probe.
+ 
+ use super::*;
+ use crate::env_knobs::Knobs;
+@@ -157,17 +157,17 @@ mod tests {
+         assert_eq!(none.wire_caps() & !CODEC_PYROWAVE, CODEC_H264 | CODEC_HEVC);
+     }
+ 
+-    /// PyroWave is offered by a build with the Metal encoder on Apple silicon, at 4:2:0 only:
+-    /// 10-bit resolves for it wherever it is offered, 4:4:4 never. AV1 is never offered.
++    /// PyroWave is offered by a build with the Metal encoder on Apple silicon; 10-bit and 4:4:4
++    /// resolve for it wherever it is offered. AV1 is never offered.
+     #[test]
+-    fn pyrowave_is_offered_at_420_with_10_bit() {
++    fn pyrowave_is_offered_with_10_bit_and_444() {
+         let r = resolved();
+         let offered = cfg!(feature = "pyrowave") && cfg!(target_arch = "aarch64");
+         assert_eq!(r.wire_caps() & CODEC_PYROWAVE != 0, offered);
+         assert_eq!(r.wire_caps() & CODEC_AV1, 0);
+         assert_eq!(r.can_encode_10bit(Codec::PyroWave), offered);
+         assert!(!r.can_encode_10bit(Codec::Av1));
+-        assert!(!r.can_encode_444(Codec::PyroWave));
++        assert_eq!(r.can_encode_444(Codec::PyroWave), offered);
+         assert!(!r.can_encode_444(Codec::H264));
+         let without = Resolved::new(ResolveInputs {
+             features: Features {
+@@ -178,6 +178,7 @@ mod tests {
+         });
+         assert_eq!(without.wire_caps() & CODEC_PYROWAVE, 0);
+         assert!(!without.can_encode_10bit(Codec::PyroWave));
++        assert!(!without.can_encode_444(Codec::PyroWave));
+     }
+ 
+     /// One resolution asks VideoToolbox and opens the encoder it advertises.
+diff --git a/crates/host/punktfunk-host/src/native/bitrate.rs b/crates/host/punktfunk-host/src/native/bitrate.rs
+index 30cb1b7..a9b4490 100644
+--- a/crates/host/punktfunk-host/src/native/bitrate.rs
++++ b/crates/host/punktfunk-host/src/native/bitrate.rs
+@@ -838,6 +838,40 @@ mod tests {
+         );
+     }
+ 
++    /// 4:4:4 costs ×1.625 on top of the override. At the row's 4.0 a frame still fits the stock
++    /// client's 4:4:4 decode slot, 9 bits a pixel (`pf-client-video` `au_capacity`), with a
++    /// fifth to spare, so the host needs no lower clamp for it.
++    #[test]
++    fn the_override_composes_with_444() {
++        use crate::encode::{ChromaFormat, Codec};
++        let (w, h, hz) = (1280, 800, 90);
++        let deck = Picture::of(punktfunk_core::config::Mode {
++            width: w,
++            height: h,
++            refresh_hz: hz,
++            refresh_mhz: 0,
++        });
++        let pin = |forced| {
++            resolve_bitrate_kbps_for(
++                Codec::PyroWave,
++                0,
++                &deck,
++                ChromaFormat::Yuv444,
++                8,
++                pick_pyrowave_bpp(200, 1.6, forced),
++                None,
++            )
++        };
++        assert_eq!(pin(None), 299_520);
++        assert_eq!(pin(Some(4.0)), 599_040);
++        let frame_bytes = u64::from(pin(Some(4.0))) * 1000 / 8 / u64::from(hz);
++        let slot = u64::from(w * h) * 9 / 8;
++        assert!(
++            frame_bytes * 5 < slot * 4,
++            "{frame_bytes} B against a {slot} B slot"
++        );
++    }
++
+     /// A mode switch re-pins at the session's quality, not the host's row.
+     #[test]
+     fn a_mode_switch_keeps_the_session_quality() {
