@@ -118,7 +118,13 @@ So patches 10 and 11 have no CI run yet. Client is the stock Flatpak, started fr
   with no Mac prompt. A replug fixed it.
 - **Seen, cause unknown:** the host logs "client connected" from the Deck every 10 s during the stream.
 - Picture (owner): clearly better than before; still not fully sharp. 4:2:0 colour is the likely cause.
-- **Patch 11 (HDR): unit-tested and built, not yet run.**
+- **Patch 11 (HDR) runs: device-verified as "negotiates and streams", colour not right yet** (round 2,
+  same build). Log: `bit_depth: 10, hdr: true`, encoder open `colour="BT.2020 PQ"`, "sent HDR10 static
+  metadata", virtual display `hdr=true`, `resolved_kbps=423935`, loss 0.00%. Encoder GPU 0.45 to 0.84 ms.
+  - Owner: **colours look a bit washed out**; no colour fringes on text. Cause open: SDR game shown
+    inside an HDR desktop, or a fault in the patch's colour path. Not yet told apart.
+  - New frames from the Mac: median 56 fps, best 84 over the first 100 s (includes menus). Deck's
+    Steam overlay showed 70 to 85 fps. Round 1 held 84 to 85. Neither round reached 90; cause open.
 
 ## Found on the real hardware: the product must handle these
 

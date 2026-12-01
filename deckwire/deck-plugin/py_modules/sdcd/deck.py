@@ -1,13 +1,16 @@
-"""Steam Deck built-in controller over usbfs.
+"""Steam Deck built-in controller.
 
-While grabbed, usbhid is unbound from the controller's HID interfaces so Steam
-(and the desktop) stop seeing it, and we read the gamepad interface directly.
+DeckController (grab): usbhid is unbound from the controller's HID interfaces so Steam
+(and the desktop) stop seeing it, and we read the gamepad interface over usbfs.
+SharedDeckController (shared): we read the gamepad interface's hidraw node beside Steam;
+nothing is unbound or reconfigured, so Steam keeps every control.
 """
 import ctypes
 import errno
 import fcntl
 import glob
 import os
+import select
 import struct
 import threading
 import time
@@ -17,11 +20,17 @@ VALVE_VID, DECK_PID = "28de", "1205"
 HID_INTERFACES = (0, 1, 2)  # keyboard, mouse, gamepad
 GAMEPAD_IFACE, GAMEPAD_EP = 2, 0x83
 USBHID = "/sys/bus/usb/drivers/usbhid"
+HIDRAW_CLASS = "/sys/class/hidraw"
 
 USBDEVFS_CONTROL = 0xC0185500
 USBDEVFS_BULK = 0xC0185502
 USBDEVFS_CLAIMINTERFACE = 0x8004550F
 USBDEVFS_RELEASEINTERFACE = 0x80045510
+
+
+def hidiocsfeature(length: int) -> int:
+    """HIDIOCSFEATURE(len): _IOC(_IOC_WRITE | _IOC_READ, 'H', 0x06, len)."""
+    return (3 << 30) | (length << 16) | (ord("H") << 8) | 0x06
 
 # Feature commands and settings registers (see linux drivers/hid/hid-steam.c)
 ID_CLEAR_DIGITAL_MAPPINGS = 0x81
@@ -187,6 +196,25 @@ class SharedInput:
             return out
 
 
+TRACKPAD_FIELDS = ("lpad_touch", "rpad_touch", "lpad_click", "rpad_click", "lpad_x", "lpad_y",
+                   "rpad_x", "rpad_y", "lpad_pressure", "rpad_pressure")
+
+
+IMU_FIELDS = ("ax", "ay", "az", "gx", "gy", "gz")
+
+
+def shared_mode_input(s: DeckInput) -> DeckInput:
+    """What the computer gets while Steam shares the controller (pure).
+
+    Trackpads, STEAM and ⋯ belong to SteamOS and never reach the computer. While STEAM or ⋯
+    is held the other buttons are Steam shortcuts (STEAM + R1: screenshot, ...), so the
+    computer gets a neutral pad (motion sensors kept) until both are up.
+    """
+    if s.steam or s.qam:
+        return DeckInput(**{n: getattr(s, n) for n in IMU_FIELDS})
+    return replace(s, **{n: type(getattr(s, n))() for n in TRACKPAD_FIELDS})
+
+
 def find_device() -> str | None:
     """sysfs path of the Deck controller USB device, e.g. /sys/bus/usb/devices/3-3."""
     for dev in glob.glob("/sys/bus/usb/devices/*"):
@@ -213,6 +241,30 @@ def rebind_all():
                     f.write(iface)
             except OSError:
                 pass
+
+
+def _hidraw_number(name: str) -> int:
+    digits = name[len("hidraw"):]
+    return int(digits) if digits.isdigit() else 1 << 30
+
+
+def find_hidraw(dev: str, hidraw_class: str = HIDRAW_CLASS, devfs: str = "/dev") -> str | None:
+    """/dev/hidrawN of the controller's gamepad interface; `dev` is its USB device in sysfs.
+
+    Under hid-steam the node belongs to the driver's client device, which sits under the same
+    USB interface as the real one, so the interface in the sysfs path finds either.
+    """
+    iface = f"{os.path.basename(dev)}:1.{GAMEPAD_IFACE}"
+    try:
+        names = sorted((n for n in os.listdir(hidraw_class) if n.startswith("hidraw")),
+                       key=_hidraw_number)
+    except OSError:
+        return None
+    for name in names:
+        target = os.path.realpath(os.path.join(hidraw_class, name, "device"))
+        if iface in target.split(os.sep):
+            return os.path.join(devfs, name)
+    return None
 
 
 class DeckController:
@@ -337,3 +389,57 @@ class DeckController:
             if self.fd is None:
                 return
             fcntl.ioctl(self.fd, USBDEVFS_CONTROL, arg)
+
+
+class SharedDeckController(DeckController):
+    """Reads the controller through hidraw while Steam keeps it. grab() unbinds nothing and
+    sends no settings (lizard mode, IMU, watchdog stay Steam's); only rumble is written."""
+
+    REPORT_SIZE = 64
+
+    def __init__(self, hidraw_class: str = HIDRAW_CLASS, devfs: str = "/dev"):
+        super().__init__()
+        self.hidraw_class, self.devfs = hidraw_class, devfs
+        self.node: str | None = None
+
+    def grab(self):
+        self.dev = find_device()
+        if not self.dev:
+            raise RuntimeError("Steam Deck controller not found")
+        self.node = find_hidraw(self.dev, self.hidraw_class, self.devfs)
+        if not self.node:
+            raise RuntimeError("no hidraw node for the Steam Deck controller")
+        self.fd = os.open(self.node, os.O_RDWR | os.O_NONBLOCK)
+        threading.Thread(target=self._rumble_loop, daemon=True, name="deck-rumble").start()
+
+    def configure(self):
+        pass  # Steam owns the controller's settings
+
+    def release(self):
+        if self.fd is None:
+            return
+        try:
+            self._send_rumble(0, 0)
+        except OSError:
+            pass
+        with self.lock:
+            fd, self.fd = self.fd, None
+        os.close(fd)
+
+    def read(self, timeout_ms: int = 100) -> bytes | None:
+        """One raw report, or None on timeout. Raises OSError if the device is gone."""
+        ready, _, _ = select.select([self.fd], [], [], timeout_ms / 1000)
+        if not ready:
+            return None
+        try:
+            return os.read(self.fd, self.REPORT_SIZE)
+        except BlockingIOError:
+            return None
+
+    def _feature(self, cmd: bytes):
+        data = bytearray(1 + self.REPORT_SIZE)  # report number 0, then the 64-byte report
+        data[1:1 + len(cmd)] = cmd
+        with self.lock:
+            if self.fd is None:
+                return
+            fcntl.ioctl(self.fd, hidiocsfeature(len(data)), bytes(data))
