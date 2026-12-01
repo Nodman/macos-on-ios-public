@@ -123,6 +123,9 @@ So patches 10 and 11 have no CI run yet. Client is the stock Flatpak, started fr
   metadata", virtual display `hdr=true`, `resolved_kbps=423935`, loss 0.00%. Encoder GPU 0.45 to 0.84 ms.
   - Owner: **colours look a bit washed out**; no colour fringes on text. Cause open: SDR game shown
     inside an HDR desktop, or a fault in the patch's colour path. Not yet told apart.
+  - Later, same day: the owner turned on HDR output in WoW with an addon; the picture "looks better
+    now". So the flat look came from an SDR game inside an HDR desktop. The colour path has still not
+    been checked against a known HDR reference.
   - New frames from the Mac: median 56 fps, best 84 over the first 100 s (includes menus). Deck's
     Steam overlay showed 70 to 85 fps. Round 1 held 84 to 85. Neither round reached 90; cause open.
 
