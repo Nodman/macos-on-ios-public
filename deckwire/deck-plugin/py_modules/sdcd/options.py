@@ -5,6 +5,8 @@ from .gadget import DEFAULT_IDENTITY, DEFAULT_SPEED, FUNCTIONS
 from .pointer import DEFAULT_CHORD, DEFAULT_MODE, PadSettings
 from .profiles import DEFAULT_PROFILE
 
+ACCESS_MODES = ("grab", "shared")
+
 _PAD = PadSettings()
 
 DEFAULT_OPTIONS = {
@@ -19,6 +21,10 @@ DEFAULT_OPTIONS = {
     # behaviour), or only when "Use as controller" is switched on in the panel ("manual"; the
     # cable carries the network, mouse and keyboard until then).
     "controller_grab": "connect",
+    # Wired: "grab" takes the whole controller from Steam (upstream's way); "shared" reads it
+    # beside Steam and sends only sticks, buttons and triggers, so Steam keeps the trackpads,
+    # STEAM and ⋯ (for a stream client's mouse and for SteamOS).
+    "controller_access": "grab",
     # The USB gadget: fixed while it exists (see NEXT_START_OPTIONS)
     "usb_functions": ",".join(FUNCTIONS),
     "usb_speed": DEFAULT_SPEED,
@@ -42,7 +48,8 @@ RUNTIME_OPTIONS = ("screen_off", "pad_haptics", "qam_to_host", "keep_awake", "sw
 RESTART_OPTIONS = ("profile", "connection")
 # Shape the USB gadget. Rebuilding it re-enumerates the device and drops the network, so
 # these are only saved while the daemon runs and take effect the next time it starts.
-NEXT_START_OPTIONS = ("usb_functions", "usb_speed", "usb_identity", "usb_net", "controller_grab")
+NEXT_START_OPTIONS = ("usb_functions", "usb_speed", "usb_identity", "usb_net", "controller_grab",
+                      "controller_access")
 # Options the daemon itself can change (the trackpad chord); the backend saves them.
 DAEMON_OWNED_OPTIONS = ("pad_mode",)
 
@@ -54,7 +61,8 @@ def validate(options: dict) -> dict:
     from .pointer import CHORD_BUTTONS, MODES
     choices = {"connection": ("bluetooth", "usb"), "usb_speed": tuple(SPEEDS),
                "usb_identity": IDENTITIES, "pad_mode": MODES,
-               "toggle_chord": CHORD_BUTTONS + ("off",), "controller_grab": ("connect", "manual")}
+               "toggle_chord": CHORD_BUTTONS + ("off",), "controller_grab": ("connect", "manual"),
+               "controller_access": ACCESS_MODES}
     out = {}
     for key, default in DEFAULT_OPTIONS.items():
         if key not in options:

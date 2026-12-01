@@ -2,7 +2,8 @@
 """deckwire-gadget: the deckwire USB gadget from a root shell, without Decky (Desktop Mode).
 
   deckwire-gadget up [--functions ncm,dualsense,mousekbd] [--speed super-speed-plus]
-                     [--identity sony|neutral] [--net | --no-net] [--grab] [--pad-mode MODE]
+                     [--identity sony|neutral] [--net | --no-net] [--grab | --shared]
+                     [--pad-mode MODE]
   deckwire-gadget down
   deckwire-gadget status [--json]
   deckwire-gadget usb-mode [status|on|off]
@@ -13,7 +14,9 @@ Ctrl-C, SIGTERM or `deckwire-gadget down`, and removes everything when it ends. 
 takes the Deck's controller unless --grab is given, so gadget-only runs (enumeration and
 link-speed tests) leave the Deck's controls alone. With --grab it runs the full daemon:
 the Deck controller drives the DualSense and mouse functions while a computer is attached
-(hold ⋯ for 2 seconds to stop, as in the plugin).
+(hold ⋯ for 2 seconds to stop, as in the plugin). With --shared it runs the full daemon
+too, but reads the controller beside Steam: sticks, buttons and triggers go to the
+DualSense; trackpads, STEAM and ⋯ stay with SteamOS. Stop it with `deckwire-gadget down`.
 
 `down` stops a running `up` and removes whatever is left (gadget, network config), and
 gives the controller back to Steam. `status` prints the link state. `usb-mode` shows or
@@ -68,8 +71,12 @@ def parse_args(argv):
                     help="configure the USB network interface and serve DHCP to the Mac (default)")
     up.add_argument("--no-net", dest="net", action="store_false",
                     help="leave the network interface unconfigured")
-    up.add_argument("--grab", action="store_true",
-                    help="take the Deck controller while a computer is attached")
+    controller = up.add_mutually_exclusive_group()
+    controller.add_argument("--grab", action="store_true",
+                            help="take the Deck controller while a computer is attached")
+    controller.add_argument("--shared", action="store_true",
+                            help="send sticks, buttons and triggers while a computer is attached, "
+                                 "and leave the trackpads, STEAM and ⋯ to Steam")
     up.add_argument("--pad-mode", choices=MODES, default=DEFAULT_OPTIONS["pad_mode"],
                     help="with --grab: trackpads as the DualSense touchpad or as a mouse")
     up.add_argument("--profile", choices=[x["id"] for x in profile_list() if x["usb"]],
@@ -111,8 +118,9 @@ def cmd_up(args) -> int:
         return 1
     options = {**DEFAULT_OPTIONS, "connection": "usb", "profile": args.profile,
                "usb_functions": args.functions, "usb_speed": args.speed,
-               "usb_identity": args.identity, "usb_net": args.net, "pad_mode": args.pad_mode}
-    if args.grab:
+               "usb_identity": args.identity, "usb_net": args.net, "pad_mode": args.pad_mode,
+               "controller_access": "shared" if args.shared else "grab"}
+    if args.grab or args.shared:
         return _up_with_controller(options)
     return _up_gadget_only(options)
 
@@ -157,7 +165,8 @@ def _up_with_controller(options: dict) -> int:
     try:
         from sdcd.daemon import Daemon
     except ModuleNotFoundError as e:
-        print(f"deckwire-gadget: --grab needs the system Python's {e.name!r} module", file=sys.stderr)
+        print(f"deckwire-gadget: --grab and --shared need the system Python's {e.name!r} module",
+              file=sys.stderr)
         return 1
     daemon = Daemon(SETTINGS_DIR, options, commands=False, grab=True)
     daemon.run()  # handles STOP_SIGNALS itself; prints state events as JSON lines

@@ -23,7 +23,7 @@ def main():
     cli = importlib.util.module_from_spec(spec)
     loader.exec_module(cli)
     os.geteuid = lambda: 0  # this process only: lets the tests run unprivileged too
-    if "--grab" in argv:
+    if "--grab" in argv or "--shared" in argv:
         from sdcd import daemon
         rig.patch_daemon(daemon, setattr)
     else:

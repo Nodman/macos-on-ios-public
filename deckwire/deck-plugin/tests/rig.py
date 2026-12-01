@@ -131,15 +131,16 @@ class Rig:
         net_mod = net
         return Stack
 
-    def deck_class(self):
+    def deck_class(self, opened: str = "grab", closed: str = "release"):
+        """The fake controller; the shared one logs "open_shared" / "close_shared"."""
         rig = self
 
         class FakeDeck:
             def grab(self):
-                rig.event("grab")
+                rig.event(opened)
 
             def release(self):
-                rig.event("release")
+                rig.event(closed)
 
             def read(self, timeout_ms: int = 100):
                 time.sleep(0.004)
@@ -167,6 +168,7 @@ class Rig:
         from sdcd import wired
         setattr_(wired, "WiredStack", self.stack_class())
         setattr_(daemon_mod, "DeckController", self.deck_class())
+        setattr_(daemon_mod, "SharedDeckController", self.deck_class("open_shared", "close_shared"))
         setattr_(daemon_mod, "rebind_all", lambda: self.event("rebind"))
         setattr_(daemon_mod.usb, "open_hidg", lambda path, profile, mac: os.open(path, os.O_RDWR | os.O_NONBLOCK))
         setattr_(daemon_mod.usb, "host_connected", self.host_connected)

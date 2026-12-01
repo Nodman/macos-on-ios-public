@@ -1,10 +1,21 @@
 """Test doubles: a configfs that behaves like the kernel's, and a raw Deck report builder."""
 import errno
+import fcntl
 import os
 import struct
+import sys
 
 from sdcd.deck import _H, _L, DeckInput
 from sdcd.gadget import Fs
+
+F_GETPATH = 50  # macOS fcntl
+
+
+def _fd_path(fd: int) -> str:
+    """The path an fd was opened with: /proc on Linux, F_GETPATH on macOS."""
+    if sys.platform == "darwin":
+        return fcntl.fcntl(fd, F_GETPATH, bytes(1024)).split(b"\0", 1)[0].decode()
+    return os.readlink(f"/proc/self/fd/{fd}")
 
 GADGET_ATTRS = ("UDC", "bcdDevice", "bcdUSB", "bDeviceClass", "bDeviceProtocol", "bDeviceSubClass",
                 "bMaxPacketSize0", "idProduct", "idVendor", "max_speed")
@@ -51,7 +62,7 @@ class FakeConfigfs(Fs):
 
     def preload(self, fd: int, reports: dict):
         """Stands in for the GADGET_HID_WRITE_GET_REPORT ioctl."""
-        node = os.path.basename(os.readlink(f"/proc/self/fd/{fd}"))
+        node = os.path.basename(_fd_path(fd))
         self.preloaded.setdefault(node, {}).update(reports)
 
     def _hidg_nodes(self, gadget: str) -> list[str]:

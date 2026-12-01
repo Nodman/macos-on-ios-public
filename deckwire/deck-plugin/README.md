@@ -33,7 +33,7 @@ Quick links: [Install](#installing-on-a-deck) · [Which mode for which step](#wh
 | CLI | none | `bin/deckwire-gadget up/down/status` for Desktop Mode, without Decky |
 | Default connection | Bluetooth | USB cable (Bluetooth mode still works as upstream) |
 | Deck screen while connected | Blanked by default (`screen_off` on: the Deck is only a controller) | Left on by default (`screen_off` off: the Deck is the display). The option and the short-⋯ toggle remain |
-| Taking the controller | As soon as a host connects | Option `controller_grab`: "When the computer connects" (default, as upstream) or "Manually" (the cable carries network, mouse and keyboard until **Use as controller** is switched on in the panel). Over the cable, holding ⋯ 2 s gives the controller back to Steam **and keeps the cable up**; the panel switch takes it again |
+| Taking the controller | As soon as a host connects | Option `controller_grab`: "When the computer connects" (default, as upstream) or "Manually" (the cable carries network, mouse and keyboard until **Use as controller** is switched on in the panel). Over the cable, holding ⋯ 2 s gives the controller back to Steam **and keeps the cable up**; the panel switch takes it again. Option `controller_access` "shared": Steam keeps the controller and the plugin reads sticks and buttons beside it ([details](#sharing-the-controller-with-steam)) |
 | Panel | | New "Cable" and "Trackpads" sections; "About" shows the version only (upstream's update check asks jmedina21's releases, so it is left out) |
 | Removed from the copy | | `.github/` (upstream's release workflow and issue templates), `docs/` (demo video), build output |
 
@@ -262,7 +262,8 @@ does not keep it), run it as `sudo python3 bin/deckwire-gadget …`.
 ```sh
 sudo bin/deckwire-gadget up [--functions ncm,dualsense,mousekbd] \
      [--speed high-speed|super-speed|super-speed-plus] [--identity sony|neutral] \
-     [--net | --no-net] [--grab] [--pad-mode touchpad|mouse] [--profile dualsense|dualsense_edge]
+     [--net | --no-net] [--grab | --shared] [--pad-mode touchpad|mouse] \
+     [--profile dualsense|dualsense_edge]
 sudo bin/deckwire-gadget status [--json]
 sudo bin/deckwire-gadget down
 sudo bin/deckwire-gadget usb-mode [status|on|off] [--backup-dir DIR]
@@ -276,6 +277,9 @@ sudo bin/deckwire-gadget usb-mode [status|on|off] [--backup-dir DIR]
 - Without `--grab` the Deck's controller is never touched, so `up --functions ncm --no-net` is a pure
   enumeration / link-speed test. With `--grab` it runs the full daemon (needs the system Python's
   `dbus` and `gi`, as the plugin does); hold ⋯ for 2 s to stop it.
+- `--shared` also runs the full daemon, but shares the controller with Steam (see
+  [Sharing the controller with Steam](#sharing-the-controller-with-steam)). ⋯ is SteamOS's
+  then, so stop it with `down`. `--pad-mode` does nothing with it.
 - **Known gap:** `up --grab` killed with SIGKILL (or by the out-of-memory killer) can't clean up: the
   Deck's controls stay away from Steam and the gadget stays bound (checked with dummy_hcd). Recover
   with `sudo bin/deckwire-gadget down` (or a plugin reload, or a reboot).
@@ -327,6 +331,40 @@ have all input go over the gadget only, set this Deck to view-only on the Mac ho
 `punktfunk-host ctl clients` lists the paired devices with their fingerprints, then
 `punktfunk-host ctl access <fingerprint> view` (presets `full | controller | view`; read from the
 pinned Punktfunk source, `crates/host/punktfunk-host/src/ctl.rs`, not yet run on a Mac).
+
+## Sharing the controller with Steam
+
+Option `controller_access` (panel: **Controller sharing**; CLI: `up --shared`). Default `grab`
+is the behaviour above. `shared`:
+
+| Control | Goes to |
+|---|---|
+| Sticks, triggers, buttons, d-pad, L4/R4/L5/R5, motion sensors | The Mac, as the USB DualSense |
+| Trackpads (touch and click) | SteamOS only. Steam Input can give them to the Punktfunk client as a mouse |
+| STEAM, ⋯ | SteamOS only. While either is held the Mac gets a neutral pad (Steam shortcuts) |
+
+How: the daemon opens the controller's `hidraw` node (gamepad interface `1.2` of `28de:1205`)
+beside Steam and reads the same reports Steam gets. It unbinds nothing and sends no settings
+(lizard mode, IMU, watchdog stay Steam's). It writes only rumble, as a hidraw feature report.
+No ⋯ chord, tap or hold, no trackpad haptics from the plugin. Leave with `down` or the panel.
+
+Needed on the Deck, once (otherwise the Punktfunk client also sends the Deck's pad over the
+stream):
+
+1. Punktfunk client: **Settings → Controllers → Forward controllers: off**. In Punktfunk
+   0.48.0 this setting (`gamepad_forwarding`) makes the client never open the pad (no SDL
+   HIDAPI on the hidraw node) and send no controller to the host
+   (`pf-client-core/src/settings.rs`, `gamepad/worker.rs` `on_forwarding`).
+2. Steam Input layout of the Punktfunk shortcut: trackpads as mouse; every other control a
+   gamepad output or unbound, never a key or mouse button (those would reach the Mac through
+   the client). "Gamepad with Mouse Trackpad" is such a template.
+
+Known limits (not checked on a Deck):
+
+- Buttons pressed while a Steam menu or the Quick Access Menu is open also reach the Mac.
+  Only presses made while STEAM or ⋯ is held are hidden.
+- With forwarding off, the client's own pad shortcuts (for example its leave chord) probably
+  do nothing; leave the stream from the Steam menu or the touchscreen.
 
 Phase 3 idea, not built: listen passively for a chord while Steam owns the controller, so a stream
 can be entered and left without the touchscreen.
@@ -526,6 +564,15 @@ which uses this CLI, `deck_snapshot.sh` and `nettest.py`; they are not repeated 
 - [ ] Caps Lock on the Mac: `keyboard_leds` in the plugin log/state follows it.
 - [ ] "Type on the computer" types text (US layout) into a Mac text field.
 - [ ] Haptic tick on pad clicks in mouse mode.
+
+**Shared controller** (`up --shared`, Game Mode, Punktfunk "Forward controllers" off)
+
+- [ ] Sticks, buttons and triggers reach the Mac (`gc_list`, a game); trackpads still move the
+      Mac pointer through the stream.
+- [ ] STEAM and ⋯ open SteamOS's menus; the Mac sees no PS button and no ⋯.
+- [ ] Host log: no gamepad arrival from the Deck while streaming.
+- [ ] Rumble from a Mac game reaches the Deck.
+- [ ] `down`: Steam still has the controller (it never lost it).
 
 **Safety**
 

@@ -92,6 +92,7 @@ type State = {
         profile: string;
         connection: "bluetooth" | "usb";
         controller_grab: "connect" | "manual";
+        controller_access: "grab" | "shared";
         usb_functions: string;
         usb_speed: string;
         usb_identity: "sony" | "neutral";
@@ -453,6 +454,23 @@ function CableOptionRows({
                     ]}
                     selectedOption={s.options.controller_grab}
                     onChange={set("controller_grab")}
+                />
+            </PanelSectionRow>
+            <PanelSectionRow>
+                <DropdownItem
+                    label="Controller sharing"
+                    layout="below"
+                    description={
+                        later ??
+                        "Share with Steam: sticks and buttons go to the computer; the trackpads, STEAM and ⋯ stay with SteamOS (for the stream's mouse). In the Punktfunk client, turn off “Forward controllers”."
+                    }
+                    disabled={busy}
+                    rgOptions={[
+                        { data: "grab", label: "Take all of it" },
+                        { data: "shared", label: "Share with Steam" },
+                    ]}
+                    selectedOption={s.options.controller_access}
+                    onChange={set("controller_access")}
                 />
             </PanelSectionRow>
             <PanelSectionRow>

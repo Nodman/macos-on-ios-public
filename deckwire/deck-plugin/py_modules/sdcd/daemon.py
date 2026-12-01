@@ -31,7 +31,8 @@ import dbus.mainloop.glib
 from gi.repository import GLib
 
 from . import bluez, hid, usb, wired
-from .deck import DeckController, DeckInput, SharedInput, haptic_pulse_cmd, rebind_all
+from .deck import (DeckController, DeckInput, SharedDeckController, SharedInput,
+                   haptic_pulse_cmd, rebind_all, shared_mode_input)
 from .mousekbd import BUTTON_LEFT, BUTTON_RIGHT, MouseKeyboard
 from .options import DEFAULT_OPTIONS, RUNTIME_OPTIONS, validate
 from .pointer import PadRouter, PadSettings, ToggleChord
@@ -173,6 +174,8 @@ class Daemon:
         # panel's "Use as controller" switch (the "controller" command) turns this on. Hold ⋯
         # gives the controller back and turns it off, without dropping the cable.
         self.want_controller = self.options["controller_grab"] == "connect"
+        # Wired only: read the controller beside Steam instead of taking it (see deck.py).
+        self.shared = self.usb and self.options["controller_access"] == "shared"
         self.grabbed = False  # this process took the controller at some point: rebind on exit
         self.state_lock = threading.Lock()  # emit_state runs on several threads
         self.link_lock = threading.Lock()
@@ -518,13 +521,14 @@ class Daemon:
         with self.link_lock:
             if self.link or self.stopping.is_set():
                 return
-            deck = DeckController()
+            deck = SharedDeckController() if self.shared else DeckController()
             encoder = self.profile.new_encoder()
             encoder.set_options(self.options)
             latest = SharedInput()
-            self.router = PadRouter(self.options.get("pad_mode", ""),
-                                    PadSettings.from_options(self.options),
-                                    mouse_available=self.mousekbd is not None)
+            # shared: the trackpads are Steam's, so there is nothing to route
+            self.router = None if self.shared else PadRouter(
+                self.options.get("pad_mode", ""), PadSettings.from_options(self.options),
+                mouse_available=self.mousekbd is not None)
             link = usb.Link(self.usb_fd, self.profile,
                             get_report=lambda: encoder.encode(latest.take(), self.battery),
                             on_rumble=lambda low, high, duration: _safe(deck.rumble, low, high, duration))
@@ -574,13 +578,16 @@ class Daemon:
             self.auto_reconnect = True
             GLib.idle_add(self.adapter.close_pairing)
         self.link_name = name
-        log.info("connected to %s (%s) as %s", name, link.address, self.profile.id)
+        log.info("connected to %s (%s) as %s%s", name, link.address, self.profile.id,
+                 "; controller shared with Steam" if self.shared else "")
         try:
-            self.grabbed = True  # set first: a grab that fails half way is undone at exit too
+            if not self.shared:  # shared mode unbinds nothing, so there is nothing to rebind
+                self.grabbed = True  # set first: a grab that fails half way is undone at exit too
             deck.grab()
         except Exception as e:
-            log.exception("could not grab the Deck controller")
-            self.emit(type="error", message=f"Could not take over the Deck controller: {e}")
+            log.exception("could not open the Deck controller")
+            self.emit(type="error", message=f"Could not {'read' if self.shared else 'take over'} "
+                                            f"the Deck controller: {e}")
             link.close()
         else:
             self.screen_off = self.options["screen_off"]
@@ -618,10 +625,31 @@ class Daemon:
         so gives the controller back) instead of leaving the host with frozen input and no
         hold-⋯ escape."""
         try:
-            self._read_deck_loop(link, deck, latest)
+            if self.shared:
+                self._read_shared_loop(link, deck, latest)
+            else:
+                self._read_deck_loop(link, deck, latest)
         except Exception:
             log.exception("Deck input failed; ending the session")
             link.close()
+
+    def _read_shared_loop(self, link: usb.Link, deck: DeckController, latest: SharedInput):
+        """Shared with Steam: sticks, buttons and triggers go to the computer. No ⋯ chord, tap
+        or hold here (⋯ is SteamOS's) and no haptic ticks (Steam gives them)."""
+        while link.alive.is_set():
+            try:
+                raw = deck.read()
+            except OSError as e:
+                log.warning("Deck controller read failed: %s", e)
+                link.close()
+                return
+            if self.mousekbd:
+                _safe(self.mousekbd.flush)  # a key-up owed from "Type on the computer"
+            state = DeckInput.parse(raw) if raw else None
+            if state is None:
+                continue
+            latest.update(shared_mode_input(state))
+            link.notify_input()
 
     def _read_deck_loop(self, link: hid.Link | usb.Link, deck: DeckController, latest: SharedInput):
         qam_down_at = None
