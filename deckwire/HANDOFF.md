@@ -140,12 +140,14 @@ All of this ran on the real Deck over the cable, in Game Mode. Details and log l
 1. **Owner runs the boot service installer** (unit-tested, never run on a Deck):
    `sudo python3 ~/deckwire-src/deckwire/deck-plugin/scripts/deckwire-service.py install`.
    Then check: starts at boot, charging, dock, sleep and wake.
-2. **"Cable" preset and the "Deckwire" Steam shortcut** (product item 15). Client closed, then write
-   the preset to `client-presets.json` (PyroWave, 4:4:4, forwarding off); the shortcut runs
-   `flatpak run io.unom.punktfunk --connect 10.77.90.2:9777 --fp <pin> --preset Cable --fullscreen`.
-   Not verified: a hand-written preset id, and this launch inside Game Mode. Steps:
-   `deck-plugin/README.md`.
-3. **Test `deckwire-14`:** `submit_us` should fall from 3.6 to 4.8 ms towards 0.1 ms.
+2. **Pin the saved host to the cable** (product item 15). The owner does **not** want a one-click
+   Steam shortcut; they like Punktfunk's own host list and settings. So: host card menu → "Keep this
+   address" on the 10.77.90.2 entry (or `"keep_addr": true` in `client-known-hosts.json`, client
+   closed). A "Cable" preset (PyroWave, 4:4:4, HDR off, forwarding off) is already written to
+   `client-presets.json`; not yet shown to load.
+3. ~~Test `deckwire-14`~~ done: submit 0.23 ms, but the wait moved to the GPU queue. In busy scenes
+   at 4:4:4 the wait passes one frame and `new_fps` falls to 71 to 79; the owner did not notice it.
+   Research on GPU queueing is with the host agent.
 4. **Back buttons as client shortcuts** in Steam Input (product item 16): Ctrl+Alt+Shift+S stats,
    +O menu, +Q release, +D leave. Until then: three-finger tap = stats, two-finger twist = menu
    (from the source, not confirmed by the owner).

@@ -137,6 +137,9 @@ So patches 10 and 11 have no CI run yet. Client is the stock Flatpak, started fr
   - `submit_us` p50 0.23 to 0.25 ms (patch 12: 3.6 to 4.8 ms). Conversion `cpu_us` about 0.2 ms.
   - The delay moved to the GPU queue: `wait_us` p50 1.8 to 4.9 ms (patch 12: 0.6 ms), p99 7 to 9 ms.
     Typical encode total about 2.3 to 5 ms against 4.3 to 5.4 ms before. Worst cases unchanged.
+  - **Busy scenes at 4:4:4 lose frames:** `new_fps` 71 to 79 while `wait_us` p50 is 7 to 8 ms and p99
+    16 ms (over the 11.1 ms frame); our own GPU work is 0.9 to 1.4 ms, the rest is queueing behind the
+    game. Calm scenes hold 89 to 90. Owner while playing: "it honestly felt pretty good".
   - `new_fps` 86 to 90 with WoW showing 90 fps. Lower values (46 to 81) early in the session went
     away by themselves; taken as the game, not proven.
 - **Boot service installed and running: device-verified as "installs and starts"** (135e98c).
