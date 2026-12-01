@@ -92,7 +92,9 @@ WoW in the game world on the virtual display. Level: device-verified for a 6-min
 - **Pointer from the Deck works** (owner, same session): input from the stock client moves the Mac's
   pointer through the patched host's injector. So mouse and keyboard can go over the stream; which
   Deck control drove it (touchscreen or trackpad) is not recorded.
-- **Quality ceiling:** 184 Mbit/s is the stock client's maximum (2.0 bits per pixel, `BPP_MAX`); the link
+- **Quality ceiling:** 184 Mbit/s is the stock client's maximum for an 8-bit 4:2:0 session (2.0 bits per
+  pixel, `BPP_MAX`; its settings show 344 Mbit/s, the same 2.0 for the 4:4:4 HDR it asks for). Patch 10
+  (0df45d3, unit-tested, not yet run) lets `PUNKTFUNK_PYROWAVE_BPP` in `host.env` go to 4.0. The link
   carried 1000 Mbit/s in test 3. The patched host refuses 4:4:4, 10-bit and HDR for PyroWave (patch 6).
 
 ## Found on the real hardware: the product must handle these
@@ -114,6 +116,7 @@ Add to this list as soon as a workaround is typed into a console.
 | 10 | 2026-12-01, test 4 | `archive.ubuntu.com` and `security.ubuntu.com` time out from the owner's network (Mac and Deck). The distrobox setup failed with "Unable to locate package tzdata". `de.archive.ubuntu.com` works. | Nothing the user installs may need a compiler or a package mirror on the Deck: ship built binaries. For the test kit: create the container with a `--pre-init-hooks` line that switches the mirror. | worked around by hand; README not updated |
 | 11 | 2026-12-01, test 4 | `sudo deck_snapshot.sh` (test 3) left `~/deckwire-phase0` owned by root, so test 4 could not write there as `deck`. Test 4 ran in `~/deckwire-test4`. | Anything run as root must hand its files and folders back to the user. | fixed in `deck_snapshot.sh` (not re-run on the Deck); the existing folder still needs `sudo chown deck ~/deckwire-phase0` |
 | 12 | 2026-12-01, section C | With the stock host's Start at Login still on, "Quit & Reopen" after a permission grant started the stock app, not the patched one. Nothing on screen shows which copy runs. | The product's host must not share the stock app's bundle id and login agent, or must take the agent over and say so. Show the build (PyroWave yes or no) in the UI. | open |
+| 13 | 2026-12-01, section D | With the cable up and the Deck's Wi-Fi also on, the client's settings say "PyroWave needs a wired link; this device is on Wi-Fi". The stream still ran over the cable at the full rate. In the pinned source the text is a warning only (`pyrowave.rs` `link_shortfall`, used for captions); it does not change the rate. | The client must see the cable as its link: make the cable the route the client reports, or turn Wi-Fi off while the cable is up. Check what the client reports with Wi-Fi off. | open; cosmetic so far |
 
 ## Where the CI evidence lives
 
