@@ -132,6 +132,11 @@ So patches 10 and 11 have no CI run yet. Client is the stock Flatpak, started fr
     3.5 to 4.6 ms with WoW running (`submit_us` p50 3.6 to 4.8 ms, p99 6.8 ms). It fits the 11.1 ms
     frame but adds delay. Open: run it without the wait.
   - Deck-side decode time and presented fps at this rate: not read yet.
+- **Boot service installed and running: device-verified as "installs and starts"** (135e98c).
+  `deckwire-cable` enabled and active, code root-owned in `/var/lib/deckwire/app`, flags in
+  `/etc/deckwire/cable.env`, the manual unit stopped, link and lease back with no replug. **Not yet
+  checked:** start at boot, charging, dock, sleep and wake, a SteamOS update.
+- "Cable" preset written by hand to the client's `client-presets.json`; not yet shown to load.
 - **Seen once, cause unknown:** the first plug-in stayed in USB state `default` (attached, not set up)
   with no Mac prompt. A replug fixed it.
 - **Seen, cause unknown:** the host logs "client connected" from the Deck every 10 s during the stream.
