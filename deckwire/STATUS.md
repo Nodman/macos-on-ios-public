@@ -114,6 +114,11 @@ So patches 10 and 11 have no CI run yet. Client is the stock Flatpak, started fr
 - **Controller does not work, as expected.** Over the stream the Deck sends it (`controller uplink`,
   no loss) but the host cannot make the virtual pad: "needs the HID virtual device entitlement". Over
   USB the gadget ran with `ncm` only. Sticks and buttons over USB with trackpads left to Steam: not built.
+- **Shared controller mode works: device-verified** (6fc3fdb, later the same evening). `up --functions
+  ncm,dualsense --shared` as a systemd unit in Game Mode: "controller shared with Steam", 250 reports/s,
+  macOS lists "DualSense Edge Wireless Controller" (DualSense profile), owner played WoW with sticks
+  and buttons, client's "Forward controllers" off. Not checked one by one: trackpad pointer, STEAM and
+  QAM, rumble, motion. Found there: items 15 and 16.
 - **Seen once, cause unknown:** the first plug-in stayed in USB state `default` (attached, not set up)
   with no Mac prompt. A replug fixed it.
 - **Seen, cause unknown:** the host logs "client connected" from the Deck every 10 s during the stream.
@@ -150,6 +155,8 @@ Add to this list as soon as a workaround is typed into a console.
 | 12 | 2026-12-01, section C | With the stock host's Start at Login still on, "Quit & Reopen" after a permission grant started the stock app, not the patched one. Nothing on screen shows which copy runs. | The product's host must not share the stock app's bundle id and login agent, or must take the agent over and say so. Show the build (PyroWave yes or no) in the UI. | open |
 | 13 | 2026-12-01, section D | With the cable up and the Deck's Wi-Fi also on, the client's settings say "PyroWave needs a wired link; this device is on Wi-Fi". The stream still ran over the cable at the full rate. In the pinned source the text is a warning only (`pyrowave.rs` `link_shortfall`, used for captions); it does not change the rate. | The client must see the cable as its link: make the cable the route the client reports, or turn Wi-Fi off while the cable is up. Check what the client reports with Wi-Fi off. | open; cosmetic so far |
 | 14 | 2026-12-01, round 1 | `deckwire-gadget up` stays in the foreground of Konsole. Switching to Game Mode ends the desktop session and takes the gadget down. Workaround: start it with `sudo systemd-run`. | The gadget must run as a system service, not in a user's terminal, and survive the Desktop/Game Mode switch. | open; the Decky plugin's daemon is meant to do this, never loaded yet |
+| 15 | 2026-12-01, shared controller | With cable and Wi-Fi both up, a reconnect from the client's host list went to the Mac over Wi-Fi (`peer=192.168.88.56`, loss up to 15.9%, rate cut to about 150 Mbit/s). The cable was healthy the whole time. Nothing on screen says which path is in use. | The product must pin the stream to the cable address (10.77.90.2) and show the path; never fall back to Wi-Fi without saying so. | open |
+| 16 | 2026-12-01, shared controller | With "Forward controllers" off (needed for the shared controller mode) the client's own pad shortcuts are gone: no statistics overlay, no leave chord. | The product needs its own way to reach the client's overlay and to leave the stream (Steam Input key bindings, or the plugin). | open |
 
 ## Where the CI evidence lives
 
