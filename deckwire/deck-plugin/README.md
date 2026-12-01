@@ -355,6 +355,10 @@ stream):
    0.48.0 this setting (`gamepad_forwarding`) makes the client never open the pad (no SDL
    HIDAPI on the hidraw node) and send no controller to the host
    (`pf-client-core/src/settings.rs`, `gamepad/worker.rs` `on_forwarding`).
+   The same in the file, with the client closed: `"gamepad_forwarding": false` in
+   `~/.var/app/io.unom.punktfunk/config/punktfunk/client-gtk-settings.json`. A host-side
+   alternative: the host's API takes a grants mask without the gamepad bit (`0x1FE`) for
+   this client; `punktfunk-host ctl access` offers only the presets, so not from there.
 2. Steam Input layout of the Punktfunk shortcut: trackpads as mouse; every other control a
    gamepad output or unbound, never a key or mouse button (those would reach the Mac through
    the client). "Gamepad with Mouse Trackpad" is such a template.
