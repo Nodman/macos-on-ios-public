@@ -13,7 +13,7 @@ Levels, weakest first:
 The test Mac is an M4 Pro MacBook Pro (16 GPU cores) on macOS 27.2; earlier documents say M5. CI ran on
 macOS 26, so macOS 27 behaviour is known only from the runs recorded below.
 
-Only the bitstream row is device-verified. The hardware results are in the Phase 0 table. On the Steam
+The bitstream and Mac host rows are device-verified, each only as far as its note says. The hardware results are in the Phase 0 table. On the Steam
 Deck the stock Punktfunk client, the test 3 gadget and upstream's PyroWave decoder have run.
 Timings from the hosted runners say nothing about the real Mac.
 
@@ -25,12 +25,12 @@ Timings from the hosted runners say nothing about the real Mac.
 | Deck plugin: USB network bring-up | CI-run (Linux hosts) | `dhcpcd` and `systemd-networkd` lease 10.77.90.2 with no router and no DNS; renewal, re-plug, ping and `nettest.py` work across the link. macOS DHCP and SteamOS's own NetworkManager configuration not run. |
 | Deck plugin: panel and Decky backend | type-checked | Type check and build pass in CI. The Decky entry point (`main.py`) has no tests. Not loaded in Decky. |
 | Deck plugin: packaging | CI-built | `deckwire.zip` is a workflow artifact. Not installed on a Deck; Decky's menu names are from its documentation. |
-| Mac host: PyroWave Metal encoder backend | CI-run | 9-patch series in `mac-host/`. Compiles, links, passes tests, lint and Punktfunk's own gates natively. Encodes on the hosted Mac only with a CI-only relaxation of the GPU-family check (the shipped build refuses that GPU cleanly); upstream's Metal decoder reads the output back at 35.7 dB or better. Not run on an Apple-family GPU. |
-| Mac host: whole streaming path | CI-run (loopback) | The bundled host, on the hosted Mac, created a 1280×800 virtual display, captured it, encoded PyroWave and streamed to Punktfunk's reference client on the same machine: 818 frames, 0 mismatched, 600 decoded. At 60 Hz, with permissions the runner image pre-grants. Not run at 90 Hz, under a game, or to the Deck. |
-| Mac host: app bundle | CI-built | Ad-hoc signed, not notarised, downloadable as a workflow artifact. Never opened on a real Mac: coexistence with the stock host and the permission prompts are untested. |
+| Mac host: PyroWave Metal encoder backend | device-verified (runs, 2026-12-01) | 9-patch series in `mac-host/`. Compiles, links, passes tests, lint and Punktfunk's own gates natively. Encodes on the hosted Mac only with a CI-only relaxation of the GPU-family check (the shipped build refuses that GPU cleanly); upstream's Metal decoder reads the output back at 35.7 dB or better. On the owner's M4 Pro it encodes a live session at about 1 ms GPU time per frame (see "Patched host, first live stream"). |
+| Mac host: whole streaming path | device-verified over Wi-Fi (streams; rate not judged) | The bundled host, on the hosted Mac, created a 1280×800 virtual display, captured it, encoded PyroWave and streamed to Punktfunk's reference client on the same machine: 818 frames, 0 mismatched, 600 decoded. At 60 Hz, with permissions the runner image pre-grants. On the real Mac it streams 1280×800@90 PyroWave to the Deck's stock client over Wi-Fi. Not run under a game or over the cable. |
+| Mac host: app bundle | device-verified (opens, 2026-12-01) | Ad-hoc signed, not notarised, downloadable as a workflow artifact. Opens on macOS 27.2 after the quarantine flag is cleared; grants work. Coexistence with the stock host is fragile: product item 12. |
 | Mac host: cable address in the mDNS advert (patch 9) | unit-tested | With the Deck's Wi-Fi on, the stock client may still dial the Wi-Fi address. |
 | Bitstream compatibility, Mac encoder to Deck decoder | device-verified (file decode, 2026-12-01) | Streams encoded by the Metal encoder decode with upstream's Vulkan decoder on Mesa 26.3's software driver, at the same quality as upstream's own Vulkan encode to within 0.01 dB, at five bitrates. Patched and unpatched encoders code identical blocks, so the byte-budget guard never fires. On the Deck's GPU (RADV) the owner's Mac streams decode at the reference quality at all five bitrates: Phase 0 test 4. Not yet as a live stream through the Punktfunk client. |
-| Negotiation with the Deck's stock client | source-analysed | PyroWave is already in the pinned protocol and the stock Linux client prefers it. True only while the Deck's client matches host version 0.48.0; the Flatpak updates itself unless masked. |
+| Negotiation with the Deck's stock client | device-verified (2026-12-01) | PyroWave is already in the pinned protocol and the stock Linux client prefers it. True only while the Deck's client matches host version 0.48.0; the Flatpak updates itself unless masked. |
 | Lid-closed handling, auto-launch on plug-in (Phase 3) | not started | Waits for the Phase 0 results. |
 
 ## Phase 0 results (fill in from the real hardware)
@@ -54,6 +54,23 @@ Checked on 2026-12-01 (owner, stock host 0.48.0 on macOS 27.2): the web console'
 PyroWave (and NVENC and VA-API, which a Mac cannot run). With PyroWave selected, the Deck's overlay still
 says HEVC. So the stock Mac host does not stream PyroWave, as the source says; the patched host is needed.
 
+**Patched host, first live stream, 2026-12-01** (README section C; Wi-Fi, CI build d958863 on macOS 27.2,
+stock client on the Deck). Level: device-verified that it streams; rate and picture quality not judged.
+- Host log: `video codec negotiated codec=PyroWave`, `host_codecs=0x0b` (stock: `0x03`), mode 1280×800@90,
+  8-bit, 4:2:0, full range, BT.709. Deck overlay: `1280x800@90 PyroWave 8-bit`, `4:4:4 -> 4:2:0`.
+- Encoder on the M4 Pro, 152 two-second reports: GPU compute 0.83 to 1.32 ms per frame, median 0.98.
+  Encode step p50 about 2.3 ms; p99 median 4.7 ms, worst 21.8 ms (one report).
+- The app built on macOS 26 opens and runs on macOS 27.2; Screen Recording and Accessibility granted.
+- Wi-Fi: 184 Mbit/s requested, loss up to 11% in a window, adaptive bitrate settled at 46 to 86 Mbit/s.
+  Mac send drops 0.
+- Deck overlay (owner): received 23 to 75 fps, floating; host 8.1 ms, decode 2.6 ms, display 0.6 ms,
+  lost 0, skipped 4.2%, rtt 12 ms. The screen was mostly still (host: median 1 new frame/s, 27 repeats/s,
+  WoW not running), so these fps say nothing about a game.
+- Virtual DualSense refused (no entitlement), as expected. Input injector ready (`CgEvent`); the web
+  console says keyboard and mouse work. Not tried: pointer from the Deck, colours not yet reported.
+- The login agent restarted the **stock** host once after a permission prompt, because Start at Login
+  was still on (product item 12).
+
 ## Found on the real hardware: the product must handle these
 
 Each item stopped or misled a manual run. A user of the finished plugin must never hit them by hand.
@@ -72,6 +89,7 @@ Add to this list as soon as a workaround is typed into a console.
 | 9 | 2026-12-01, test 3 | One USB device cannot be both on macOS: as `054c:0df2` the controller works and the mouse is ignored; as `1d6b:0104` the mouse works and there is no controller. | Decide the input split before Phase 3. Candidates: Sony identity for the controller and Punktfunk's own mouse from the trackpads (needs the patched host to accept it and a grab that leaves the trackpads to the client); or a Mac-side helper that turns DualSense touchpad data into pointer events; or another controller identity macOS accepts beside a mouse. | open; design decision |
 | 10 | 2026-12-01, test 4 | `archive.ubuntu.com` and `security.ubuntu.com` time out from the owner's network (Mac and Deck). The distrobox setup failed with "Unable to locate package tzdata". `de.archive.ubuntu.com` works. | Nothing the user installs may need a compiler or a package mirror on the Deck: ship built binaries. For the test kit: create the container with a `--pre-init-hooks` line that switches the mirror. | worked around by hand; README not updated |
 | 11 | 2026-12-01, test 4 | `sudo deck_snapshot.sh` (test 3) left `~/deckwire-phase0` owned by root, so test 4 could not write there as `deck`. Test 4 ran in `~/deckwire-test4`. | Anything run as root must hand its files and folders back to the user. | fixed in `deck_snapshot.sh` (not re-run on the Deck); the existing folder still needs `sudo chown deck ~/deckwire-phase0` |
+| 12 | 2026-12-01, section C | With the stock host's Start at Login still on, "Quit & Reopen" after a permission grant started the stock app, not the patched one. Nothing on screen shows which copy runs. | The product's host must not share the stock app's bundle id and login agent, or must take the agent over and say so. Show the build (PyroWave yes or no) in the UI. | open |
 
 ## Where the CI evidence lives
 

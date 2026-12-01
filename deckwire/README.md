@@ -70,8 +70,10 @@ All in `mac-host/README.md`, "On the Mac: get the app, run it, stream".
    quarantine flag (step 1).
 10. **Quit the stock host and turn its Start at Login off**, then open the patched app (step 2). If the
     stock host is still running, opening the patched app silently brings up the stock one.
-11. **Grant Screen Recording, System Audio and Local Network** to the patched app; decline
-    Accessibility (step 3). Every new build needs the grants again.
+11. **Grant Screen Recording, System Audio, Local Network and Accessibility** to the patched app
+    (step 3). Accessibility lets the Deck's trackpad and keyboard reach the Mac through the Punktfunk
+    client. Every new build needs the grants again. After "Quit & Reopen", check the right copy runs:
+    `pgrep -lf punktfunk-host` must show `~/Applications/deckwire`.
 12. **Add the settings to `~/.config/punktfunk/host.env`** and restart the host (step 4).
 13. **Check the Deck is still paired**; pair by PIN if not (step 5).
 14. **Stream over Wi-Fi with PyroWave.** On the Deck: Settings → Video codec → "PyroWave (wired LAN)".
