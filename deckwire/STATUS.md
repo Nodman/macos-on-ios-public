@@ -88,7 +88,10 @@ WoW in the game world on the virtual display. Level: device-verified for a 6-min
   client's stream was playing into the Deck's speaker sink, which was muted at 0% volume. Not a fault.
 - After an unplug and replug the same `up` gave the lease again with 0 reconnects, nothing retyped.
 - **Not proven:** the firewall code. `usb0` was still in the trusted zone from the manual command
-  (`"opened": false`); needs a Deck restart. Controller and trackpad input were not part of this run.
+  (`"opened": false`); needs a Deck restart. Controller input was not part of this run.
+- **Pointer from the Deck works** (owner, same session): input from the stock client moves the Mac's
+  pointer through the patched host's injector. So mouse and keyboard can go over the stream; which
+  Deck control drove it (touchscreen or trackpad) is not recorded.
 - **Quality ceiling:** 184 Mbit/s is the stock client's maximum (2.0 bits per pixel, `BPP_MAX`); the link
   carried 1000 Mbit/s in test 3. The patched host refuses 4:4:4, 10-bit and HDR for PyroWave (patch 6).
 
