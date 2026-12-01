@@ -118,8 +118,11 @@ owner asked that every console workaround found in testing is added there at onc
 ## Next steps, in order
 
 1. ~~Test 4, Deck half~~ done on 1 December, PASS (`STATUS.md`).
-2. **`README.md` section C:** the patched host over Wi-Fi. Also check there whether the patched host
-   accepts the Punktfunk client's mouse, keyboard and controller input.
+2. ~~Section C~~ and the cable stream of section D: done on 1 December. 85 fps PyroWave over the cable
+   with WoW, no loss (`STATUS.md`). The patched host accepts the client's mouse and keyboard
+   (Accessibility granted, injector ready); moving the pointer from the Deck is not yet tried.
+   **Next there:** raise PyroWave quality past the client's 2.0 bpp limit (host-side override), then
+   4:4:4 and 10-bit/HDR in the Metal backend. The owner asked for all three.
 3. **Decide the input split** (product item 9). Leading candidate, the owner's idea: Sony identity
    for the controller over USB, Punktfunk's own mouse from the trackpads. It needs step 2 to pass and
    a grab that takes sticks and buttons but leaves the trackpads to the client; that grab is not

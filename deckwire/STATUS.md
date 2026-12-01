@@ -26,7 +26,7 @@ Timings from the hosted runners say nothing about the real Mac.
 | Deck plugin: panel and Decky backend | type-checked | Type check and build pass in CI. The Decky entry point (`main.py`) has no tests. Not loaded in Decky. |
 | Deck plugin: packaging | CI-built | `deckwire.zip` is a workflow artifact. Not installed on a Deck; Decky's menu names are from its documentation. |
 | Mac host: PyroWave Metal encoder backend | device-verified (runs, 2026-12-01) | 9-patch series in `mac-host/`. Compiles, links, passes tests, lint and Punktfunk's own gates natively. Encodes on the hosted Mac only with a CI-only relaxation of the GPU-family check (the shipped build refuses that GPU cleanly); upstream's Metal decoder reads the output back at 35.7 dB or better. On the owner's M4 Pro it encodes a live session at about 1 ms GPU time per frame (see "Patched host, first live stream"). |
-| Mac host: whole streaming path | device-verified over Wi-Fi (streams; rate not judged) | The bundled host, on the hosted Mac, created a 1280×800 virtual display, captured it, encoded PyroWave and streamed to Punktfunk's reference client on the same machine: 818 frames, 0 mismatched, 600 decoded. At 60 Hz, with permissions the runner image pre-grants. On the real Mac it streams 1280×800@90 PyroWave to the Deck's stock client over Wi-Fi. Not run under a game or over the cable. |
+| Mac host: whole streaming path | device-verified over the cable (2026-12-01) | The bundled host, on the hosted Mac, created a 1280×800 virtual display, captured it, encoded PyroWave and streamed to Punktfunk's reference client on the same machine: 818 frames, 0 mismatched, 600 decoded. At 60 Hz, with permissions the runner image pre-grants. On the real Mac it streams 1280×800@90 PyroWave to the Deck's stock client over Wi-Fi. Over the cable with WoW: 85 fps received and presented, 184 Mbit/s, no loss (see "The stream over the cable"). |
 | Mac host: app bundle | device-verified (opens, 2026-12-01) | Ad-hoc signed, not notarised, downloadable as a workflow artifact. Opens on macOS 27.2 after the quarantine flag is cleared; grants work. Coexistence with the stock host is fragile: product item 12. |
 | Mac host: cable address in the mDNS advert (patch 9) | unit-tested | With the Deck's Wi-Fi on, the stock client may still dial the Wi-Fi address. |
 | Bitstream compatibility, Mac encoder to Deck decoder | device-verified (file decode, 2026-12-01) | Streams encoded by the Metal encoder decode with upstream's Vulkan decoder on Mesa 26.3's software driver, at the same quality as upstream's own Vulkan encode to within 0.01 dB, at five bitrates. Patched and unpatched encoders code identical blocks, so the byte-budget guard never fires. On the Deck's GPU (RADV) the owner's Mac streams decode at the reference quality at all five bitrates: Phase 0 test 4. Not yet as a live stream through the Punktfunk client. |
@@ -70,6 +70,27 @@ stock client on the Deck). Level: device-verified that it streams; rate and pict
   console says keyboard and mouse work. Not tried: pointer from the Deck, colours not yet reported.
 - The login agent restarted the **stock** host once after a permission prompt, because Start at Login
   was still on (product item 12).
+
+**The stream over the cable, 2026-12-01** (README section D; first proof of the whole idea). Gadget
+`up --functions ncm` at 10 Gbit/s, Mac 10.77.90.2, patched host d958863, stock client added by address,
+WoW in the game world on the virtual display. Level: device-verified for a 6-minute session.
+- Path: host log `handshake complete — streaming peer=10.77.90.1`.
+- Deck overlay (photo): `1280×800@90 · PyroWave 8-bit · 4:4:4→4:2:0`, received 85 fps, decoded 86,
+  presented 85, 156.1 Mb/s, target 184 (auto); host 9.9 ms (min 5.4, max 18.3), decode 1.9 ms,
+  display 4.5 ms; lost 0.0%, skipped 0.0%, rtt 2.8 ms; audio buffer 23 ms, a/v +35 ms.
+- Host log: in the game world 77 to 86 new frames/s, typical 82 to 85. Bitrate held at 184 Mbit/s the whole
+  session, no backoff; egress 172 Mbit/s; loss 0.00% in every one-minute report; Mac send drops 0.
+  The same evening over Wi-Fi: loss up to 11%, bitrate 46 to 86 Mbit/s.
+- Encoder with WoW running: GPU compute median 0.98 ms (max 1.88). Wait for the bitstream: p50 median
+  2.0 ms, p99 median 5.4 ms, worst 19.6 ms. The spikes are not explained.
+- Owner: picture and frame rate clearly more stable than Wi-Fi HEVC; picture quality not clearly better.
+- No sound on the Deck: the host captured and sent audio (peak about -14 dB, 6000 packets per 30 s); the
+  client's stream was playing into the Deck's speaker sink, which was muted at 0% volume. Not a fault.
+- After an unplug and replug the same `up` gave the lease again with 0 reconnects, nothing retyped.
+- **Not proven:** the firewall code. `usb0` was still in the trusted zone from the manual command
+  (`"opened": false`); needs a Deck restart. Controller and trackpad input were not part of this run.
+- **Quality ceiling:** 184 Mbit/s is the stock client's maximum (2.0 bits per pixel, `BPP_MAX`); the link
+  carried 1000 Mbit/s in test 3. The patched host refuses 4:4:4, 10-bit and HDR for PyroWave (patch 6).
 
 ## Found on the real hardware: the product must handle these
 
