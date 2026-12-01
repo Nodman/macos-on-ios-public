@@ -262,7 +262,7 @@ does not keep it), run it as `sudo python3 bin/deckwire-gadget …`.
 ```sh
 sudo bin/deckwire-gadget up [--functions ncm,dualsense,mousekbd] \
      [--speed high-speed|super-speed|super-speed-plus] [--identity sony|neutral] \
-     [--net | --no-net] [--grab | --shared] [--pad-mode touchpad|mouse] \
+     [--net | --no-net] [--grab | --shared [--mask l4,r4,l5,r5]] [--pad-mode touchpad|mouse] \
      [--profile dualsense|dualsense_edge]
 sudo bin/deckwire-gadget status [--json]
 sudo bin/deckwire-gadget down
@@ -279,7 +279,8 @@ sudo bin/deckwire-gadget usb-mode [status|on|off] [--backup-dir DIR]
   `dbus` and `gi`, as the plugin does); hold ⋯ for 2 s to stop it.
 - `--shared` also runs the full daemon, but shares the controller with Steam (see
   [Sharing the controller with Steam](#sharing-the-controller-with-steam)). ⋯ is SteamOS's
-  then, so stop it with `down`. `--pad-mode` does nothing with it.
+  then, so stop it with `down`. `--pad-mode` does nothing with it. `--mask l4,r4` keeps the
+  named buttons from the Mac (with `--shared` only).
 - **Known gap:** `up --grab` killed with SIGKILL (or by the out-of-memory killer) can't clean up: the
   Deck's controls stay away from Steam and the gadget stays bound (checked with dummy_hcd). Recover
   with `sudo bin/deckwire-gadget down` (or a plugin reload, or a reboot).
@@ -367,8 +368,26 @@ Known limits (not checked on a Deck):
 
 - Buttons pressed while a Steam menu or the Quick Access Menu is open also reach the Mac.
   Only presses made while STEAM or ⋯ is held are hidden.
-- With forwarding off, the client's own pad shortcuts (for example its leave chord) probably
-  do nothing; leave the stream from the Steam menu or the touchscreen.
+- With forwarding off, the client's pad shortcuts do nothing (it opens no pad). Its keyboard
+  shortcuts and touch gestures still work; see below.
+
+**Client functions without its pad shortcuts.** Punktfunk 0.48.0, Linux client defaults
+(`pf-client-core/src/shortcuts/defaults.rs:52-62`). The client handles them itself; the last
+key never reaches the Mac (`pf-presenter/src/run/shortcuts.rs:111`).
+
+| Key | Does |
+|---|---|
+| Ctrl+Alt+Shift+S | Statistics overlay |
+| Ctrl+Alt+Shift+O | Client menu (the ring) |
+| Ctrl+Alt+Shift+D | End the stream |
+| Ctrl+Alt+Shift+Q | Release mouse and keyboard |
+| Ctrl+Alt+Shift+M | Mouse mode |
+| Touch: three-finger tap | Statistics overlay (cycles its levels) |
+| Touch: two-finger twist (30°) | Client menu |
+
+The letter must go down after the three modifiers (a modifier never completes a chord).
+Bind these to the back paddles in Steam Input, and keep the paddles from the Mac with
+`up --shared --mask l4,r4,l5,r5` (option `controller_mask`).
 
 Phase 3 idea, not built: listen passively for a chord while Steam owns the controller, so a stream
 can be entered and left without the touchscreen.

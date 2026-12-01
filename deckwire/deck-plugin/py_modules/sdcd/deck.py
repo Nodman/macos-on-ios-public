@@ -203,16 +203,32 @@ TRACKPAD_FIELDS = ("lpad_touch", "rpad_touch", "lpad_click", "rpad_click", "lpad
 IMU_FIELDS = ("ax", "ay", "az", "gx", "gy", "gz")
 
 
-def shared_mode_input(s: DeckInput) -> DeckInput:
+# Buttons a shared session can keep from the computer (e.g. paddles Steam Input binds to keys).
+# Not L2/R2: the analog triggers would still press them.
+MASKABLE = tuple(n for n in DIGITAL
+                 if n not in TRACKPAD_FIELDS and n not in ("steam", "qam", "l2", "r2",
+                                                           "lstick_touch", "rstick_touch"))
+
+
+def parse_mask(value: str) -> tuple[str, ...]:
+    """"l4,r4" -> ("l4", "r4"). Raises ValueError naming an unknown button."""
+    names = tuple(dict.fromkeys(n.strip().lower() for n in value.split(",") if n.strip()))
+    bad = [n for n in names if n not in MASKABLE]
+    if bad:
+        raise ValueError(f"unknown button {bad[0]!r} (choose from {', '.join(MASKABLE)})")
+    return names
+
+
+def shared_mode_input(s: DeckInput, mask: tuple[str, ...] = ()) -> DeckInput:
     """What the computer gets while Steam shares the controller (pure).
 
-    Trackpads, STEAM and ⋯ belong to SteamOS and never reach the computer. While STEAM or ⋯
-    is held the other buttons are Steam shortcuts (STEAM + R1: screenshot, ...), so the
-    computer gets a neutral pad (motion sensors kept) until both are up.
+    Trackpads, STEAM and ⋯ belong to SteamOS and never reach the computer, nor do the buttons
+    in `mask`. While STEAM or ⋯ is held the other buttons are Steam shortcuts (STEAM + R1:
+    screenshot, ...), so the computer gets a neutral pad (motion sensors kept) until both are up.
     """
     if s.steam or s.qam:
         return DeckInput(**{n: getattr(s, n) for n in IMU_FIELDS})
-    return replace(s, **{n: type(getattr(s, n))() for n in TRACKPAD_FIELDS})
+    return replace(s, **{n: type(getattr(s, n))() for n in TRACKPAD_FIELDS + tuple(mask)})
 
 
 def find_device() -> str | None:

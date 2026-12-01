@@ -25,6 +25,9 @@ DEFAULT_OPTIONS = {
     # beside Steam and sends only sticks, buttons and triggers, so Steam keeps the trackpads,
     # STEAM and ⋯ (for a stream client's mouse and for SteamOS).
     "controller_access": "grab",
+    # Shared only: buttons kept from the computer, comma separated (e.g. "l4,r4,l5,r5" when
+    # Steam Input binds the paddles to the stream client's shortcuts).
+    "controller_mask": "",
     # The USB gadget: fixed while it exists (see NEXT_START_OPTIONS)
     "usb_functions": ",".join(FUNCTIONS),
     "usb_speed": DEFAULT_SPEED,
@@ -49,7 +52,7 @@ RESTART_OPTIONS = ("profile", "connection")
 # Shape the USB gadget. Rebuilding it re-enumerates the device and drops the network, so
 # these are only saved while the daemon runs and take effect the next time it starts.
 NEXT_START_OPTIONS = ("usb_functions", "usb_speed", "usb_identity", "usb_net", "controller_grab",
-                      "controller_access")
+                      "controller_access", "controller_mask")
 # Options the daemon itself can change (the trackpad chord); the backend saves them.
 DAEMON_OWNED_OPTIONS = ("pad_mode",)
 
@@ -57,6 +60,7 @@ DAEMON_OWNED_OPTIONS = ("pad_mode",)
 def validate(options: dict) -> dict:
     """Known options with the default's type, everything else dropped. A malformed value
     (wrong type, unknown choice, NaN) falls back to the default instead of failing later."""
+    from .deck import parse_mask
     from .gadget import IDENTITIES, SPEEDS, GadgetError, parse_functions
     from .pointer import CHORD_BUTTONS, MODES
     choices = {"connection": ("bluetooth", "usb"), "usb_speed": tuple(SPEEDS),
@@ -74,6 +78,12 @@ def validate(options: dict) -> dict:
             ok = (isinstance(value, (int, float)) and not isinstance(value, bool)
                   and math.isfinite(value))
             value = float(value) if ok else value
+        elif key == "controller_mask":
+            try:
+                value = ",".join(parse_mask(value)) if isinstance(value, str) else None
+                ok = value is not None
+            except ValueError:
+                ok = False
         elif key == "usb_functions":
             try:
                 value = ",".join(parse_functions(value)) if isinstance(value, (str, list)) else None

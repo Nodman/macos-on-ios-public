@@ -32,7 +32,7 @@ from gi.repository import GLib
 
 from . import bluez, hid, usb, wired
 from .deck import (DeckController, DeckInput, SharedDeckController, SharedInput,
-                   haptic_pulse_cmd, rebind_all, shared_mode_input)
+                   haptic_pulse_cmd, parse_mask, rebind_all, shared_mode_input)
 from .mousekbd import BUTTON_LEFT, BUTTON_RIGHT, MouseKeyboard
 from .options import DEFAULT_OPTIONS, RUNTIME_OPTIONS, validate
 from .pointer import PadRouter, PadSettings, ToggleChord
@@ -636,6 +636,7 @@ class Daemon:
     def _read_shared_loop(self, link: usb.Link, deck: DeckController, latest: SharedInput):
         """Shared with Steam: sticks, buttons and triggers go to the computer. No ⋯ chord, tap
         or hold here (⋯ is SteamOS's) and no haptic ticks (Steam gives them)."""
+        mask = parse_mask(self.options["controller_mask"])  # validated: never raises here
         while link.alive.is_set():
             try:
                 raw = deck.read()
@@ -648,7 +649,7 @@ class Daemon:
             state = DeckInput.parse(raw) if raw else None
             if state is None:
                 continue
-            latest.update(shared_mode_input(state))
+            latest.update(shared_mode_input(state, mask))
             link.notify_input()
 
     def _read_deck_loop(self, link: hid.Link | usb.Link, deck: DeckController, latest: SharedInput):

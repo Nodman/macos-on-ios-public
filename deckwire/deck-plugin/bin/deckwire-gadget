@@ -3,7 +3,7 @@
 
   deckwire-gadget up [--functions ncm,dualsense,mousekbd] [--speed super-speed-plus]
                      [--identity sony|neutral] [--net | --no-net] [--grab | --shared]
-                     [--pad-mode MODE]
+                     [--mask BUTTONS] [--pad-mode MODE]
   deckwire-gadget down
   deckwire-gadget status [--json]
   deckwire-gadget usb-mode [status|on|off]
@@ -37,6 +37,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..
 
 from sdcd import gadget as gadget_mod  # noqa: E402
 from sdcd import wired  # noqa: E402
+from sdcd.deck import parse_mask  # noqa: E402
 from sdcd.options import DEFAULT_OPTIONS  # noqa: E402
 from sdcd.pointer import MODES  # noqa: E402
 from sdcd.profiles import get_profile, profile_list  # noqa: E402
@@ -53,6 +54,13 @@ def _functions(value: str) -> str:
     try:
         return ",".join(gadget_mod.parse_functions(value))
     except gadget_mod.GadgetError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
+
+def _mask(value: str) -> str:
+    try:
+        return ",".join(parse_mask(value))
+    except ValueError as e:
         raise argparse.ArgumentTypeError(str(e))
 
 
@@ -77,6 +85,8 @@ def parse_args(argv):
     controller.add_argument("--shared", action="store_true",
                             help="send sticks, buttons and triggers while a computer is attached, "
                                  "and leave the trackpads, STEAM and ⋯ to Steam")
+    up.add_argument("--mask", type=_mask, default="",
+                    help="with --shared: buttons kept from the computer, e.g. l4,r4,l5,r5")
     up.add_argument("--pad-mode", choices=MODES, default=DEFAULT_OPTIONS["pad_mode"],
                     help="with --grab: trackpads as the DualSense touchpad or as a mouse")
     up.add_argument("--profile", choices=[x["id"] for x in profile_list() if x["usb"]],
@@ -88,7 +98,10 @@ def parse_args(argv):
     um.add_argument("action", nargs="?", choices=("status", "on", "off"), default="status")
     um.add_argument("--backup-dir", help="where the original AmdSetup variable is kept "
                                          "(default: the plugin's Decky settings dir)")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.command == "up" and args.mask and not args.shared:
+        p.error("--mask needs --shared")
+    return args
 
 
 def _out(obj):
@@ -119,7 +132,8 @@ def cmd_up(args) -> int:
     options = {**DEFAULT_OPTIONS, "connection": "usb", "profile": args.profile,
                "usb_functions": args.functions, "usb_speed": args.speed,
                "usb_identity": args.identity, "usb_net": args.net, "pad_mode": args.pad_mode,
-               "controller_access": "shared" if args.shared else "grab"}
+               "controller_access": "shared" if args.shared else "grab",
+               "controller_mask": args.mask}
     if args.grab or args.shared:
         return _up_with_controller(options)
     return _up_gadget_only(options)

@@ -13,7 +13,8 @@ import pytest
 from fakes import raw_report
 from rig import Rig, wait_for
 from sdcd import deck as deck_mod
-from sdcd.deck import DeckInput, SharedDeckController, SharedInput, find_hidraw, shared_mode_input
+from sdcd.deck import (DeckInput, SharedDeckController, SharedInput, find_hidraw, parse_mask,
+                       shared_mode_input)
 from sdcd.options import NEXT_START_OPTIONS, validate
 from test_cli import cli, spawn  # noqa: F401  (fixtures)
 from test_daemon_loop import run, setup
@@ -41,6 +42,21 @@ def test_steam_and_qam_are_never_sent_and_mute_while_held(held):
     s = DeckInput(**{held: True}, r1=True, a=True, lx=9000, rt=500, ax=11, gy=3)
     out = shared_mode_input(s)
     assert out == DeckInput(ax=11, gy=3)  # a neutral pad; motion sensors kept
+
+
+def test_mask_keeps_named_buttons_from_the_computer():
+    s = DeckInput(l4=True, r4=True, l5=True, r5=True, a=True, lx=500)
+    out = shared_mode_input(s, ("l4", "r4", "l5", "r5"))
+    assert not (out.l4 or out.r4 or out.l5 or out.r5)
+    assert out.a and out.lx == 500
+
+
+def test_parse_mask():
+    assert parse_mask(" L4, r4,,l4 ") == ("l4", "r4")
+    assert parse_mask("") == ()
+    for bad in ("steam", "qam", "rpad_click", "l2", "lx", "paddle"):
+        with pytest.raises(ValueError, match="unknown button"):
+            parse_mask(bad)
 
 
 # ---- finding the hidraw node ---------------------------------------------------------------
@@ -164,6 +180,13 @@ def test_reader_sends_buttons_and_never_the_trackpads(daemon_mod, tmp_path, monk
     assert deck.clicks == [] and deck.haptics == []  # Steam gives the trackpad ticks
 
 
+def test_reader_applies_the_mask(daemon_mod, tmp_path, monkeypatch):
+    d, link, clock, _ = shared_setup(daemon_mod, tmp_path, monkeypatch, controller_mask="l4,r5")
+    _, latest = run(d, link, clock, [raw_report(l4=True, r5=True, r4=True, b=True)])
+    state = latest.take()
+    assert not state.l4 and not state.r5 and state.r4 and state.b
+
+
 def test_qam_is_steamos_s(daemon_mod, tmp_path, monkeypatch):
     """⋯ tap, ⋯ + R1 and a long ⋯ hold do nothing here: they open SteamOS's menus."""
     d, link, clock, _ = shared_setup(daemon_mod, tmp_path, monkeypatch)
@@ -233,16 +256,31 @@ def test_panel_switch_ends_and_restarts_a_shared_session(daemon_mod, rig, monkey
 def test_option():
     assert validate({"controller_access": "shared"}) == {"controller_access": "shared"}
     assert validate({"controller_access": "both"}) == {"controller_access": "grab"}
-    assert "controller_access" in NEXT_START_OPTIONS  # read when a session starts
+    assert validate({"controller_mask": "R4, l4"}) == {"controller_mask": "r4,l4"}
+    for bad in ("steam", 4, None):
+        assert validate({"controller_mask": bad}) == {"controller_mask": ""}
+    assert {"controller_access", "controller_mask"} <= set(NEXT_START_OPTIONS)
 
 
 def test_cli_flags(cli):  # noqa: F811
     a = cli.parse_args(["up", "--functions", "ncm,dualsense", "--shared"])
     assert a.shared and not a.grab
     assert not cli.parse_args(["up"]).shared
-    with pytest.raises(SystemExit) as e:
-        cli.parse_args(["up", "--grab", "--shared"])
-    assert e.value.code == 2
+    assert cli.parse_args(["up", "--shared", "--mask", "L4,r4"]).mask == "l4,r4"
+    for argv in (["up", "--grab", "--shared"], ["up", "--mask", "l4"],
+                 ["up", "--shared", "--mask", "steam"]):
+        with pytest.raises(SystemExit) as e:
+            cli.parse_args(argv)
+        assert e.value.code == 2, argv
+
+
+def test_cli_passes_the_mask_to_the_daemon(cli, monkeypatch):  # noqa: F811
+    seen = {}
+    monkeypatch.setattr(cli, "_up_with_controller", lambda options: seen.update(options) or 0)
+    monkeypatch.setattr(cli.wired, "live_owner", lambda: None)
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    assert cli.main(["up", "--shared", "--mask", "l4,r4,l5,r5"]) == 0
+    assert (seen["controller_access"], seen["controller_mask"]) == ("shared", "l4,r4,l5,r5")
 
 
 @pytest.mark.parametrize("sig", [signal.SIGHUP, signal.SIGTERM])
