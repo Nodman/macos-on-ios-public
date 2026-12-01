@@ -87,15 +87,38 @@ WoW in the game world on the virtual display. Level: device-verified for a 6-min
 - No sound on the Deck: the host captured and sent audio (peak about -14 dB, 6000 packets per 30 s); the
   client's stream was playing into the Deck's speaker sink, which was muted at 0% volume. Not a fault.
 - After an unplug and replug the same `up` gave the lease again with 0 reconnects, nothing retyped.
-- **Not proven:** the firewall code. `usb0` was still in the trusted zone from the manual command
+- **Not proven in this run** (proven later, see below): the firewall code. `usb0` was still in the trusted zone from the manual command
   (`"opened": false`); needs a Deck restart. Controller input was not part of this run.
 - **Pointer from the Deck works** (owner, same session): input from the stock client moves the Mac's
   pointer through the patched host's injector. So mouse and keyboard can go over the stream; which
   Deck control drove it (touchscreen or trackpad) is not recorded.
 - **Quality ceiling:** 184 Mbit/s is the stock client's maximum for an 8-bit 4:2:0 session (2.0 bits per
   pixel, `BPP_MAX`; its settings show 344 Mbit/s, the same 2.0 for the 4:4:4 HDR it asks for). Patch 10
-  (0df45d3, unit-tested, not yet run) lets `PUNKTFUNK_PYROWAVE_BPP` in `host.env` go to 4.0. The link
+  (0df45d3, device-verified, see below) lets `PUNKTFUNK_PYROWAVE_BPP` in `host.env` go to 4.0. The link
   carried 1000 Mbit/s in test 3. The patched host refuses 4:4:4, 10-bit and HDR for PyroWave (patch 6).
+
+**Quality override in Game Mode, 2026-12-01** (round 1: patches 10 and 11 in a local build). Host is
+`~/Applications/deckwire-next`, built on this Mac from the series at 45cf69c and ad-hoc signed, because
+CI `deckwire mac-host` was cancelled three times with no steps (GitHub: no hosted macOS arm64 runner).
+So patches 10 and 11 have no CI run yet. Client is the stock Flatpak, started from Steam in Game Mode.
+
+- **Patch 10 works: device-verified.** Log: "PyroWave quality from PUNKTFUNK_PYROWAVE_BPP, not the
+  client's pyrowave_bpp=4.0 client_bpp=Some(2.0)", `resolved_kbps=368640`. Sent: 345 Mbit/s.
+- `peer=10.77.90.1`, 84 to 85 new fps, loss 0.00%, `send_dropped_total=0`. Format still 8-bit 4:2:0 BT.709.
+- Encoder GPU 1.28 ms per frame. Wait p99 about 6 ms, worst seen 7.3 ms in the lines read.
+- **Firewall code proven** after a Deck restart: "usb0 moved to the trusted zone (was no zone)",
+  `"opened": true`, DHCP lease given, no manual command.
+- **Gadget as a system service works:** `sudo systemd-run --unit=deckwire-gadget ... up --functions ncm`
+  kept the link through the switch from Desktop to Game Mode (item 14).
+- **Sound works in Game Mode** (owner). The silence before was the muted speaker in Desktop Mode.
+- **Controller does not work, as expected.** Over the stream the Deck sends it (`controller uplink`,
+  no loss) but the host cannot make the virtual pad: "needs the HID virtual device entitlement". Over
+  USB the gadget ran with `ncm` only. Sticks and buttons over USB with trackpads left to Steam: not built.
+- **Seen once, cause unknown:** the first plug-in stayed in USB state `default` (attached, not set up)
+  with no Mac prompt. A replug fixed it.
+- **Seen, cause unknown:** the host logs "client connected" from the Deck every 10 s during the stream.
+- Picture (owner): clearly better than before; still not fully sharp. 4:2:0 colour is the likely cause.
+- **Patch 11 (HDR): unit-tested and built, not yet run.**
 
 ## Found on the real hardware: the product must handle these
 
@@ -117,6 +140,7 @@ Add to this list as soon as a workaround is typed into a console.
 | 11 | 2026-12-01, test 4 | `sudo deck_snapshot.sh` (test 3) left `~/deckwire-phase0` owned by root, so test 4 could not write there as `deck`. Test 4 ran in `~/deckwire-test4`. | Anything run as root must hand its files and folders back to the user. | fixed in `deck_snapshot.sh` (not re-run on the Deck); the existing folder still needs `sudo chown deck ~/deckwire-phase0` |
 | 12 | 2026-12-01, section C | With the stock host's Start at Login still on, "Quit & Reopen" after a permission grant started the stock app, not the patched one. Nothing on screen shows which copy runs. | The product's host must not share the stock app's bundle id and login agent, or must take the agent over and say so. Show the build (PyroWave yes or no) in the UI. | open |
 | 13 | 2026-12-01, section D | With the cable up and the Deck's Wi-Fi also on, the client's settings say "PyroWave needs a wired link; this device is on Wi-Fi". The stream still ran over the cable at the full rate. In the pinned source the text is a warning only (`pyrowave.rs` `link_shortfall`, used for captions); it does not change the rate. | The client must see the cable as its link: make the cable the route the client reports, or turn Wi-Fi off while the cable is up. Check what the client reports with Wi-Fi off. | open; cosmetic so far |
+| 14 | 2026-12-01, round 1 | `deckwire-gadget up` stays in the foreground of Konsole. Switching to Game Mode ends the desktop session and takes the gadget down. Workaround: start it with `sudo systemd-run`. | The gadget must run as a system service, not in a user's terminal, and survive the Desktop/Game Mode switch. | open; the Decky plugin's daemon is meant to do this, never loaded yet |
 
 ## Where the CI evidence lives
 
