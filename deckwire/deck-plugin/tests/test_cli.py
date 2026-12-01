@@ -94,6 +94,41 @@ def test_up_gadget_only_against_fake_tree(cli, tmp_path, monkeypatch, capsys):
     assert not os.path.exists(rig.owner_file)
 
 
+def test_up_reports_a_link_that_came_and_went_around_start(cli, monkeypatch, capsys):
+    """CI run 46730398309: the host's link came up during start() and went down before the
+    first poll. The first line said "down" and the loop dropped its first change, so the
+    test waiting for "down" after the first line saw nothing."""
+    handlers = {}
+    monkeypatch.setattr(cli.signal, "signal", lambda sig, h: handlers.__setitem__(sig, h))
+
+    class Stack:
+        def __init__(self, *a, **k):
+            self.polls, self.up = 0, False
+            self.gadget = type("G", (), {"exists": lambda _: True})()
+
+        def start(self):
+            pass
+
+        def poll(self):
+            self.polls += 1
+            self.up = self.polls == 1  # up when start() ends, gone by the next poll
+            if self.polls == 3:
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+        def status(self):
+            return {"net": {"up": self.up}}
+
+        def write_state(self):
+            pass
+
+        def stop(self):
+            pass
+    monkeypatch.setattr(cli.wired, "WiredStack", Stack)
+    assert cli.main(["up", "--functions", "ncm"]) == 0
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert [x["net"]["up"] for x in lines] == [True, False]
+
+
 def _remove_gadget(rig):
     from sdcd import gadget as g
     g.Gadget(configfs=rig.fs.configfs, fs=rig.fs).teardown()

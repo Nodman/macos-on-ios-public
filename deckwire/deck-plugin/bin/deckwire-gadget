@@ -158,19 +158,19 @@ def _up_gadget_only(options: dict) -> int:
         except (RuntimeError, OSError) as e:
             print(f"deckwire-gadget: {e}", file=sys.stderr)
             return 1
-        _out(stack.status())
+        stack.poll()  # a host that brought the link up during start() shows in the first line
+        last = stack.status()
+        _out(last)
         log.info("up; Ctrl-C or `deckwire-gadget down` to stop")
-        last = None
         while not stop.wait(0.5):
             stack.poll()
             if not stack.gadget.exists():
                 log.info("the gadget was removed")
                 break
             status = stack.status()
-            if status != last:
+            if status != last:  # every change after the first line, the first poll's too
                 stack.write_state()
-                if last is not None:
-                    _out(status)
+                _out(status)
                 last = status
     finally:
         stack.stop()  # every exit path: signal, error, gadget removed
