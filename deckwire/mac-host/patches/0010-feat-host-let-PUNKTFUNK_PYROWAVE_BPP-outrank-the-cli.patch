@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deckwire <deckwire@localhost>
+Date: Tue, 1 Dec 2026 16:11:12 +0000
+Subject: [PATCH 10/10] feat(host): let PUNKTFUNK_PYROWAVE_BPP outrank the
+ client's quality
+
+The row pyrowave_bpp (PUNKTFUNK_PYROWAVE_BPP, 0.25 to 4.0) applied
+only to a client that sends no quality. Stock clients always send one,
+held at BPP_MAX 2.0, so a host could not raise PyroWave quality.
+
+When the environment sets the row, its value now wins for every
+PyroWave session. A value from the console, or none, keeps the old
+order. The host logs the override once per PyroWave session.
+
+4.0 stays the top. The client's decode slot holds 6 bits a pixel at
+4:2:0 (au_capacity) and drops a larger AU, so 4.0 leaves room for
+window padding. The Metal bitstream, the wire framing, the client's
+reassembler cap and pacing all scale with the rate.
+---
+ crates/host/pf-host-config/src/lib.rs         |  7 ++
+ crates/host/pf-host-config/src/store.rs       | 22 ++++++
+ .../host/punktfunk-host/src/native/bitrate.rs | 75 ++++++++++++++++++-
+ .../punktfunk-host/src/native/handshake.rs    |  6 +-
+ 4 files changed, 106 insertions(+), 4 deletions(-)
+
+diff --git a/crates/host/pf-host-config/src/lib.rs b/crates/host/pf-host-config/src/lib.rs
+index b2eab2d..bb4d6de 100644
+--- a/crates/host/pf-host-config/src/lib.rs
++++ b/crates/host/pf-host-config/src/lib.rs
+@@ -356,6 +356,9 @@ pub struct HostConfig {
+     pub max_fps: Option<u32>,
+     /// Row `pyrowave_bpp` — bits per pixel a PyroWave frame gets at 4:2:0 SDR.
+     pub pyrowave_bpp: f64,
++    /// [`Self::pyrowave_bpp`] when `PUNKTFUNK_PYROWAVE_BPP` set it: then it outranks the
++    /// client's own quality, up to the row's 4.0. `None` from the console or the default.
++    pub pyrowave_bpp_override: Option<f64>,
+     /// Row `vdisplay_hz_mult` — virtual-display refresh as a multiple of the session
+     /// rate; the stream stays at the session rate. At most 4; `0` (unset) is
+     /// [`Self::vdisplay_hz_mult_for`]'s automatic choice per compositor.
+@@ -484,6 +487,10 @@ impl HostConfig {
+         self.pyrowave_bpp = get("pyrowave_bpp")
+             .as_f64()
+             .unwrap_or(registry::PYROWAVE_BPP);
++        self.pyrowave_bpp_override = rows
++            .iter()
++            .any(|r| r.setting.id == "pyrowave_bpp" && r.source == Source::Env)
++            .then_some(self.pyrowave_bpp);
+         // 0 is automatic, not "no display".
+         self.vdisplay_hz_mult = get("vdisplay_hz_mult")
+             .as_u64()
+diff --git a/crates/host/pf-host-config/src/store.rs b/crates/host/pf-host-config/src/store.rs
+index 6148817..485d37c 100644
+--- a/crates/host/pf-host-config/src/store.rs
++++ b/crates/host/pf-host-config/src/store.rs
+@@ -700,4 +700,26 @@ mod tests {
+             assert_eq!(s.config.vdisplay_hz_mult, want, "{raw}");
+         }
+     }
++
++    /// Only the environment's `PUNKTFUNK_PYROWAVE_BPP` outranks a client's quality, held at
++    /// the row's 4.0; the console's value stays the host's own for clients that send none.
++    #[test]
++    fn only_the_env_pyrowave_bpp_overrides_the_client() {
++        let console = obj(json!({"pyrowave_bpp": 1.2}));
++        let stored = build(&env_of(&[]), &console, &[]).config;
++        assert_eq!(
++            (stored.pyrowave_bpp, stored.pyrowave_bpp_override),
++            (1.2, None)
++        );
++        let unset = build(&env_of(&[]), &Map::new(), &[]).config;
++        assert_eq!(unset.pyrowave_bpp_override, None);
++        for (raw, want) in [("3", 3.0), ("2.5", 2.5), ("9", 4.0)] {
++            let c = build(&env_of(&[("PUNKTFUNK_PYROWAVE_BPP", raw)]), &console, &[]).config;
++            assert_eq!(
++                (c.pyrowave_bpp, c.pyrowave_bpp_override),
++                (want, Some(want)),
++                "{raw}"
++            );
++        }
++    }
+ }
+diff --git a/crates/host/punktfunk-host/src/native/bitrate.rs b/crates/host/punktfunk-host/src/native/bitrate.rs
+index f9fe8a4..bf17277 100644
+--- a/crates/host/punktfunk-host/src/native/bitrate.rs
++++ b/crates/host/punktfunk-host/src/native/bitrate.rs
+@@ -139,13 +139,34 @@ pub(super) fn resolve_bitrate_kbps(requested: u32) -> u32 {
+     }
+ }
+ 
+-/// The session's PyroWave bits per pixel: the client's quality
++/// The session's PyroWave bits per pixel: `PUNKTFUNK_PYROWAVE_BPP` from the environment when
++/// set, else the client's quality
+ /// ([`EXT_TAG_PYROWAVE_QUALITY`](punktfunk_core::quic::EXT_TAG_PYROWAVE_QUALITY)) held inside
+ /// `[BPP_FLOOR, BPP_MAX]`, else the host's row `pyrowave_bpp`. Fixed for the session, so a
+ /// mode switch re-pins at the same quality.
+ pub(super) fn session_pyrowave_bpp(client_x100: u16) -> f64 {
+-    punktfunk_core::pyrowave::bpp_of_x100(client_x100)
+-        .unwrap_or_else(|| pf_host_config::config().pyrowave_bpp)
++    let c = pf_host_config::config();
++    pick_pyrowave_bpp(client_x100, c.pyrowave_bpp, c.pyrowave_bpp_override)
++}
++
++/// [`session_pyrowave_bpp`] on given rows. `forced` may pass `BPP_MAX`: the stock client's
++/// decode slot holds 6 bits a pixel, so the row stops at 4.0.
++fn pick_pyrowave_bpp(client_x100: u16, host: f64, forced: Option<f64>) -> f64 {
++    forced
++        .or_else(|| punktfunk_core::pyrowave::bpp_of_x100(client_x100))
++        .unwrap_or(host)
++}
++
++/// Says once, at a PyroWave session's start, that `PUNKTFUNK_PYROWAVE_BPP` replaced the
++/// client's quality.
++pub(super) fn log_pyrowave_override(client_x100: u16) {
++    if let Some(bpp) = pf_host_config::config().pyrowave_bpp_override {
++        tracing::info!(
++            pyrowave_bpp = bpp,
++            client_bpp = ?punktfunk_core::pyrowave::bpp_of_x100(client_x100),
++            "PyroWave quality from PUNKTFUNK_PYROWAVE_BPP, not the client's"
++        );
++    }
+ }
+ 
+ /// PyroWave pins the session's bits per pixel (`pyrowave_bpp`, [`session_pyrowave_bpp`]) for
+@@ -734,6 +755,54 @@ mod tests {
+         );
+     }
+ 
++    /// `PUNKTFUNK_PYROWAVE_BPP` from the environment outranks the client's quality and may pass
++    /// 2.0; unset, the client's quality stands as before.
++    #[test]
++    fn the_env_pyrowave_bpp_outranks_the_client() {
++        use crate::encode::{ChromaFormat, Codec};
++        assert_eq!(pick_pyrowave_bpp(200, 1.6, None), 2.0);
++        assert_eq!(pick_pyrowave_bpp(900, 1.6, None), 2.0);
++        assert_eq!(pick_pyrowave_bpp(0, 1.6, None), 1.6);
++        assert_eq!(pick_pyrowave_bpp(200, 3.0, Some(3.0)), 3.0);
++        assert_eq!(pick_pyrowave_bpp(0, 4.0, Some(4.0)), 4.0);
++        assert_eq!(
++            pick_pyrowave_bpp(200, 1.0, Some(1.0)),
++            1.0,
++            "it may lower too"
++        );
++        // The Deck's mode, 8-bit 4:2:0: today's 2.0 ceiling, then 3, 4.
++        let deck = Picture::of(punktfunk_core::config::Mode {
++            width: 1280,
++            height: 800,
++            refresh_hz: 90,
++            refresh_mhz: 0,
++        });
++        let pin = |forced, ceiling| {
++            resolve_bitrate_kbps_for(
++                Codec::PyroWave,
++                0,
++                &deck,
++                ChromaFormat::Yuv420,
++                8,
++                pick_pyrowave_bpp(200, 1.6, forced),
++                ceiling,
++            )
++        };
++        assert_eq!(pin(None, None), 184_320);
++        assert_eq!(pin(Some(3.0), None), 276_480);
++        assert_eq!(pin(Some(4.0), None), 368_640);
++        assert_eq!(
++            pin(Some(4.0), Some(300_000)),
++            300_000,
++            "the operator's ceiling still binds"
++        );
++        // Automatic adapts from the floor up to the raised pin.
++        assert_eq!(
++            pyrowave_bounds_kbps(&deck, ChromaFormat::Yuv420, 8, 4.0, None),
++            (46_080, 368_640)
++        );
++    }
++
+     /// A mode switch re-pins at the session's quality, not the host's row.
+     #[test]
+     fn a_mode_switch_keeps_the_session_quality() {
+diff --git a/crates/host/punktfunk-host/src/native/handshake.rs b/crates/host/punktfunk-host/src/native/handshake.rs
+index eadd332..e4d806b 100644
+--- a/crates/host/punktfunk-host/src/native/handshake.rs
++++ b/crates/host/punktfunk-host/src/native/handshake.rs
+@@ -10,7 +10,8 @@
+ 
+ use super::*;
+ use crate::native::bitrate::{
+-    audio_reserved_kbps, resolve_bitrate_kbps_for, session_pyrowave_bpp, EncDerive,
++    audio_reserved_kbps, log_pyrowave_override, resolve_bitrate_kbps_for, session_pyrowave_bpp,
++    EncDerive,
+ };
+ use crate::native::geometry::{Intent, Tenure};
+ use crate::vdisplay::policy::{DisplayTarget, Topology};
+@@ -740,6 +741,9 @@ pub(super) async fn negotiate(
+     // After depth + chroma: PyroWave Automatic is a ~bpp pin that scales with both, at the
+     // client's quality when it sent one.
+     let pyrowave_bpp = session_pyrowave_bpp(n.first.pyrowave_bpp_x100);
++    if codec == crate::encode::Codec::PyroWave {
++        log_pyrowave_override(n.first.pyrowave_bpp_x100);
++    }
+     let slices = crate::session_plan::client_slices(hello.video_caps, n.first.slices);
+     // Priced at the picture the encoder means to take, as every build of the session prices it.
+     let bitrate_kbps = resolve_bitrate_kbps_for(

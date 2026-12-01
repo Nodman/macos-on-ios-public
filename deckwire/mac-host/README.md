@@ -21,7 +21,7 @@ and [Still to verify on the Mac](#still-to-verify-on-the-mac).
 
 | Path | What |
 |---|---|
-| `patches/0001…0009-*.patch` | The series, from `git format-patch`, in order |
+| `patches/0001…0010-*.patch` | The series, from `git format-patch --zero-commit --no-signature`, in order |
 | `apply.sh` | Applies the series onto a clean checkout of the pin, as commits on a branch. POSIX `sh`; on failure it puts the checkout back as it found it |
 | `ci/decode_check.mm`, `ci/build-decode-check.sh` | Decodes PyroWave AUs with upstream's Metal decoder and compares them with the input (PSNR per plane, and against swapped chroma). CI and owner tool, not part of the series |
 | `ci/relax-gpu-family.sh` | **CI only:** lets a Mac2-family (paravirtual) GPU past upstream's Apple7 gate. Never in a build for a real Mac |
@@ -40,6 +40,7 @@ and [Still to verify on the Mac](#still-to-verify-on-the-mac).
 | 7 | `feat(host/encode): offer PyroWave from a macOS host` | `wire_caps` advertises `CODEC_PYROWAVE`. The test `pyrowave_and_av1_are_never_offered` becomes `pyrowave_is_offered_at_8_bit_420_only` |
 | 8 | `fix(packaging/macos): build the menu bar UI with Swift 6.3` | Not PyroWave: the pinned menu bar UI (`packaging/macos/HostUI`) does not compile with Xcode 26.6 / Swift 6.3.3 (`System.swift`, `Reopen.afterExit`: in an untyped array literal `app.path` resolves to the method `path(percentEncoded:)`), so `bundle.sh` fails. Types the array as `[String]`. Found by the first CI bundle |
 | 9 | `feat(host): advertise the deckwire cable address over mDNS` | *Optional.* The host's mDNS advert also carries its address on the deckwire cable (10.77.90.0/30), after a Steam Frame adapter's, as stock Punktfunk does for that adapter. `punktfunk_core::discovery::side_link_ips_of` is pure and unit-tested, including how the stock client then ranks the cable against Wi-Fi. Nothing else needs it |
+| 10 | `feat(host): let PUNKTFUNK_PYROWAVE_BPP outrank the client's quality` | *Optional.* Upstream's `PUNKTFUNK_PYROWAVE_BPP` (row `pyrowave_bpp`, 0.25–4.0) applied only to clients that send no quality; the stock clients always send one, at most 2.0. Set in the environment (`host.env`), it now wins for every PyroWave session, up to 4.0. Unset, or set only in the web console, nothing changes. Logs `PyroWave quality from PUNKTFUNK_PYROWAVE_BPP, not the client's` once per session. 4.0 is the most the stock client's decode slot holds with headroom: it sizes one frame for 6 bits a pixel (`pf-client-video/src/video_pyrowave/payload.rs`, `au_capacity`) and drops a larger one |
 
 ## On the Mac: get the app, run it, stream
 
@@ -164,10 +165,20 @@ EOF
 ```
 
 `PUNKTFUNK_PERF=1` logs PyroWave's GPU time per pass every 2 s. `PUNKTFUNK_ENCODER=pyrowave`
-makes PyroWave the default for a client whose codec is on Automatic. `PYROWAVE_PRECISION`
-(upstream's shader precision switch) is not a `PUNKTFUNK_` variable, so `host.env` cannot set
-it; run the binary from a terminal for that: `"…/Punktfunk Host.app/Contents/MacOS/punktfunk-host"
-serve`. The log is `~/.config/punktfunk/logs/host.log` (menu: **Open Logs Folder**).
+makes PyroWave the default for a client whose codec is on Automatic.
+
+To raise PyroWave quality past the client's 2.0 bits per pixel (patch 10):
+
+- `PUNKTFUNK_PYROWAVE_BPP=3` in `host.env`; the host clamps it to 0.25–4.0. It replaces the
+  client's own value for every PyroWave session; Automatic still adapts below it.
+- Rate at 1280×800@90: 2.0 → 184 Mbit/s, 3.0 → 276 Mbit/s, 4.0 → 369 Mbit/s.
+- Check the log: `PyroWave quality from PUNKTFUNK_PYROWAVE_BPP, not the client's`, then
+  `encoder bitrate … resolved_kbps=276480 pyrowave_bpp=3.0`.
+- `PUNKTFUNK_PYROWAVE_MAX_MBPS` still caps the rate. Remove the line to go back.
+
+`PYROWAVE_PRECISION` (upstream's shader precision switch) is not a `PUNKTFUNK_` variable, so
+`host.env` cannot set it; run the binary from a terminal for that:
+`"…/Punktfunk Host.app/Contents/MacOS/punktfunk-host" serve`. The log is `~/.config/punktfunk/logs/host.log` (menu: **Open Logs Folder**).
 
 ### 5. Pair the Deck
 
