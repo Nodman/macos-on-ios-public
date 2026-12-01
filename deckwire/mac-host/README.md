@@ -21,7 +21,7 @@ and [Still to verify on the Mac](#still-to-verify-on-the-mac).
 
 | Path | What |
 |---|---|
-| `patches/0001…0013-*.patch` | The series, from `git format-patch --zero-commit --no-signature`, in order |
+| `patches/0001…0014-*.patch` | The series, from `git format-patch --zero-commit --no-signature`, in order |
 | `apply.sh` | Applies the series onto a clean checkout of the pin, as commits on a branch. POSIX `sh`; on failure it puts the checkout back as it found it |
 | `ci/decode_check.mm`, `ci/build-decode-check.sh` | Decodes PyroWave AUs with upstream's Metal decoder and compares them with the input (PSNR per plane, and against swapped chroma). `--p010` checks the HDR smoke test's 10-bit dump, `--yuv444` the 4:4:4 one. CI and owner tool, not part of the series |
 | `ci/relax-gpu-family.sh` | **CI only:** lets a Mac2-family (paravirtual) GPU past upstream's Apple7 gate. Never in a build for a real Mac |
@@ -44,6 +44,7 @@ and [Still to verify on the Mac](#still-to-verify-on-the-mac).
 | 11 | `feat(host/encode): encode PyroWave HDR on macOS` | HDR: 10-bit 4:2:0, BT.2020 PQ, full range. `can_encode_10bit` says yes for PyroWave on Apple silicon. The backend opens 10-bit HDR sessions, takes the capture's white-lifted `xf20` (P010) buffers and stamps BT.2020 PQ on each sequence header. 10-bit SDR and 4:4:4 stay refused. SDR output is byte-identical to patch 10 (smoke test AUs compared). Adds the ignored smoke test `an_xf20_buffer_encodes_into_a_bt2020_pq_au` |
 | 12 | `feat(host/encode): encode PyroWave 4:4:4 on macOS` | 8-bit SDR 4:4:4. `can_encode_444` says yes for PyroWave on Apple silicon. New `enc/macos/pyrowave_metal_csc.rs`: one Metal pass from capture's `BGRA` to three IOSurface planes (Y', Cb, Cr, BT.709 full range, the Linux `rgb2yuv444.comp` coefficients), then the encoder's three-plane input at 4:4:4. Local patch 0002 doubles the Metal encoder's `payload_data` for 4:4:4, as pyrowave-sys patch 0001 does for Vulkan (unbounded GPU writes otherwise). 10-bit 4:4:4 stays refused. 4:2:0 SDR and HDR AUs are byte-identical to patch 11. Adds two ignored GPU tests: `a_bgra_buffer_encodes_into_a_444_au`, `bgra_converts_like_the_cpu_twin` |
 | 13 | `fix(capture/macos): ask ScreenCaptureKit for half a frame interval` | The stream's `minimumFrameInterval` was exactly one session period; ScreenCaptureKit then skips frames that land a little early, and a 90 Hz display gave 84–85 new fps (judder on camera turns). Now half a period (`plan::interval_timescale`). The display still caps the rate, and the host's capture credit grabs at the session rate and keeps the latest frame, so a faster source costs no extra encodes |
+| 14 | `perf(host/encode): take the CPU wait out of the 4:4:4 conversion` | The 4:4:4 pass waited on the CPU for the GPU before each encode: 3.5–4.6 ms a frame under a game. Local patch 0003 adds `pyrowave_encoder_encode_gpu_after`: the encode's command buffer first waits on the GPU for a caller's `MTLEvent`. The pass now signals a shared event and returns. A failed pass signals from the CPU (no hang) and the next retire drops the frame. 4:2:0 still calls `encode_gpu`. All smoke-test AUs (4:2:0 SDR, HDR, 4:4:4) are byte-identical to patch 13 |
 
 ## On the Mac: get the app, run it, stream
 
@@ -206,7 +207,8 @@ HDR (patch 11) is on by default once the client asks for it:
 - Rate: ×1.625. 2.0 → 300 Mbit/s, `PUNKTFUNK_PYROWAVE_BPP=4` → 599 Mbit/s. The client's
   4:4:4 decode slot holds 9 bits a pixel; 4.0 uses 6.5, so the host's 4.0 cap is safe.
 - Log: `encode chroma … chroma=Yuv444`, `pyrowave-metal encoder open … chroma="4:4:4"`, first
-  buffer `format=BGRA`. With `PUNKTFUNK_PERF=1`: `pyrowave-metal 4:4:4 conversion per frame`.
+  buffer `format=BGRA`. With `PUNKTFUNK_PERF=1`: `pyrowave-metal 4:4:4 conversion per frame (no CPU wait)`
+  with `cpu_us` and `gpu_us`.
 
 `PYROWAVE_PRECISION` (upstream's shader precision switch) is not a `PUNKTFUNK_` variable, so
 `host.env` cannot set it; run the binary from a terminal for that:

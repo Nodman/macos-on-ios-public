@@ -1,0 +1,578 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deckwire <deckwire@localhost>
+Date: Tue, 1 Dec 2026 20:05:01 +0000
+Subject: [PATCH 14/14] perf(host/encode): take the CPU wait out of the 4:4:4
+ conversion
+
+The 4:4:4 conversion waited on the CPU for its GPU pass before each
+encode, because PyroWave's Metal encoder records on its own queue and
+takes no event. Under a game the wait was 3.5 to 4.6 ms a frame.
+
+Local patch 0003 adds pyrowave_encoder_encode_gpu_after: the frame's
+command buffer first waits on the GPU for a caller's MTLEvent. The
+conversion now signals a shared event and returns; the encode waits
+for that value. A pass that fails signals from the CPU, so the encode
+never hangs, and the next retire drops the frame.
+
+The planes still come from a pool and stay held until their frame is
+retired. 4:2:0 still calls encode_gpu. Every smoke-test AU, 4:2:0 and
+4:4:4, is byte-identical to before. The PUNKTFUNK_PERF line now gives
+the conversion's CPU and GPU time.
+---
+ Cargo.lock                                    |   1 +
+ .../patches/0003-encode-after-event.patch     |  77 +++++++++++
+ crates/codec/pyrowave-metal-sys/src/lib.rs    |  12 ++
+ .../vendor/pyrowave-metal/DECKWIRE-VENDOR.txt |   4 +
+ .../vendor/pyrowave-metal/pyrowave_encoder.mm |  17 ++-
+ .../vendor/pyrowave-metal/pyrowave_metal.h    |   9 ++
+ crates/host/pf-encode/Cargo.toml              |   2 +
+ .../pf-encode/src/enc/macos/pyrowave_metal.rs |  46 +++++--
+ .../src/enc/macos/pyrowave_metal_csc.rs       | 129 +++++++++++++-----
+ 9 files changed, 248 insertions(+), 49 deletions(-)
+ create mode 100644 crates/codec/pyrowave-metal-sys/patches/0003-encode-after-event.patch
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 3ad0c56..65ce51d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3800,6 +3800,7 @@ version = "0.48.0"
+ dependencies = [
+  "anyhow",
+  "ash",
++ "block2",
+  "libc",
+  "libloading 0.9.0",
+  "nvidia-video-codec-sdk",
+diff --git a/crates/codec/pyrowave-metal-sys/patches/0003-encode-after-event.patch b/crates/codec/pyrowave-metal-sys/patches/0003-encode-after-event.patch
+new file mode 100644
+index 0000000..6823e77
+--- /dev/null
++++ b/crates/codec/pyrowave-metal-sys/patches/0003-encode-after-event.patch
+@@ -0,0 +1,77 @@
++Encode after a caller's GPU event — DECKWIRE LOCAL PATCH, an addition.
++
++Not upstream. The Metal encoder records each frame on its own command queue and takes no
++caller command buffer, so a caller whose own GPU pass writes the input surfaces had to wait
++on the CPU before encode_gpu. pyrowave_encoder_encode_gpu_after takes an id<MTLEvent> and a
++value; the frame's command buffer first encodes a wait for it, so Metal orders the two on the
++GPU. pyrowave_encoder_encode_gpu is the same call with no event, so its frames are unchanged.
++
++diff --git a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm
++index e9d3db4..933da1b 100644
++--- a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm
+++++ b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm
++@@ -823,7 +823,8 @@ void dispatch_block_packing(pyrowave_encoder encoder, id<MTLComputeCommandEncode
++ }
++ 
++ pyrowave_result encode_frame(pyrowave_encoder encoder, id<MTLTexture> const planes[NumComponents],
++-                             const pyrowave_rate_control *rate_control)
+++                             const pyrowave_rate_control *rate_control,
+++                             id<MTLEvent> wait_event = nil, uint64_t wait_value = 0)
++ {
++ 	// Block packing writes u32 words, so round the budget down like the Vulkan
++ 	// encoder does.
++@@ -842,6 +843,9 @@ pyrowave_result encode_frame(pyrowave_encoder encoder, id<MTLTexture> const plan
++ 	if (!cmd)
++ 		return PYROWAVE_ERROR_GENERIC;
++ 	cmd.label = @("pyrowave encode");
+++	// DECKWIRE PATCH 0003: the input is written by the caller's own GPU pass.
+++	if (wait_event)
+++		[cmd encodeWaitForEvent:wait_event value:wait_value];
++ 
++ 	// Per pass timestamps, null unless collection is on.
++ 	auto batch = encoder->device->timestamps->begin_batch();
++@@ -1184,6 +1188,14 @@ void pyrowave_encoder_destroy(pyrowave_encoder encoder)
++ pyrowave_result pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
++                                             const pyrowave_gpu_input *input,
++                                             const pyrowave_rate_control *rate_control)
+++{
+++	return pyrowave_encoder_encode_gpu_after(encoder, input, rate_control, nullptr, 0);
+++}
+++
+++pyrowave_result pyrowave_encoder_encode_gpu_after(pyrowave_encoder encoder,
+++                                                  const pyrowave_gpu_input *input,
+++                                                  const pyrowave_rate_control *rate_control,
+++                                                  void *wait_event, uint64_t wait_value)
++ {
++ 	if (!encoder || !input || !rate_control)
++ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++@@ -1196,7 +1208,8 @@ pyrowave_result pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
++ 
++ 	// The command buffer retains the wrapping textures, so letting them go here is
++ 	// safe even though the GPU has not run yet.
++-	return encode_frame(encoder, wrapped.sampled, rate_control);
+++	return encode_frame(encoder, wrapped.sampled, rate_control,
+++	                    (__bridge id<MTLEvent>)wait_event, wait_value);
++ }
++ 
++ pyrowave_result pyrowave_encoder_encode_cpu(pyrowave_encoder encoder,
++diff --git a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_metal.h b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_metal.h
++index 332ac3a..956b91a 100644
++--- a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_metal.h
+++++ b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_metal.h
++@@ -199,6 +199,15 @@ pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
++                             const pyrowave_gpu_input *input,
++                             const pyrowave_rate_control *rate_control);
++ 
+++// DECKWIRE PATCH 0003: encode_gpu whose command buffer first waits, on the GPU, until
+++// wait_event (an id<MTLEvent> of the same device) reaches wait_value. A caller's own pass
+++// can then write the input surfaces with no CPU wait.
+++PYROWAVE_PUBLIC_API pyrowave_result
+++pyrowave_encoder_encode_gpu_after(pyrowave_encoder encoder,
+++                                  const pyrowave_gpu_input *input,
+++                                  const pyrowave_rate_control *rate_control,
+++                                  void *wait_event, uint64_t wait_value);
+++
++ PYROWAVE_PUBLIC_API pyrowave_result
++ pyrowave_encoder_encode_cpu(pyrowave_encoder encoder,
++                             const pyrowave_cpu_buffer *input,
+diff --git a/crates/codec/pyrowave-metal-sys/src/lib.rs b/crates/codec/pyrowave-metal-sys/src/lib.rs
+index adeafac..209fb21 100644
+--- a/crates/codec/pyrowave-metal-sys/src/lib.rs
++++ b/crates/codec/pyrowave-metal-sys/src/lib.rs
+@@ -139,6 +139,15 @@ unsafe extern "C" {
+         input: *const pyrowave_gpu_input,
+         rate_control: *const pyrowave_rate_control,
+     ) -> pyrowave_result;
++    /// [`pyrowave_encoder_encode_gpu`] whose command buffer first waits, on the GPU, for
++    /// `wait_event` (an `id<MTLEvent>`) to reach `wait_value`. Local patch 0003.
++    pub fn pyrowave_encoder_encode_gpu_after(
++        encoder: pyrowave_encoder,
++        input: *const pyrowave_gpu_input,
++        rate_control: *const pyrowave_rate_control,
++        wait_event: *mut c_void,
++        wait_value: u64,
++    ) -> pyrowave_result;
+     /// Blocks until the last encode completes; `GENERIC` if it failed or there was none.
+     pub fn pyrowave_encoder_compute_num_packets(
+         encoder: pyrowave_encoder,
+@@ -265,6 +274,9 @@ mod tests {
+             "pyrowave_encoder_destroy(pyrowave_encoder encoder);",
+             "pyrowave_encoder_encode_gpu(pyrowave_encoder encoder, const pyrowave_gpu_input *input,
+              const pyrowave_rate_control *rate_control);",
++            "pyrowave_encoder_encode_gpu_after(pyrowave_encoder encoder,
++             const pyrowave_gpu_input *input, const pyrowave_rate_control *rate_control,
++             void *wait_event, uint64_t wait_value);",
+             "pyrowave_encoder_compute_num_packets(pyrowave_encoder encoder, size_t packet_boundary,
+              size_t *num_packets);",
+             "pyrowave_encoder_compute_num_critical_packets( pyrowave_encoder encoder, int bands,
+diff --git a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt
+index 3be0037..fc9bd09 100644
+--- a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt
++++ b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/DECKWIRE-VENDOR.txt
+@@ -35,6 +35,10 @@ Local patches (crates/codec/pyrowave-metal-sys/patches/, re-applied on re-vendor
+   0002-payload-data-444-sizing.patch — the Metal twin of pyrowave-sys patch 0001, a
+     fix. payload_data is sized for 4:2:0 (width * height * 2); 4:4:4 needs twice that,
+     and wavelet_quant writes it with no bounds check. Doubled for 4:4:4.
++  0003-encode-after-event.patch — an addition. pyrowave_encoder_encode_gpu_after:
++    the frame's command buffer first waits on a caller's MTLEvent, so a caller's
++    own GPU pass (the Mac host's 4:4:4 conversion) can write the input with no
++    CPU wait. encode_gpu is the same call with no event.
+ 
+ Upstream issues this fork works around in Rust instead of patching:
+   - The sequence header's colour bits are zero (full range, BT.709, centre
+diff --git a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm
+index e9d3db4..933da1b 100644
+--- a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm
++++ b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_encoder.mm
+@@ -823,7 +823,8 @@ void dispatch_block_packing(pyrowave_encoder encoder, id<MTLComputeCommandEncode
+ }
+ 
+ pyrowave_result encode_frame(pyrowave_encoder encoder, id<MTLTexture> const planes[NumComponents],
+-                             const pyrowave_rate_control *rate_control)
++                             const pyrowave_rate_control *rate_control,
++                             id<MTLEvent> wait_event = nil, uint64_t wait_value = 0)
+ {
+ 	// Block packing writes u32 words, so round the budget down like the Vulkan
+ 	// encoder does.
+@@ -842,6 +843,9 @@ pyrowave_result encode_frame(pyrowave_encoder encoder, id<MTLTexture> const plan
+ 	if (!cmd)
+ 		return PYROWAVE_ERROR_GENERIC;
+ 	cmd.label = @("pyrowave encode");
++	// DECKWIRE PATCH 0003: the input is written by the caller's own GPU pass.
++	if (wait_event)
++		[cmd encodeWaitForEvent:wait_event value:wait_value];
+ 
+ 	// Per pass timestamps, null unless collection is on.
+ 	auto batch = encoder->device->timestamps->begin_batch();
+@@ -1184,6 +1188,14 @@ void pyrowave_encoder_destroy(pyrowave_encoder encoder)
+ pyrowave_result pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
+                                             const pyrowave_gpu_input *input,
+                                             const pyrowave_rate_control *rate_control)
++{
++	return pyrowave_encoder_encode_gpu_after(encoder, input, rate_control, nullptr, 0);
++}
++
++pyrowave_result pyrowave_encoder_encode_gpu_after(pyrowave_encoder encoder,
++                                                  const pyrowave_gpu_input *input,
++                                                  const pyrowave_rate_control *rate_control,
++                                                  void *wait_event, uint64_t wait_value)
+ {
+ 	if (!encoder || !input || !rate_control)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+@@ -1196,7 +1208,8 @@ pyrowave_result pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
+ 
+ 	// The command buffer retains the wrapping textures, so letting them go here is
+ 	// safe even though the GPU has not run yet.
+-	return encode_frame(encoder, wrapped.sampled, rate_control);
++	return encode_frame(encoder, wrapped.sampled, rate_control,
++	                    (__bridge id<MTLEvent>)wait_event, wait_value);
+ }
+ 
+ pyrowave_result pyrowave_encoder_encode_cpu(pyrowave_encoder encoder,
+diff --git a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_metal.h b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_metal.h
+index 332ac3a..956b91a 100644
+--- a/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_metal.h
++++ b/crates/codec/pyrowave-metal-sys/vendor/pyrowave-metal/pyrowave_metal.h
+@@ -199,6 +199,15 @@ pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
+                             const pyrowave_gpu_input *input,
+                             const pyrowave_rate_control *rate_control);
+ 
++// DECKWIRE PATCH 0003: encode_gpu whose command buffer first waits, on the GPU, until
++// wait_event (an id<MTLEvent> of the same device) reaches wait_value. A caller's own pass
++// can then write the input surfaces with no CPU wait.
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_encoder_encode_gpu_after(pyrowave_encoder encoder,
++                                  const pyrowave_gpu_input *input,
++                                  const pyrowave_rate_control *rate_control,
++                                  void *wait_event, uint64_t wait_value);
++
+ PYROWAVE_PUBLIC_API pyrowave_result
+ pyrowave_encoder_encode_cpu(pyrowave_encoder encoder,
+                             const pyrowave_cpu_buffer *input,
+diff --git a/crates/host/pf-encode/Cargo.toml b/crates/host/pf-encode/Cargo.toml
+index f32c3a7..1823ede 100644
+--- a/crates/host/pf-encode/Cargo.toml
++++ b/crates/host/pf-encode/Cargo.toml
+@@ -87,6 +87,7 @@ objc2-video-toolbox = { workspace = true }
+ pyrowave-metal-sys = { path = "../../codec/pyrowave-metal-sys", optional = true }
+ objc2 = { workspace = true, optional = true }
+ # 4:4:4 PyroWave input: one Metal pass from BGRA to three planes (pyrowave_metal_csc.rs).
++block2 = { workspace = true, optional = true }
+ objc2-foundation = { workspace = true, optional = true }
+ objc2-io-surface = { workspace = true, optional = true }
+ objc2-metal = { workspace = true, optional = true }
+@@ -103,6 +104,7 @@ pyrowave = [
+     "dep:pyrowave-sys",
+     "dep:pyrowave-metal-sys",
+     "dep:objc2",
++    "dep:block2",
+     "dep:objc2-foundation",
+     "dep:objc2-io-surface",
+     "dep:objc2-metal",
+diff --git a/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs b/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
+index 5c55ea2..8ff0428 100644
+--- a/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
++++ b/crates/host/pf-encode/src/enc/macos/pyrowave_metal.rs
+@@ -296,6 +296,9 @@ impl PyroWaveMetalEncoder {
+         // The queue ran every earlier encode before this one, so a forfeited frame is done.
+         self.abandoned = None;
+         let (packets, head) = packed?;
++        if self.csc.as_ref().is_some_and(Csc::take_failure) {
++            bail!("pyrowave-metal: the 4:4:4 conversion failed on the GPU; frame dropped");
++        }
+         let au = build_au(&packets, &self.bitstream, fr.wire_chunk, head);
+         if fr.wire_chunk.is_some() {
+             self.budget.observe(&packets, au.len());
+@@ -367,9 +370,11 @@ impl PyroWaveMetalEncoder {
+             )
+         });
+         if let Some(csc) = &mut self.csc {
++            let (cpu_us, gpu_us) = csc.take_mean_us();
+             tracing::info!(
+-                mean_us = csc.take_mean_us(),
+-                "pyrowave-metal 4:4:4 conversion per frame (GPU wait included)"
++                cpu_us,
++                gpu_us,
++                "pyrowave-metal 4:4:4 conversion per frame (no CPU wait)"
+             );
+         }
+     }
+@@ -398,8 +403,11 @@ impl Encoder for PyroWaveMetalEncoder {
+         // The next encode overwrites this one's result: packetize it first.
+         self.retire()?;
+         let mut held = vec![buffer.clone()];
++        let mut after = None;
+         if let Some(csc) = &mut self.csc {
+-            held.extend(csc.convert(buffer)?);
++            let converted = csc.convert(buffer)?;
++            held.extend(converted.planes);
++            after = Some((csc.event(), converted.value));
+         }
+         let surfaces = held
+             .iter()
+@@ -417,10 +425,19 @@ impl Encoder for PyroWaveMetalEncoder {
+         let rc = pw::pyrowave_rate_control {
+             maximum_bitstream_size: self.budget.rate_control(self.stream.wire_chunk.is_some()),
+         };
++        // The 4:4:4 planes are written by the conversion's pass: the encode waits for it on the
++        // GPU, through the event it signals.
+         // SAFETY: a live encoder on this thread only. `surfaces` retains the IOSurfaces through
+-        // the call, which wraps them in textures the committed command buffer retains.
+-        let r =
+-            autoreleasepool(|_| unsafe { pw::pyrowave_encoder_encode_gpu(self.enc, &input, &rc) });
++        // the call, which wraps them in textures the committed command buffer retains. `event`
++        // is the conversion's live `MTLSharedEvent`.
++        let r = autoreleasepool(|_| unsafe {
++            match after {
++                Some((event, value)) => {
++                    pw::pyrowave_encoder_encode_gpu_after(self.enc, &input, &rc, event, value)
++                }
++                None => pw::pyrowave_encoder_encode_gpu(self.enc, &input, &rc),
++            }
++        });
+         check(r, "encode_gpu")?;
+         self.inflight = Some(InFlight {
+             pts_ns: frame.pts_ns,
+@@ -616,7 +633,10 @@ mod tests {
+         let mut sequences = Vec::new();
+         for n in 0..4 {
+             let input = planes(n);
+-            enc.submit(&frame(n, &input)).expect("submit");
++            let captured = frame(n, &input);
++            let t0 = Instant::now();
++            enc.submit(&captured).expect("submit");
++            let submit_us = t0.elapsed().as_micros();
+             let au = enc.poll().expect("poll").expect("an AU per frame");
+             assert!(au.keyframe && !au.chunk_aligned);
+             assert!(
+@@ -629,7 +649,7 @@ mod tests {
+             sequences.push(seq);
+             dump(n, &input, &au.data);
+             println!(
+-                "frame {n}: {} B of {budget} B, sequence {seq}",
++                "frame {n}: {} B of {budget} B, sequence {seq}, submit {submit_us} us",
+                 au.data.len()
+             );
+         }
+@@ -820,7 +840,10 @@ mod tests {
+         let mut sequences = Vec::new();
+         for n in 0..4 {
+             let rgb = rgb444(n);
+-            enc.submit(&frame444(n, &rgb)).expect("submit");
++            let captured = frame444(n, &rgb);
++            let t0 = Instant::now();
++            enc.submit(&captured).expect("submit");
++            let submit_us = t0.elapsed().as_micros();
+             let au = enc.poll().expect("poll").expect("an AU per frame");
+             assert!(
+                 au.data.len() <= budget,
+@@ -832,7 +855,7 @@ mod tests {
+             sequences.push(seq);
+             dump444(n, &rgb, &au.data);
+             println!(
+-                "4:4:4 frame {n}: {} B of {budget} B, sequence {seq}",
++                "4:4:4 frame {n}: {} B of {budget} B, sequence {seq}, submit {submit_us} us",
+                 au.data.len()
+             );
+         }
+@@ -840,6 +863,9 @@ mod tests {
+             assert_eq!(pair[1], (pair[0] + 1) & 7, "sequences {sequences:?}");
+         }
+ 
++        let (cpu_us, gpu_us) = enc.csc.as_mut().expect("a 4:4:4 conversion").take_mean_us();
++        println!("4:4:4 conversion: {cpu_us} us CPU, {gpu_us} us GPU per frame");
++
+         enc.set_wire_chunking(1408);
+         let rgb = rgb444(4);
+         enc.submit(&frame444(4, &rgb)).expect("submit chunked");
+diff --git a/crates/host/pf-encode/src/enc/macos/pyrowave_metal_csc.rs b/crates/host/pf-encode/src/enc/macos/pyrowave_metal_csc.rs
+index 51d352c..d7f7f1b 100644
+--- a/crates/host/pf-encode/src/enc/macos/pyrowave_metal_csc.rs
++++ b/crates/host/pf-encode/src/enc/macos/pyrowave_metal_csc.rs
+@@ -3,11 +3,13 @@
+ //! the coefficients of Linux's `rgb2yuv444.comp` (`pyrowave_metal_mode::bt709_full` is the CPU
+ //! twin). Each plane is its own IOSurface: the encoder's three-plane input, read as `R8Unorm`.
+ //!
+-//! The pass runs on its own queue and waits for the GPU: PyroWave's Metal API takes no event to
+-//! wait on, and the encoder reads the planes next. The planes come from a pool, so a frame the
+-//! encoder may still read keeps its own set.
++//! The pass runs on its own queue and does not wait. It signals a shared event, and the encode's
++//! command buffer waits for that value on the GPU (local patch 0003). A failed pass signals from
++//! the CPU, so the encode never waits for good, and the next retire reports the failure. The
++//! planes come from a pool, so a frame the encoder may still read keeps its own set.
+ 
+-use anyhow::{anyhow, bail, Context, Result};
++use anyhow::{anyhow, Context, Result};
++use block2::RcBlock;
+ use objc2::rc::Retained;
+ use objc2::runtime::ProtocolObject;
+ use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
+@@ -22,10 +24,13 @@ use objc2_io_surface::IOSurfaceRef;
+ use objc2_metal::{
+     MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
+-    MTLLibrary, MTLPixelFormat, MTLSize, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
++    MTLLibrary, MTLPixelFormat, MTLSharedEvent, MTLSize, MTLTexture, MTLTextureDescriptor,
++    MTLTextureUsage,
+ };
++use std::ffi::c_void;
+ use std::ptr::NonNull;
+-use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, OnceLock};
+ use std::time::Instant;
+ 
+ const SHADER: &str = r#"
+@@ -90,42 +95,78 @@ impl Gpu {
+     }
+ }
+ 
+-/// One encoder's conversion: its plane pool and timing.
++/// One frame's conversion, committed: the planes it writes, and the event value its GPU pass
++/// signals once they are written.
++pub(crate) struct Converted {
++    pub(crate) planes: [CFRetained<CVPixelBuffer>; 3],
++    pub(crate) value: u64,
++}
++
++/// What the GPU passes report back, from Metal's completion threads.
++#[derive(Default)]
++struct Stats {
++    gpu_frames: AtomicU64,
++    gpu_ns: AtomicU64,
++    failed: AtomicBool,
++}
++
++/// One encoder's conversion: its plane pool, its event and its timing.
+ pub(crate) struct Csc {
+     gpu: &'static Gpu,
+     /// One-component 8-bit buffers of the last frame size.
+     pool: Option<(usize, usize, CFRetained<CVPixelBufferPool>)>,
+-    /// Frames converted and the microseconds they took, since the last [`Self::take_mean_us`].
++    /// Signalled with each frame's value once its planes are written.
++    event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
++    /// The last value handed out.
++    value: u64,
++    /// Frames committed and the CPU microseconds they took, since the last report.
+     spent: (u64, u64),
++    stats: Arc<Stats>,
+ }
+ 
+ impl Csc {
+     pub(crate) fn new() -> Result<Csc> {
++        let gpu = Gpu::shared()?;
++        let event = gpu.device.newSharedEvent().context("make a Metal event")?;
+         Ok(Csc {
+-            gpu: Gpu::shared()?,
++            gpu,
+             pool: None,
++            event,
++            value: 0,
+             spent: (0, 0),
++            stats: Arc::default(),
+         })
+     }
+ 
+-    /// The mean time one [`Self::convert`] took since the last call, in microseconds, GPU wait
+-    /// included.
+-    pub(crate) fn take_mean_us(&mut self) -> u64 {
++    /// The event the encode waits on, as the `id<MTLEvent>` PyroWave takes.
++    pub(crate) fn event(&self) -> *mut c_void {
++        Retained::as_ptr(&self.event).cast_mut().cast()
++    }
++
++    /// Whether a pass failed on the GPU since the last call: its frame encoded unwritten planes.
++    pub(crate) fn take_failure(&self) -> bool {
++        self.stats.failed.swap(false, Ordering::Relaxed)
++    }
++
++    /// Mean CPU and GPU microseconds per frame since the last call.
++    pub(crate) fn take_mean_us(&mut self) -> (u64, u64) {
+         let (frames, us) = std::mem::take(&mut self.spent);
+-        us / frames.max(1)
++        let gpu_frames = self.stats.gpu_frames.swap(0, Ordering::Relaxed);
++        let gpu_ns = self.stats.gpu_ns.swap(0, Ordering::Relaxed);
++        (us / frames.max(1), gpu_ns / 1000 / gpu_frames.max(1))
+     }
+ 
+-    /// `src` (BGRA) as three new full-size planes: Y', Cb, Cr. Returns once the GPU has written
+-    /// them.
+-    pub(crate) fn convert(
+-        &mut self,
+-        src: &CVPixelBuffer,
+-    ) -> Result<[CFRetained<CVPixelBuffer>; 3]> {
++    /// `src` (BGRA) as three new full-size planes: Y', Cb, Cr. Commits the pass and returns;
++    /// the planes are written once the event reaches [`Converted::value`].
++    pub(crate) fn convert(&mut self, src: &CVPixelBuffer) -> Result<Converted> {
+         let start = Instant::now();
+-        let out = self.run(src)?;
++        let planes = self.run(src)?;
+         self.spent.0 += 1;
+         self.spent.1 += start.elapsed().as_micros() as u64;
+-        Ok(out)
++        Ok(Converted {
++            planes,
++            value: self.value,
++        })
+     }
+ 
+     fn run(&mut self, src: &CVPixelBuffer) -> Result<[CFRetained<CVPixelBuffer>; 3]> {
+@@ -156,8 +197,8 @@ impl Csc {
+             .computeCommandEncoder()
+             .context("make a compute pass")?;
+         pass.setComputePipelineState(&self.gpu.pipeline);
+-        // SAFETY: four live textures at the indices the kernel declares, each retained past
+-        // `waitUntilCompleted`.
++        // SAFETY: four live textures at the indices the kernel declares; the command buffer
++        // retains them until it completes.
+         unsafe {
+             for (index, t) in std::iter::once(&source).chain(&targets).enumerate() {
+                 pass.setTexture_atIndex(Some(t), index);
+@@ -175,17 +216,27 @@ impl Csc {
+         };
+         pass.dispatchThreadgroups_threadsPerThreadgroup(groups, side);
+         pass.endEncoding();
++        self.value += 1;
++        let value = self.value;
++        commands.encodeSignalEvent_value(ProtocolObject::from_ref(&*self.event), value);
++        let (stats, event) = (self.stats.clone(), self.event.clone());
++        let done = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
++            // SAFETY: Metal passes the live command buffer for the handler's duration.
++            let cb = unsafe { cb.as_ref() };
++            if cb.status() == MTLCommandBufferStatus::Completed {
++                let ns = ((cb.GPUEndTime() - cb.GPUStartTime()) * 1e9).max(0.0) as u64;
++                stats.gpu_ns.fetch_add(ns, Ordering::Relaxed);
++                stats.gpu_frames.fetch_add(1, Ordering::Relaxed);
++            } else {
++                stats.failed.store(true, Ordering::Relaxed);
++                if event.signaledValue() < value {
++                    event.setSignaledValue(value);
++                }
++            }
++        });
++        // SAFETY: a live block, which Metal copies and keeps until it has run.
++        unsafe { commands.addCompletedHandler(RcBlock::as_ptr(&done)) };
+         commands.commit();
+-        commands.waitUntilCompleted();
+-        if commands.status() != MTLCommandBufferStatus::Completed {
+-            let why = commands
+-                .error()
+-                .map(|e| e.localizedDescription().to_string());
+-            bail!(
+-                "the 4:4:4 conversion did not complete: {}",
+-                why.unwrap_or_default()
+-            );
+-        }
+         Ok(planes)
+     }
+ 
+@@ -331,10 +382,14 @@ mod tests {
+             .collect();
+         let src = new_pixel_buffer(w, h, kCVPixelFormatType_32BGRA).expect("BGRA buffer");
+         copy_into(&src, &[(&bgra, w * 4, h)]).expect("fill");
+-        let planes = Csc::new()
+-            .expect("pipeline")
+-            .convert(&src)
+-            .expect("convert");
++        let mut csc = Csc::new().expect("pipeline");
++        let Converted { planes, value } = csc.convert(&src).expect("convert");
++        let t0 = Instant::now();
++        while csc.event.signaledValue() < value {
++            assert!(t0.elapsed().as_secs() < 5, "the pass never signalled");
++            std::thread::sleep(std::time::Duration::from_millis(1));
++        }
++        assert!(!csc.take_failure());
+         for (c, plane) in planes.iter().enumerate() {
+             for (i, &got) in read(plane).iter().enumerate() {
+                 let want = bt709_full(rgb(i % w, i / w))[c];
