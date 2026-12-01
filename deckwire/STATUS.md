@@ -119,6 +119,11 @@ So patches 10 and 11 have no CI run yet. Client is the stock Flatpak, started fr
   macOS lists "DualSense Edge Wireless Controller" (DualSense profile), owner played WoW with sticks
   and buttons, client's "Forward controllers" off. Not checked one by one: trackpad pointer, STEAM and
   QAM, rumble, motion. Found there: items 15 and 16.
+- **Patch 13 (capture interval) works: device-verified.** Host `~/Applications/deckwire-13` (13 patches,
+  local build, ad-hoc). Cable session, HDR 10-bit 4:2:0: `new_fps` 89 to 90 with `repeat_fps` 0 for 28 s
+  in a row, 181 encodes per 2 s. Before: 84 to 85. Loss 0.00%. Wait p99 1.1 to 1.7 ms, GPU 0.33 ms.
+  The first 35 s of that session were lower (6 to 70); the owner was not yet in the game world then (not confirmed).
+- **Patch 12 (4:4:4 SDR): unit-tested, GPU-tested on the Mac, not yet run against the Deck.**
 - **Seen once, cause unknown:** the first plug-in stayed in USB state `default` (attached, not set up)
   with no Mac prompt. A replug fixed it.
 - **Seen, cause unknown:** the host logs "client connected" from the Deck every 10 s during the stream.
